@@ -20,14 +20,19 @@
  *             program may start (process_spawns_close); every program is
  *             asked to stop (SIGTERM), the stubborn are killed
  *   WORK      the kernel's own disk work finishes: the disk manager's job
- *             (cancelled where it safely can be), the console's long
- *             commands (fsck repair, image, recover: power_hold), disks
- *             still claimed - waited for, bounded
+ *             (a check is cancelled; a job that writes runs to its end),
+ *             the console's long commands (fsck repair, image, recover:
+ *             power_hold; each sees the shutdown and stops at its next
+ *             safe step), disks still claimed - waited for, bounded
  *   NETWORK   the access point told goodbye
  *   STORAGE   every volume written and unmounted, the kept log written
  *   DISKS     the disks told the power is going
  *   HOLD      the shutdown screen's least time (not when urgent)
- *   OFF       switching off or restarting: the point of no return
+ *   OFF       switching off or restarting: the point of no return. Watched
+ *             too: still on POWER_OFF_LIMIT_MS later (the firmware's _PTS
+ *             or _S5 hung, say), the kernel says it is safe to turn the
+ *             computer off, stops the HPET NMI watchdog (it would reset a
+ *             halted release machine), halts every CPU and stops
  *
  * Each phase is timed and logged. A save that hangs (a dead USB bridge,
  * a controller that stopped answering) can't leave "Shutting down..." up
@@ -40,7 +45,10 @@
  * in all), the kernel waits for it only POWER_URGENT_GRACE_MS, programs
  * get POWER_URGENT_PROGRAM_MS to stop, the kernel's own disk work
  * POWER_URGENT_WORK_MS, and the screen is not held. An urgent request
- * while a normal shutdown is on its way makes that one urgent too.
+ * while a normal shutdown is on its way makes that one urgent too - and
+ * an urgent switch-off makes a restart on its way a switch-off (also one
+ * initk asks for afterwards): a machine never restarts on an empty
+ * battery. Logged.
  */
 #ifndef SHELL_POWER_H
 #define SHELL_POWER_H
@@ -97,6 +105,9 @@ uint32_t power_screen_hold_for(bool urgent);
 #define POWER_URGENT_WORK_MS        3000u
 #define POWER_SAVE_LIMIT_MS         120000u
 #define POWER_URGENT_SAVE_LIMIT_MS  30000u
+/* The switch-off itself (OFF), from the moment it began: then the last
+ * resort ("It is now safe to turn off the computer"). */
+#define POWER_OFF_LIMIT_MS          10000u
 
 enum power_phase {
     POWER_PHASE_NONE,
@@ -136,7 +147,11 @@ bool power_shutting_down(void);
  * -EAGAIN (POWER_HOLDS_MAX at once). power_release(hold) when it ended
  * (a negative hold is ignored, so a refused one can be released too).
  * The save's WORK phase waits for every hold (bounded), and long work
- * looks at power_shutting_down() between steps to stop early.
+ * looks at power_shutting_down() between steps to stop early: image and
+ * recover between their pieces; an fsck repair (FAT and exFAT) between
+ * folders and entry sets and in its allocation-table passes, where what
+ * it fixed so far is whole - it writes that and leaves the volume marked
+ * as not cleaned up, for the next repair (fs/fat.h, fs/exfat.h).
  */
 #define POWER_HOLDS_MAX 16
 int  power_hold(const char *what);
@@ -149,9 +164,13 @@ void power_release(int hold);
  * without switching anything off. `phase[p]` (NULL: the real one) runs
  * instead of phase p's work (PROGRAMS..HOLD); `off` instead of switching
  * off or restarting (by_deadline: the deadline thread ended it), after
- * which the thread doing it just ends. `init` (if `use_init`) is asked
- * instead of initk's port (NULL: no initk). The times, when not 0,
- * replace the grace, answer, work and save limits (normal and urgent).
+ * which the thread doing it just ends. `stopped` instead of the last
+ * resort (hung: the switch-off did not end within `off_limit_ms`, or
+ * POWER_OFF_LIMIT_MS when 0) - the HPET NMI watchdog has been stopped
+ * when it is called (hpet_nmi_test_resume starts it again). `init` (if
+ * `use_init`) is asked instead of initk's port (NULL: no initk). The
+ * times, when not 0, replace the grace, answer, work and save limits
+ * (normal and urgent).
  * power_test_install: NULL takes the hooks away. Either way the whole
  * state is reset - after waiting (up to 10 s) for the power threads to
  * end and every hold to be released. False if they did not (a test
@@ -161,6 +180,8 @@ struct port;
 struct power_test_hooks {
     void (*phase[POWER_PHASE_COUNT])(unsigned action);
     void (*off)(unsigned action, bool by_deadline);
+    void (*stopped)(unsigned action, bool hung);
+    uint32_t     off_limit_ms;
     bool         use_init;
     struct port *init;
     uint32_t     grace_ms, urgent_grace_ms, answer_ms;

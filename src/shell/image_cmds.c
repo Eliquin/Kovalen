@@ -41,6 +41,13 @@
  * agree is the chunk "verified" and listed. A chunk read back differently
  * is marked "not copied yet" again.
  *
+ * FILE AND ITS COMPANIONS ARE NEVER REACHED THROUGH A LINK (review r1 of
+ * audit 13): FILE's folder is opened once, and FILE, FILE.map(.new),
+ * FILE.sums(.new) and FILE.sha256 are each a confined lookup below it
+ * (vfs.h "CONFINED LOOKUPS") whose last part is never followed (-ELOOP).
+ * The disk check is made on that open folder's own volume: a link left
+ * in the destination can't send the copy onto the disk being rescued.
+ *
  * --resume, before anything is read or written:
  *   - the map must describe this device: the same size and place, and the
  *     same disk id or volume serial. A map that can't tell (made before
@@ -131,6 +138,9 @@ struct image_job {
     uint64_t first_sector;              /* of the source on its disk (alignment) */
     const char *device, *typed;
     char    *file, *map_path, *map_new, *sums_path, *sums_new;
+    char    *parent;                    /* FILE's folder                    */
+    struct vfs_file *dir;               /* ... open: every file below it    */
+    size_t   leaf_at;                   /* FILE's name starts here in each path */
     struct vfs_file *out;
     struct map_block **blocks;          /* the map (THE MAP)                */
     size_t   block_count, block_capacity, count;
@@ -700,13 +710,27 @@ struct line_reader {
     bool     end;
 };
 
-static int lines_open(struct line_reader *lr, const char *path)
+/* The name below FILE's folder of one of the job's paths (each is FILE
+ * with a suffix). */
+static const char *leaf(const struct image_job *j, const char *path)
+{
+    return path + j->leaf_at;
+}
+
+/* One of the job's files, below FILE's folder, never through a link. */
+static int open_below(struct image_job *j, const char *path, unsigned flags,
+                      struct vfs_file **out)
+{
+    return vfs_open_beneath(j->dir, leaf(j, path), flags | FILE_NOFOLLOW, out);
+}
+
+static int lines_open(struct image_job *j, struct line_reader *lr, const char *path)
 {
     memset(lr, 0, sizeof *lr);
     lr->buffer = kmalloc(READ_PIECE + LINE_MAX + 1);
     if (lr->buffer == NULL)
         return -ENOMEM;
-    int err = vfs_open(path, FILE_READ, &lr->f);
+    int err = open_below(j, path, FILE_READ, &lr->f);
     if (err < 0) {
         kfree(lr->buffer);
         lr->buffer = NULL;
@@ -765,9 +789,9 @@ static int lines_next(struct line_reader *lr, char **line)
 static int map_load(struct image_job *j)
 {
     struct line_reader lr;
-    int err = lines_open(&lr, j->map_path);
+    int err = lines_open(j, &lr, j->map_path);
     if (err == -ENOENT)
-        err = lines_open(&lr, j->map_new);
+        err = lines_open(j, &lr, j->map_new);
     if (err < 0)
         return err;
     map_free(j);
@@ -860,13 +884,13 @@ static void text_put(struct text_writer *w, const char *format, ...)
         w->used += n;
 }
 
-static int text_begin(struct text_writer *w, const char *new_path)
+static int text_begin(struct image_job *j, struct text_writer *w, const char *new_path)
 {
     memset(w, 0, sizeof *w);
     w->buffer = kmalloc(WRITE_PIECE);
     if (w->buffer == NULL)
         return -ENOMEM;
-    int err = vfs_open(new_path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &w->f);
+    int err = open_below(j, new_path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &w->f);
     if (err < 0) {
         kfree(w->buffer);
         w->buffer = NULL;
@@ -874,7 +898,8 @@ static int text_begin(struct text_writer *w, const char *new_path)
     return err;
 }
 
-static int text_end(struct text_writer *w, const char *path, const char *new_path)
+static int text_end(struct image_job *j, struct text_writer *w, const char *path,
+                    const char *new_path)
 {
     text_flush(w);
     int err = w->err;
@@ -882,8 +907,10 @@ static int text_end(struct text_writer *w, const char *path, const char *new_pat
         err = vfs_file_sync(w->f);
     vfs_close(w->f);
     kfree(w->buffer);
+    /* The atomic replace, both names below the folder, neither followed
+     * (a link as the old map is -ELOOP, never written through). */
     if (err == 0)
-        err = vfs_replace(new_path, path);
+        err = vfs_rename_beneath(j->dir, leaf(j, new_path), leaf(j, path), true, NULL);
     return err;
 }
 
@@ -908,7 +935,7 @@ static void map_current(struct image_job *j, uint64_t *pos, char *status)
 static int map_save(struct image_job *j)
 {
     struct text_writer w;
-    int err = text_begin(&w, j->map_new);
+    int err = text_begin(j, &w, j->map_new);
     if (err < 0)
         return err;
     uint64_t pos;
@@ -930,7 +957,7 @@ static int map_save(struct image_job *j)
             text_put(&w, "0x%08lX  0x%08lX  %c\n", (unsigned long)(r->start * SECTOR_SIZE),
                      (unsigned long)(r->count * SECTOR_SIZE), r->status);
         }
-    return text_end(&w, j->map_path, j->map_new);
+    return text_end(j, &w, j->map_path, j->map_new);
 }
 
 /* ------------------------------------------------------------ the sums -- */
@@ -976,7 +1003,7 @@ static int sums_save(struct image_job *j)
     if (!j->sums_dirty)
         return 0;
     struct text_writer w;
-    int err = text_begin(&w, j->sums_new);
+    int err = text_begin(j, &w, j->sums_new);
     if (err < 0)
         return err;
     text_put(&w, "# SHA-256 of ranges of the image, as read from %s and read back "
@@ -987,7 +1014,7 @@ static int sums_save(struct image_job *j)
         text_put(&w, "0x%08lX  0x%08lX  %s\n", (unsigned long)(j->sums[i].start * SECTOR_SIZE),
                  (unsigned long)(j->sums[i].count * SECTOR_SIZE), hex);
     }
-    err = text_end(&w, j->sums_path, j->sums_new);
+    err = text_end(j, &w, j->sums_path, j->sums_new);
     if (err == 0)
         j->sums_dirty = false;
     return err;
@@ -999,9 +1026,9 @@ static int sums_save(struct image_job *j)
 static int sums_load(struct image_job *j)
 {
     struct line_reader lr;
-    int err = lines_open(&lr, j->sums_path);
+    int err = lines_open(j, &lr, j->sums_path);
     if (err == -ENOENT)
-        err = lines_open(&lr, j->sums_new);
+        err = lines_open(j, &lr, j->sums_new);
     if (err == -ENOENT)
         return 0;
     if (err < 0)
@@ -1070,7 +1097,7 @@ static int verify_pending(struct image_job *j)
     if (j->pending_count == 0)
         return 0;
     struct vfs_file *f;
-    int err = vfs_open(j->file, FILE_READ, &f);
+    int err = open_below(j, j->file, FILE_READ, &f);
     if (err < 0)
         return err;
     for (size_t i = 0; i < j->pending_count && err == 0; i++) {
@@ -1101,7 +1128,7 @@ static int verify_sums(struct image_job *j, uint64_t *bad)
     if (j->sum_count == 0)
         return 0;
     struct vfs_file *f;
-    int err = vfs_open(j->file, FILE_READ, &f);
+    int err = open_below(j, j->file, FILE_READ, &f);
     if (err < 0)
         return err;
     size_t kept = 0;
@@ -1378,7 +1405,8 @@ static void checkpoint(struct image_job *j, bool force)
     if (!force && now - j->last_save < MAP_SAVE_MS)
         return;
     j->last_save = now;
-    int err = vfs_sync_path(j->file);
+    /* The image's volume: by its folder (FILE itself is never followed). */
+    int err = vfs_sync_path(j->parent);
     if (err == 0)
         err = verify_pending(j);
     if (err == 0)
@@ -1608,15 +1636,7 @@ static bool source_has_unwritten(struct block_device *src)
 /* Everything that must be true before a byte is read. Prints why not. */
 static bool checks_pass(struct image_job *j, bool resume, uint64_t *existing)
 {
-    char *parent = kmalloc(FILE_PATH_MAX);
-    if (parent == NULL)
-        return false;
-    strlcpy(parent, j->file, FILE_PATH_MAX);
-    char *slash = strrchr(parent, '/');
-    if (slash == parent)
-        slash[1] = '\0';
-    else if (slash != NULL)
-        *slash = '\0';
+    const char *parent = j->parent;
     struct fs_info dst;
     struct file_info info;
     bool ok = false;
@@ -1633,11 +1653,12 @@ static bool checks_pass(struct image_job *j, bool resume, uint64_t *existing)
                 "console, writing to USB disks\")\n", parent);
         goto out;
     }
-    if (dst.device[0] != '\0') {
-        /* The physical disks: an encrypted volume is the disk under it. */
-        struct block_device *d = block_get(dst.device);
-        bool same = d != NULL && block_physical_disk(d) == block_physical_disk(j->src);
-        block_put(d);
+    /* The physical disks: an encrypted volume is the disk under it. Judged
+     * on the volume of the folder that is open - where every file of the
+     * copy is made, never through a link - not on a path looked up again. */
+    struct block_device *d = j->dir->fs != NULL ? j->dir->fs->device : NULL;
+    if (d != NULL) {
+        bool same = block_physical_disk(d) == block_physical_disk(j->src);
         if (same) {
             kprintf("image: %s is on %s, the disk being copied: a disk being rescued is "
                     "never written. Copy onto another disk.\n", j->file,
@@ -1650,7 +1671,7 @@ static bool checks_pass(struct image_job *j, bool resume, uint64_t *existing)
                 "Copy onto an exFAT volume instead.\n", j->device, size, parent);
         goto out;
     }
-    bool there = vfs_stat(j->file, &info) == 0;
+    bool there = vfs_stat_beneath(j->dir, leaf(j, j->file), false, &info) == 0;
     *existing = there && info.type == FILE_TYPE_FILE ? info.size : 0;
     if (there && info.type != FILE_TYPE_FILE) {
         kprintf("image: %s is not a file\n", j->file);
@@ -1680,7 +1701,6 @@ static bool checks_pass(struct image_job *j, bool resume, uint64_t *existing)
     }
     ok = true;
 out:
-    kfree(parent);
     return ok;
 }
 
@@ -1776,6 +1796,10 @@ static void say_how_it_ended(struct image_job *j, uint64_t bad, uint64_t left,
     if (j->gone)
         kprintf("%s is gone (unplugged?). Plug it in again, then 'image --resume %s %s' "
                 "continues.\n", j->device, j->device, j->typed);
+    else if (j->fatal == -ELOOP)
+        kprintf("Writing %s failed: a link has the name of the image, its map or its sums "
+                "there (never written through). Remove it, then 'image --resume %s %s'.\n",
+                j->file, j->device, j->typed);
     else if (j->fatal)
         kprintf("Writing %s failed: %s. Free some room or use another disk, then "
                 "'image --resume %s %s'.\n", j->file, error_name(j->fatal), j->device,
@@ -1811,11 +1835,12 @@ static void save_whole_hash(struct image_job *j)
     char *path = j->map_new;            /* reused: FILE.sha256 */
     struct vfs_file *f;
     int err = ksnprintf(path, FILE_PATH_MAX, "%s.sha256", j->file) < FILE_PATH_MAX
-              ? vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) : -ENAMETOOLONG;
+              ? open_below(j, path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f)
+              : -ENAMETOOLONG;
     if (err == 0) {
         long n = vfs_write(f, text, used);
+        err = n == (long)used ? vfs_file_sync(f) : n < 0 ? (int)n : -ENOSPC;
         vfs_close(f);
-        err = n == (long)used ? vfs_sync_path(path) : n < 0 ? (int)n : -ENOSPC;
     }
     if (err == 0)
         kprintf("SHA-256 of the image: %s (in %s.sha256)\n", hex, j->file);
@@ -1861,13 +1886,14 @@ void cmd_image(const char *args)
     j->map_new = kmalloc(FILE_PATH_MAX);
     j->sums_path = kmalloc(FILE_PATH_MAX);
     j->sums_new = kmalloc(FILE_PATH_MAX);
+    j->parent = kmalloc(FILE_PATH_MAX);
     j->buffer = kmalloc(BIG * SECTOR_SIZE);
     j->device = device;
     j->typed = typed;
     j->src = block_get(device);
     int err = 0;
     if (j->file == NULL || j->map_path == NULL || j->map_new == NULL || j->buffer == NULL ||
-        j->sums_path == NULL || j->sums_new == NULL) {
+        j->sums_path == NULL || j->sums_new == NULL || j->parent == NULL) {
         kprintf("image: out of memory\n");
         goto out;
     }
@@ -1890,6 +1916,19 @@ void cmd_image(const char *args)
         kprintf("image: %s is empty\n", device);
         goto out;
     }
+    /* FILE's folder, opened once: every file of the copy is below it. */
+    strlcpy(j->parent, j->file, FILE_PATH_MAX);
+    char *slash = strrchr(j->parent, '/');
+    j->leaf_at = slash != NULL ? (size_t)(slash - j->parent) + 1 : 0;
+    if (slash == j->parent)
+        slash[1] = '\0';
+    else if (slash != NULL)
+        *slash = '\0';
+    if (slash == NULL || j->file[j->leaf_at] == '\0' ||
+        vfs_open(j->parent, FILE_READ | FILE_DIRECTORY, &j->dir) < 0) {
+        kprintf("image: %s is not a folder (mount the disk to copy onto first)\n", j->parent);
+        goto out;
+    }
     identify(j->src, &j->id);
     /* The map: a new one, all "not tried", or the one to continue. */
     if (resume) {
@@ -1908,12 +1947,11 @@ void cmd_image(const char *args)
         err = map_start(j, '?');
     }
     struct file_info map_info;
-    if (!resume && (vfs_stat(j->map_path, &map_info) == 0 ||
-                    vfs_stat(j->sums_path, &map_info) == 0)) {
+    bool map_there = vfs_stat_beneath(j->dir, leaf(j, j->map_path), false, &map_info) == 0;
+    if (!resume && (map_there ||
+                    vfs_stat_beneath(j->dir, leaf(j, j->sums_path), false, &map_info) == 0)) {
         kprintf("image: %s already exists (an earlier copy?). 'image --resume %s %s' "
-                "continues it.\n", vfs_stat(j->map_path, &map_info) == 0 ? j->map_path
-                                                                        : j->sums_path,
-                device, typed);
+                "continues it.\n", map_there ? j->map_path : j->sums_path, device, typed);
         goto out;
     }
     uint64_t existing = 0;
@@ -1991,8 +2029,8 @@ void cmd_image(const char *args)
         kprintf("image: can't start reading %s: %s\n", device, error_name(err));
         goto out;
     }
-    err = vfs_open(j->file, resume ? FILE_WRITE : FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE,
-                   &j->out);
+    err = open_below(j, j->file,
+                     resume ? FILE_WRITE : FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE, &j->out);
     if (err < 0) {
         shell_fail("image", "write", j->file, err);
         goto out;
@@ -2018,7 +2056,8 @@ void cmd_image(const char *args)
     /* All of it there? (A short image is never made whole with zeros.) */
     struct file_info now;
     uint64_t short_before = j->short_sectors;
-    if (!j->fatal && vfs_stat(j->file, &now) == 0 && now.size < j->sectors * SECTOR_SIZE &&
+    if (!j->fatal && vfs_stat_beneath(j->dir, leaf(j, j->file), false, &now) == 0 &&
+        now.size < j->sectors * SECTOR_SIZE &&
         cover_check(j, now.size) == 0 && j->short_sectors > short_before) {
         j->last_save = 0;
         checkpoint(j, true);
@@ -2040,6 +2079,8 @@ out:
     reader_stop(j);
     if (j->out != NULL)
         vfs_close(j->out);
+    if (j->dir != NULL)
+        vfs_close(j->dir);
     power_release(j->hold);
     block_put(j->src);
     map_free(j);
@@ -2051,5 +2092,6 @@ out:
     kfree(j->map_new);
     kfree(j->sums_path);
     kfree(j->sums_new);
+    kfree(j->parent);
     kfree(j);
 }

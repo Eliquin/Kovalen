@@ -11,6 +11,10 @@
  * left wrapped; disk B (64 sectors) wrapped after it; A written at sector
  * 1000. A's write must land on A only, B's rewind must find nothing of
  * A's, and wrapping a disk twice is refused.
+ *
+ * And the wrapper is never freed under a disk still registered (review
+ * r1): a flusher write may already have found it. powercut_detach
+ * refuses that, loudly, and keeps the wrapper.
  */
 #include "test/ktest.h"
 #include "test/ktest_disk.h"
@@ -87,4 +91,37 @@ KTEST(powercut_rewind_puts_one_disk_back)
     KCHECK_EQ(disk_a->ops->read(disk_a, 200, 1, back), 0);
     static const uint8_t zero[512];
     KCHECK(memcmp(back, zero, sizeof back) == 0);
+}
+
+/* A registered disk can't be unwrapped (its wrapper stays, working);
+ * once unregistered, it can. */
+static void unregister_a(void *unused)
+{
+    (void)unused;
+    if (disk_a != NULL && block_registered(disk_a))
+        block_unregister(disk_a);
+}
+
+KTEST(powercut_detach_refuses_a_disk_still_registered)
+{
+    static uint8_t data[512], back[512];
+    disk_a = ramdisk_create("ktpcR", 256);
+    KCHECK(ktest_at_end(drop_disks, NULL));
+    KCHECK(ktest_at_end(unregister_a, NULL));      /* runs first */
+    KCHECK(disk_a != NULL);
+    disk_a->ejected = true;
+    KCHECK_EQ(block_register(disk_a), 0);
+    KCHECK(block_registered(disk_a));
+    KCHECK_EQ(powercut_attach(disk_a), 0);
+    KCHECK_EQ(powercut_detach(disk_a), -EBUSY);
+    KCHECK(powercut_attached(disk_a));              /* kept, and still works */
+    memset(data, 0x3C, sizeof data);
+    KCHECK_EQ(disk_a->ops->write(disk_a, 10, 1, data), 0);
+    KCHECK_EQ(powercut_requests(), 1);
+    KCHECK_EQ(block_unregister(disk_a), 0);
+    KCHECK(!block_registered(disk_a));
+    KCHECK_EQ(powercut_detach(disk_a), 0);
+    KCHECK(!powercut_attached(disk_a));
+    KCHECK_EQ(disk_a->ops->read(disk_a, 10, 1, back), 0);
+    KCHECK(memcmp(back, data, sizeof back) == 0);
 }

@@ -16,6 +16,7 @@
 #include "drivers/sensors/tco.h"
 #include "drivers/sensors/watchdog.h"
 #include "sched/thread.h"
+#include "arch/x86_64/idt.h"
 #include "drivers/timer.h"
 #include "lib/string.h"
 #include "lib/kprintf.h"
@@ -129,4 +130,41 @@ KTEST(tco_decodes_its_registers_and_only_reads)
     tco_last(&s);
     if (!s.smbus_found)
         KCHECK(!s.decoded && s.base == 0);
+}
+
+/* The end of a shutdown that halts the machine stops the NMIs (review r1
+ * of audit 13: a release kernel would otherwise reset a computer left at
+ * "It is now safe to turn off"): none come while stopped, the status says
+ * why; started again (tests only), they come as before. */
+static void resume_nmis(void *unused)
+{
+    (void)unused;
+    hpet_nmi_test_resume();
+}
+
+KTEST(hpet_nmi_stops_for_the_end_of_a_shutdown)
+{
+    struct hpet_nmi_status a, b, c;
+    hpet_nmi_status(&a);
+    if (!a.armed)
+        KSKIP("the HPET NMI watchdog is not armed here: %s", a.why_not);
+    KCHECK(ktest_at_end(resume_nmis, NULL));
+    hpet_nmi_stop();
+    hpet_nmi_status(&b);
+    uint64_t unclaimed = idt_unclaimed_nmis();
+    thread_sleep_ms(2500);
+    hpet_nmi_status(&c);
+    /* The comparator really off: no NMI arrives unclaimed either. */
+    uint64_t unclaimed_while_off = idt_unclaimed_nmis() - unclaimed;
+    hpet_nmi_test_resume();
+    struct hpet_nmi_status d, e;
+    hpet_nmi_status(&d);
+    thread_sleep_ms(2500);
+    hpet_nmi_status(&e);
+    KCHECK(!b.armed);
+    KCHECK(strstr(b.why_not, "end of a shutdown") != NULL);
+    KCHECK(c.nmis <= b.nmis + 1);               /* one already on its way at most */
+    KCHECK(unclaimed_while_off <= 1);
+    KCHECK(d.armed);
+    KCHECK(e.nmis >= d.nmis + 1);
 }

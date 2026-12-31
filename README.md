@@ -1845,7 +1845,9 @@ sectors* (never "verified": those are zeros), *Interrupted* (with the
 command that continues), *Source disappeared*, *Destination failure* or
 *Verification failed*. It never writes to the
 disk it reads, and refuses a file on that same disk (an encrypted
-volume on it counts as that disk too, for `recover` as well), a stick without
+volume on it counts as that disk too, for `recover` as well; judged on the
+folder it opened, and the image, its map, sums and `.sha256` are never
+written through a link left there), a stick without
 room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
 BitLocker partition stays encrypted.
 An exFAT stick that Windows or a camera didn't unmount cleanly is mounted
@@ -1855,7 +1857,10 @@ it, frees lost space, cuts a damaged file down to its readable part
 (and says which), fixes checksums, clears the "dirty" mark and mounts it
 again writable. It refuses what it doesn't fully understand (changing
 nothing), and never repairs a volume on the NVMe (FAT32 and exFAT alike,
-partitions and encrypted volumes included).
+partitions and encrypted volumes included). If the computer starts
+shutting down meanwhile, a repair stops at its next safe step (between
+folders or entry sets): what it fixed is written, an exFAT volume stays
+marked dirty, and running the repair again finishes it.
 `sudo selftest` runs each app's own self-test (all, or the ones named:
 `selftest notepad paint`) and ends with a line each: passed or FAILED.
 `sudo memtest` writes patterns into the RAM that is free and reads them

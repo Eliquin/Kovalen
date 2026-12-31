@@ -9,6 +9,8 @@
  *   hpet_nmi_handle(rip)    the NMI handler (idt.c, via watchdog_nmi):
  *                           true if the NMI was the HPET's. No locks.
  *   hpet_nmi_remapping_on() iommu.c, when interrupt remapping goes on
+ *   hpet_nmi_stop()         the end of a shutdown that halts the machine
+ *                           (shell/power.c): no more NMIs
  */
 #ifndef DRIVERS_SENSORS_HPET_NMI_H
 #define DRIVERS_SENSORS_HPET_NMI_H
@@ -25,6 +27,12 @@
 void hpet_nmi_start(void);
 bool hpet_nmi_handle(uint64_t rip);
 void hpet_nmi_remapping_on(void);
+/* No more NMIs (the comparator's interrupt off): for the end of a
+ * shutdown that halts every CPU ("It is now safe to turn off the
+ * computer") - the handler would see the CPUs stop ticking and a release
+ * kernel would reset the machine after HPET_NMI_RESET_S. Any context, no
+ * locks; nothing if it is not armed. */
+void hpet_nmi_stop(void);
 
 enum hpet_nmi_found {
     HPET_NMI_FOUND_NOTHING = 0,
@@ -77,5 +85,8 @@ bool hpet_nmi_should_reset(enum hpet_nmi_found found, uint64_t seconds, bool rel
  * thread were stuck; false: as they are. */
 void hpet_nmi_test_limits(uint32_t cpu_s, uint32_t thread_s);
 void hpet_nmi_test_freeze_rounds(bool frozen);
+/* Tests: armed again after hpet_nmi_stop (nothing if it never was, or
+ * still is). */
+void hpet_nmi_test_resume(void);
 
 #endif

@@ -80,8 +80,8 @@ static void drop_disk(void)
 {
     if (disk == NULL)
         return;
-    block_unregister(disk);
-    powercut_detach(disk);
+    if (block_unregister(disk) < 0 || powercut_detach(disk) < 0)
+        return;                         /* still in use: kept (a leak), never freed */
     ramdisk_destroy(disk);
     disk = NULL;
 }

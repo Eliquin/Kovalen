@@ -27,6 +27,8 @@
 #include "block/block.h"
 #include "shell/files.h"
 #include "shell/fsck_cmds.h"
+#include "shell/power.h"
+#include "sched/thread.h"
 #include "proc/cred.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
@@ -1171,4 +1173,180 @@ KTEST(exfat_format_cut_off_by_a_power_cut_leaves_no_half_made_volume)
     powercut_detach(disk);
     ramdisk_destroy(disk);
     disk = NULL;
+}
+
+/* ---------------------------------------- a repair the shutdown stops -- */
+
+/* Stops when asked for the `stop_at`-th time (counting from 1). */
+static uint32_t stop_at, stop_asks;
+
+static bool stop_on_count(void *unused)
+{
+    (void)unused;
+    return ++stop_asks == stop_at;
+}
+
+/*
+ * Review r1 of audit 13: a repair stops at its next safe step when asked
+ * (the shutdown), and only there. Three files - two with a wrong set
+ * checksum - lost clusters and the dirty mark; the repair is stopped at
+ * its first chance, then its second, and so on, each time from where the
+ * last one left the volume, until one runs to its end. Asked before any
+ * write, nothing changes; after any stop the volume is still marked dirty
+ * (it mounts read-only), shows no problem it didn't have, and every file
+ * reads as written; it stops between entry sets (more stops than its
+ * checks before the tree plus the bitmap's); and the run that ends leaves
+ * it clean, every file intact.
+ */
+KTEST(exfat_fsck_repair_stops_at_safe_steps_and_continues)
+{
+    KCHECK_EQ(setup(8 * 2048, 12), 0);
+    static uint8_t data[3][5000];
+    const char *names[3] = { MOUNT "/a.bin", MOUNT "/b.bin", MOUNT "/c.bin" };
+    for (int f = 0; f < 3; f++) {
+        for (size_t i = 0; i < sizeof data[f]; i++)
+            data[f][i] = pattern(i + (uint64_t)f * 1000);
+        KCHECK_EQ(put_file(names[f], data[f], sizeof data[f]), 0);
+    }
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    struct raw_set set;
+    KCHECK(raw_find("b.bin", &set));
+    set.set[2] ^= 0x5A;                                 /* its checksum wrong */
+    raw_store(&set, false);
+    KCHECK(raw_find("c.bin", &set));
+    set.set[3] ^= 0x33;
+    raw_store(&set, false);
+    raw_leak(geometry.cluster_count - 30, 10);
+    raw_boot_byte(0x6A, 2, -1);
+
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    uint32_t found = exfat_fsck_problems(&r);
+    KCHECK_EQ(r.bad_checksums, 2);
+    KCHECK_EQ(r.lost_clusters, 10);
+
+    /* Stopped at once: before a byte is written. */
+    uint8_t *before = kmalloc(64 * 512), *now = kmalloc(64 * 512);
+    KCHECK(before != NULL && now != NULL);
+    KCHECK_EQ(block_read(disk, 0, 64, before), 0);
+    stop_at = 1;
+    stop_asks = 0;
+    KCHECK_EQ(exfat_fsck_device_ex(disk, true, &r, NULL, NULL, stop_on_count, NULL), -ECANCELED);
+    KCHECK_EQ(r.repaired, 0);
+    KCHECK_EQ(block_read(disk, 0, 64, now), 0);
+    bool untouched = memcmp(before, now, 64 * 512) == 0;
+    kfree(before);
+    kfree(now);
+    KCHECK(untouched);
+
+    /* Then stopped at its 2nd, 3rd, ... chance, each from where it was. */
+    uint32_t stops = 1, last = found;
+    int err = -ECANCELED;
+    for (stop_at = 2; stop_at < 64 && err == -ECANCELED; stop_at++) {
+        stop_asks = 0;
+        err = exfat_fsck_device_ex(disk, true, &r, NULL, NULL, stop_on_count, NULL);
+        if (err != -ECANCELED)
+            break;
+        stops++;
+        KCHECK(boot_flags() & 2);                       /* still marked dirty */
+        KCHECK_EQ(fsck_device(false, &r), 0);
+        KCHECK_EQ(r.not_understood, 0);
+        KCHECK(exfat_fsck_problems(&r) <= last);        /* nothing new */
+        KCHECK(r.lost_clusters == 0 || r.lost_clusters == 10);
+        last = exfat_fsck_problems(&r);
+    }
+    KCHECK_EQ(err, 0);
+    KCHECK(r.dirty_cleared);
+    KCHECK(stops >= 4);                                 /* between entry sets, too */
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(exfat_fsck_problems(&r), 0);
+    KCHECK(!r.marked_dirty);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    KCHECK(!mounted_read_only());
+    for (int f = 0; f < 3; f++)
+        KCHECK(reads_pattern(names[f], sizeof data[f], (uint64_t)f * 1000));
+    KCHECK_CLEAN();
+    teardown();
+}
+
+/* The shutdown, for real (its ends replaced): the PROGRAMS phase waits
+ * while `hold_shutdown`, the end does nothing. */
+static volatile bool hold_shutdown;
+
+static void shutdown_waits(unsigned action)
+{
+    (void)action;
+    while (__atomic_load_n(&hold_shutdown, __ATOMIC_ACQUIRE))
+        thread_sleep_ms(5);
+}
+
+static void shutdown_nothing(unsigned action)
+{
+    (void)action;
+}
+
+static void shutdown_off(unsigned action, bool by_deadline)
+{
+    (void)action;
+    (void)by_deadline;
+}
+
+static void shutdown_starts(const char *name)
+{
+    (void)name;
+    hold_shutdown = true;
+    power_request(POWER_OFF);
+}
+
+static void shutdown_undone(void *unused)
+{
+    (void)unused;
+    fsck_test_after_unmount(NULL);
+    hold_shutdown = false;
+    power_test_install(NULL);
+}
+
+/* The console's `fsck DEV repair` sees a shutdown that starts while it
+ * runs (here: right after the unmount) and stops: the volume stays marked
+ * dirty, is not mounted again, and the console says what to do. */
+KTEST(exfat_console_repair_stops_when_the_computer_shuts_down)
+{
+    static char said[2048];
+    KCHECK(ktest_at_end(shutdown_undone, NULL));
+    KCHECK_EQ(setup(8 * 2048, 12), 0);
+    KCHECK_EQ(storage_unmount(MOUNT), 0);
+    raw_leak(geometry.cluster_count - 30, 5);
+    raw_boot_byte(0x6A, 2, -1);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+
+    struct power_test_hooks h;
+    memset(&h, 0, sizeof h);
+    for (int p = POWER_PHASE_PROGRAMS; p <= POWER_PHASE_HOLD; p++)
+        h.phase[p] = shutdown_nothing;
+    h.phase[POWER_PHASE_PROGRAMS] = shutdown_waits;
+    h.off = shutdown_off;
+    h.use_init = true;
+    KCHECK(power_test_install(&h));
+    fsck_test_after_unmount(shutdown_starts);
+    kprintf_capture(said, sizeof said);
+    cmd_fsck(MOUNT " repair");
+    kprintf_capture(NULL, 0);
+    fsck_test_after_unmount(NULL);
+    bool was_shutting_down = power_shutting_down();
+    hold_shutdown = false;
+    KCHECK(power_test_install(NULL));
+
+    KCHECK(was_shutting_down);
+    KCHECK(strstr(said, "the repair of ktexfatw stopped after 0 fixes") != NULL);
+    KCHECK(strstr(said, "is not mounted again: the computer is shutting down") != NULL);
+    KCHECK(boot_flags() & 2);                           /* still marked dirty */
+    KCHECK(vfs_mounted_at(MOUNT) == NULL);
+    struct exfat_fsck_report r;
+    KCHECK_EQ(fsck_device(false, &r), 0);
+    KCHECK_EQ(r.lost_clusters, 5);                      /* untouched */
+    KCHECK_EQ(fsck_device(true, &r), 0);                /* the next repair does it */
+    KCHECK(r.dirty_cleared);
+    KCHECK_EQ(storage_mount(disk, MOUNT, NULL), 0);
+    KCHECK_CLEAN();
+    teardown();
 }

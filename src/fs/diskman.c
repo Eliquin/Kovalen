@@ -1349,7 +1349,7 @@ static int op_create(struct run *r)
     ptable_usable(r->t, &first, &end);
     r->progress_low = 100;
     r->progress_high = 1000;
-    struct fat_progress progress = { fat_report, NULL, r };
+    struct fat_progress progress = { fat_report, NULL, r, NULL };
     err = fat_format_ex(dev, rq->label, end - rq->start, &progress);
     if (err < 0) {
         say(r, "Partition %s (%s) was created, but formatting it failed: %s. Format it "
@@ -1467,7 +1467,7 @@ static int op_format(struct run *r)
                 "change the type to linux for other systems to see it.", name);
         return 0;
     }
-    struct fat_progress progress = { fat_report, NULL, r };
+    struct fat_progress progress = { fat_report, NULL, r, NULL };
     if (exfat) {
         err = exfat_format(dev, r->rq->label, &progress);
         if (err < 0) {
@@ -2000,7 +2000,7 @@ static int op_check(struct run *r)
     }
     c->kind = kind;
     c->repair = repair;
-    c->progress = (struct fat_progress){ fat_report, fat_cancelled, r };
+    c->progress = (struct fat_progress){ fat_report, fat_cancelled, r, NULL };
     r->progress_low = 0;
     r->progress_high = 1000;
     /* Only FAT's check reports progress and can stop part way. */

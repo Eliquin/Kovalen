@@ -9,9 +9,12 @@
  * (audit 13): what reads easily first in big reads, the failed parts
  * trimmed and scraped after; a ddrescue map's states kept; Ctrl+C ends a
  * run whose read hangs; the source's unwritten cache never written onto
- * it; a hostile model never reaches the terminal; a map of many ranges.
+ * it; a hostile model never reaches the terminal; a map of many ranges;
+ * a link in the destination never sends a write onto the source (review
+ * r1 of audit 13).
  */
 #include "test/ktest.h"
+#include "test/ktest_disk.h"
 #include "shell/image_cmds.h"
 #include "fs/storage.h"
 #include "fs/fat.h"
@@ -639,6 +642,38 @@ static bool image_is_but(const char *path, struct block_device *src, uint64_t lo
     return ok;
 }
 
+/* The image is the disk, but for sector `skip` (not compared). */
+static bool image_is_skipping(const char *path, struct block_device *src, uint64_t skip)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, SOURCE_SECTORS * 512 + 1, &data, &size) < 0)
+        return false;
+    bool ok = size == SOURCE_SECTORS * 512;
+    uint8_t *sector = kmalloc(512);
+    for (uint64_t s = 0; ok && sector != NULL && s < SOURCE_SECTORS; s++)
+        ok = s == skip || (real_ops->read(src, s, 1, sector) == 0 &&
+                           memcmp(sector, (uint8_t *)data + s * 512, 512) == 0);
+    ok = ok && sector != NULL;
+    kfree(sector);
+    kfree(data);
+    return ok;
+}
+
+/* Sector `s` of the image holds id_source's own content (s > 0). */
+static bool image_sector_is_content(const char *path, uint64_t s)
+{
+    void *data;
+    size_t size;
+    if (vfs_read_whole(path, SOURCE_SECTORS * 512 + 1, &data, &size) < 0)
+        return false;
+    bool ok = size == SOURCE_SECTORS * 512;
+    for (size_t i = 0; ok && i < 512; i++)
+        ok = ((const uint8_t *)data)[s * 512 + i] == content(s, i);
+    kfree(data);
+    return ok;
+}
+
 static void drop_image(void)
 {
     vfs_unlink(IMG);
@@ -838,8 +873,13 @@ KTEST(shell_image_never_writes_the_source_and_tames_its_model)
     KCHECK(strstr(said_text, "not on it yet") != NULL);
     KCHECK_EQ(writes_watched, 0);
     KCHECK(strchr(said_text, 0x1b) == NULL && strchr(said_text, 0x07) == NULL);
-    /* The image is the disk as it is (sector 8000 not the cache's 0xEE). */
-    KCHECK(image_is(IMG, src));
+    /* The image is the disk as it was (sector 8000 its own content, not
+     * the cache's 0xEE). Compared with the disk now except sector 8000:
+     * the background flusher may write the cache's 0xEE there once the
+     * image is made (its writes are its own business, above) - which
+     * made this check flaky. */
+    KCHECK(image_is_skipping(IMG, src, 8000));
+    KCHECK(image_sector_is_content(IMG, 8000));
     char *map = text_of(IMG ".map");
     KCHECK(map != NULL && strchr(map, 0x1b) == NULL);
     kfree(map);
@@ -925,4 +965,83 @@ out:
     drop_source(src);
     drop(dst);
     vfs_rmdir(DST);
+}
+
+/* ---- links in the destination (review r1) ---------------------------------------- */
+
+#define LINKDIR "/tmp/ktimglink"
+#define VICTIM  "/ktimgsrcv/victim.bin"
+
+static struct block_device *link_src;
+
+static void drop_link_test(void *unused)
+{
+    (void)unused;
+    vfs_unlink(LINKDIR "/out.img");
+    vfs_unlink(LINKDIR "/out.img.map");
+    vfs_unlink(LINKDIR "/out.img.map.new");
+    vfs_unlink(LINKDIR "/out.img.sums");
+    vfs_unlink(LINKDIR "/out.img.sums.new");
+    vfs_unlink(LINKDIR "/out.img.sha256");
+    vfs_unlink(LINKDIR "/x.img");
+    vfs_rmdir(LINKDIR);
+    if (link_src != NULL) {
+        drop(link_src);
+        link_src = NULL;
+    }
+    vfs_rmdir("/ktimgsrcv");
+}
+
+/* The source: an exFAT RAM disk, mounted, holding a file. In the folder
+ * the copy goes to (/tmp: links can be made there), links point at that
+ * file: as the map's ".new" name, and as the image's own name. The
+ * source's file stays as it was; the copy refuses or fails instead. */
+KTEST(shell_image_never_writes_through_a_link_onto_the_source)
+{
+    KCHECK(ktest_at_end(drop_link_test, NULL));
+    link_src = ramdisk_create("ktimglsrc", 8 * 2048);
+    KCHECK(link_src != NULL);
+    struct ktest_exfat_layout layout;
+    KCHECK_EQ(ktest_make_exfat(link_src, 12, "KTLINK", &layout), 0);
+    link_src->ejected = true;
+    KCHECK_EQ(block_register(link_src), 0);
+    char where[FILE_PATH_MAX];
+    KCHECK_EQ(storage_mount_named_at("ktimglsrc", "/ktimgsrcv", where), 0);
+    static const char victim[] = "the rescued disk's own file\n";
+    struct vfs_file *f;
+    KCHECK_EQ(vfs_open(VICTIM, FILE_WRITE | FILE_CREATE, &f), 0);
+    KCHECK_EQ(vfs_write(f, victim, sizeof victim - 1), (long)sizeof victim - 1);
+    vfs_close(f);
+    KCHECK_EQ(vfs_sync_path(VICTIM), 0);
+    KCHECK_EQ(vfs_mkdir(LINKDIR), 0);
+    KCHECK_EQ(vfs_symlink(VICTIM, LINKDIR "/out.img.map.new"), 0);
+    KCHECK_EQ(vfs_symlink(VICTIM, LINKDIR "/x.img"), 0);
+
+    /* The map's ".new" a link: the map can't be saved, the run says so. */
+    healed = true;
+    capture();
+    cmd_image("ktimglsrc " LINKDIR "/out.img");
+    kprintf_capture(NULL, 0);
+    char *after = text_of(VICTIM);
+    KCHECK(after != NULL);
+    bool same = after != NULL && strcmp(after, victim) == 0;
+    kfree(after);
+    KCHECK(same);
+    KCHECK(strstr(said_text, "a link has the name of the image, its map or its sums there")
+           != NULL);
+    struct file_info info;
+    KCHECK_EQ(vfs_lstat(LINKDIR "/out.img.map.new", &info), 0);
+    KCHECK_EQ(info.type, FILE_TYPE_LINK);               /* left as it was */
+
+    /* The image's own name a link: refused before anything is read. */
+    capture();
+    cmd_image("--resume ktimglsrc " LINKDIR "/x.img");
+    KCHECK(said("is not a file") || said("can't be used to continue"));
+    capture();
+    cmd_image("ktimglsrc " LINKDIR "/x.img");
+    KCHECK(said("is not a file"));
+    after = text_of(VICTIM);
+    same = after != NULL && strcmp(after, victim) == 0;
+    kfree(after);
+    KCHECK(same);
 }

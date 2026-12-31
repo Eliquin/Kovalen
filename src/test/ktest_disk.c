@@ -12,6 +12,7 @@
 #include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "lib/string.h"
+#include "lib/klog.h"
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "lib/panic.h"
@@ -294,13 +295,22 @@ int powercut_attach(struct block_device *disk)
     return 0;
 }
 
-void powercut_detach(struct block_device *disk)
+int powercut_detach(struct block_device *disk)
 {
     if (disk == NULL || disk->ops->write != cut_write)
-        return;
+        return 0;
     /* Detached only once unregistered (block_unregister has waited for
-     * the writes in flight): nothing writes through the wrapper now. The
+     * the writes in flight): nothing writes through the wrapper now. A
+     * disk still on the list could have a flusher write that already
+     * found `cut` waiting on its lock - freeing it then would be a use
+     * after free (review r1). So that is refused, loudly, and the
+     * wrapper stays (a leak, never a crash): a test bug to fix. The
      * lock is taken all the same, to be sure of it. */
+    if (block_registered(disk)) {
+        klog_fail("powercut_detach: %s is still registered; the wrapper stays (unregister "
+                  "the disk first)", disk->name);
+        return -EBUSY;
+    }
     struct powercut *cut = cut_of(disk);
     mutex_lock(&cut->lock);
     __atomic_store_n(&disk->ops, cut->driver, __ATOMIC_RELEASE);
@@ -310,6 +320,7 @@ void powercut_detach(struct block_device *disk)
         current = NULL;
     kfree(cut->seen);
     kfree(cut);
+    return 0;
 }
 
 void powercut_arm(uint64_t budget)
@@ -463,9 +474,8 @@ void ktest_volume_drop(struct ktest_volume *v)
     if (v->mounted)
         ktest_volume_unmount(v);
     vfs_rmdir(v->mount);
-    if (block_unregister(v->disk) < 0)
+    if (block_unregister(v->disk) < 0 || powercut_detach(v->disk) < 0)
         return;                             /* in use: kept (a leak) */
-    powercut_detach(v->disk);
     ramdisk_destroy(v->disk);
     v->disk = NULL;
 }
