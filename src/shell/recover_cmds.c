@@ -104,6 +104,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 
 #define CHUNK          (64u * 1024)
 #define DEPTH_MAX      32
@@ -168,6 +169,7 @@ struct job {
     uint64_t staged;                /* the next staging file's number    */
     struct unseen unseen;
     bool     stopped;
+    bool     shutdown;              /* stopped: the computer shuts down  */
     bool     source_gone;
     int      fatal;                 /* DEST went wrong: stop everything  */
     /* SOURCE and DEST. */
@@ -582,6 +584,10 @@ static bool interrupted(struct job *j)
 {
     if (!j->stopped && shell_break_pressed(j->mark))
         j->stopped = true;
+    /* A shutdown from elsewhere: stop at the next step of the walk or
+     * the copy, so the disks can be switched off cleanly (audit 13). */
+    if (!j->stopped && power_shutting_down())
+        j->stopped = j->shutdown = true;
     return j->stopped || j->fatal != 0 || j->source_gone;
 }
 
@@ -1362,6 +1368,7 @@ static void run(const char *typed_from, const char *typed_into, bool partial)
     struct job *j = kzalloc(sizeof *j);
     struct block_device *src_held = NULL, *dst_held = NULL;
     struct names top = { 0 };
+    int hold = -1;                      /* power_hold's */
     if (from == NULL || into == NULL || to == NULL || real_from == NULL || real_into == NULL ||
         skip == NULL || real_to == NULL || name == NULL || j == NULL) {
         kprintf("recover: out of memory\n");
@@ -1546,6 +1553,14 @@ static void run(const char *typed_from, const char *typed_into, bool partial)
                 "copy a smaller folder, or onto a bigger disk.\n", into, need);
         goto out;
     }
+    /* The shutdown waits for the copy to stop (shell/power.h); taken
+     * before the staging folder is made, so a refusal leaves nothing. */
+    hold = power_hold("recover");
+    if (hold < 0) {
+        kprintf("recover: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing "
+                "was copied" : "too much disk work at once; try again later");
+        goto out;
+    }
     if (staging_ready(j, dst_fs.device) < 0)
         goto out;
     j->shown = 0;
@@ -1625,6 +1640,9 @@ static void run(const char *typed_from, const char *typed_into, bool partial)
     else if (j->fatal)
         kprintf("The disk being written to failed: %s. Free some room or use another disk, "
                 "then run the same command again.\n", error_name(j->fatal));
+    else if (j->shutdown)
+        kprintf("Stopped: the computer is shutting down. 'recover %s%s %s' continues after "
+                "the next start.\n", partial ? "--partial " : "", typed_from, typed_into);
     else if (j->stopped)
         kprintf("Interrupted by Ctrl+C. 'recover %s%s %s' continues.\n",
                 partial ? "--partial " : "", typed_from, typed_into);
@@ -1649,6 +1667,7 @@ static void run(const char *typed_from, const char *typed_into, bool partial)
                    (unsigned long)skipped, (unsigned long)missed, (unsigned long)j->relinked,
                    (unsigned long)j->renamed);
 out:
+    power_release(hold);
     if (j != NULL) {
         if (j->held != NULL)
             vfs_close(j->held);

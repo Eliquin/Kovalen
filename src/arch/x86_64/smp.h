@@ -114,6 +114,11 @@ void smp_pause_others(void);
 void smp_resume_others(void);
 /* Is the calling thread between the two? (For the test runner.) */
 bool smp_others_paused(void);
+/* The end of a shutdown that could not switch the power off (shell/
+ * power.c): every other CPU stops at a clean moment, as for a pause, and
+ * halts for good - nothing runs there any more, at the least power. The
+ * caller stays on its CPU and must not block afterwards. Never undone. */
+void smp_halt_others(void);
 
 /* After a fatal error: stop every other CPU (NMI), so nothing else runs
  * while the crash report is printed. Safe to call with anything held. */

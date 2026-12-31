@@ -40,6 +40,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 
 #define SHOWN_LINES 40
 
@@ -175,10 +176,11 @@ static void say_refusal(const char *name, const char *refusal, bool found)
         kprintf("  (SATA disks are written only with the boot option sata=rw)\n");
 }
 
+static void repair_held(const char *name, const char *path, bool mounted, uint64_t plug);
+
 /* Unmount, claim, repair, give back, mount again. */
 static void repair(const char *name, const char *path, bool mounted)
 {
-    struct cred me = cred_current();
     /* What may be written at all. */
     storage_lock();
     struct block_device *dev = block_get(name);
@@ -193,6 +195,25 @@ static void repair(const char *name, const char *path, bool mounted)
         say_refusal(name, refusal, found);
         return;
     }
+    /* The shutdown waits for a repair to end (shell/power.h): one is
+     * never cut off by the disks being switched off under it. */
+    int hold = power_hold("fsck repair");
+    if (hold < 0) {
+        kprintf("fsck: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing was "
+                "repaired" : "too much disk work at once; try again later");
+        return;
+    }
+    repair_held(name, path, mounted, plug);
+    power_release(hold);
+}
+
+/* repair's work, with the power hold taken. */
+static void repair_held(const char *name, const char *path, bool mounted, uint64_t plug)
+{
+    struct cred me = cred_current();
+    char reason[sizeof ((struct block_device *)0)->read_only_reason] = "";
+    const char *refusal;
+    struct block_device *dev;
 
     /* Unmounted first; the shell steps out of it. */
     char saved_cwd[FILE_PATH_MAX];
@@ -273,8 +294,11 @@ static void repair(const char *name, const char *path, bool mounted)
                        r->repaired, r->refused[0] ? ": " : "", r->refused);
     kfree(r);
 
-    /* Back where it was. */
-    if (mounted) {
+    /* Back where it was - not while the computer shuts down: the volumes
+     * are being unmounted, and one mounted now would be cut dirty. */
+    if (mounted && power_shutting_down()) {
+        kprintf("fsck: %s is not mounted again: the computer is shutting down.\n", name);
+    } else if (mounted) {
         char where[FILE_PATH_MAX];
         int again = storage_mount_named_at(name, path, where);
         struct fs_info info;

@@ -449,6 +449,37 @@ build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(RELEASE_OBJECT_LIST) $(
 	@sh tools/check_release_kernel.sh $@.new || { rm -f $@.new; exit 1; }
 	@mv -f $@.new $@
 
+# The TEST kernel for the end-to-end battery scripts (tests/battery-test.sh,
+# classic-shots.sh, sysmon-shots.sh): the same objects, except that
+# drivers/acpi/ec_sim_serial.c is compiled with KOVALEN_TEST_SIM=1 - a
+# thread reading `battery simulate ...` lines from COM2, since Terminals
+# run kosh and the kernel console is behind the desktop. Every other
+# kernel compiles that file empty. Only build/kovalen-sim.iso carries this
+# kernel, and it is never signed (signs_iso).
+SIM_HOOK_OBJECT := build/obj-sim/drivers/acpi/ec_sim_serial.o
+SIM_OBJECTS := $(patsubst build/obj/drivers/acpi/ec_sim_serial.o,$(SIM_HOOK_OBJECT),$(OBJECTS))
+$(SIM_HOOK_OBJECT): src/drivers/acpi/ec_sim_serial.c src/drivers/acpi/ec_sim_serial.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $< (test kernel)"
+	@gcc $(CFLAGS) -DKOVALEN_TEST_SIM=1 -c $< -o $@
+build/sim/kernel.elf: $(SIM_OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED)
+	@mkdir -p $(dir $@)
+	@echo "  LD   $@ (test kernel)"
+	@ld $(LDFLAGS) $(SIM_OBJECTS) -o $@.new
+	@grep -qF "Test serial input: listening on COM2" $@.new || \
+	    { echo "error: $@ has no test serial input (the patsubst did not match)"; \
+	      rm -f $@.new; exit 1; }
+	@mv -f $@.new $@
+
+# Checked, not assumed: the hook is in the test kernel and in no other.
+check-sim-hook: build/sim/kernel.elf build/kernel.elf $(if $(wildcard build/release/kernel.elf),build/release/kernel.elf)
+	@grep -qF "Test serial input" build/sim/kernel.elf
+	@for k in build/kernel.elf $(wildcard build/release/kernel.elf); do \
+	    if grep -qF "Test serial input" $$k; then \
+	        echo "error: $$k carries the test serial input"; exit 1; fi; done
+	@echo "  CHECK the test serial input is only in build/sim/kernel.elf"
+.PHONY: check-sim-hook
+
 # --- step 4: user programs -------------------------------------------------
 build/user/lib/%.o: user/lib/%.c GNUmakefile
 	@mkdir -p $(dir $@)
@@ -649,6 +680,11 @@ $(SHIP_RELEASE_KERNEL): build/release/kernel.elf
 	@mkdir -p $(dir $@)
 	@strip --strip-debug -o $@ $<
 
+SHIP_SIM_KERNEL := build/ship-sim/kernel.elf
+$(SHIP_SIM_KERNEL): build/sim/kernel.elf
+	@mkdir -p $(dir $@)
+	@strip --strip-debug -o $@ $<
+
 build/ship/bin/%: build/user/bin/%
 	@mkdir -p $(dir $@)
 	@strip --strip-debug -o $@ $<
@@ -718,6 +754,9 @@ build/release/files.b2: $(HASHED_FILES)
 build/release/hashes.b2: $(SHIP_RELEASE_KERNEL) build/release/files.b2
 	$(call make_hashes,$(SHIP_RELEASE_KERNEL),build/release/files.b2)
 
+build/sim/hashes.b2: $(SHIP_SIM_KERNEL) build/files.b2
+	$(call make_hashes,$(SHIP_SIM_KERNEL),build/files.b2)
+
 # Which firmware files there are: rewritten only when the list changes, so
 # deleting firmware/ also rebuilds the ISOs (without it).
 build/firmware.list: FORCE
@@ -728,6 +767,10 @@ FORCE:
 
 build/limine.conf: limine.conf GNUmakefile build/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS))
+
+# The battery scripts' stick: the same menu, with the test kernel's hash.
+build/sim/limine.conf: limine.conf GNUmakefile build/sim/hashes.b2 tools/secureboot/add_hashes.sh
+	$(call make_conf,limine.conf,$@,$(USER_PROGRAMS),build/sim/hashes.b2)
 
 build/limine-test.conf: tests/limine-test.conf GNUmakefile build/test/hashes.b2 tools/secureboot/add_hashes.sh
 	$(call make_conf,tests/limine-test.conf,$@,$(TEST_IMAGE_PROGRAMS),build/test/hashes.b2)
@@ -801,7 +844,7 @@ build/signing.list: FORCE
 # there adds the C# test programs (build/limine-csharp.conf; its list of
 # hashes is the fifth argument, CSHARP_ISO_INPUTS).
 iso_root_of = build/iso_root-$(basename $(notdir $(1)))
-signs_iso = $(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes)
+signs_iso = $(if $(filter build/kovalen-sim.iso,$(2)),,$(if $(or $(4),$(filter 1,$(SIGN_DEVELOPMENT))),yes))
 
 define make_iso
 	@echo "  ISO  $(2)"
@@ -854,6 +897,12 @@ CSHARP_ISO_INPUTS := $(ISO_INPUTS) build/csharp-test/hashes.b2 $(SHIP_RUST_PROGR
 
 kovalen.iso: build/limine.conf $(ISO_INPUTS) | $(LIMINE_DIR)
 	$(call make_iso,build/limine.conf,$@)
+
+# The development stick with the test kernel (build/sim/kernel.elf, above):
+# for the end-to-end battery scripts only. Never signed.
+build/kovalen-sim.iso: build/sim/limine.conf $(SHIP_SIM_KERNEL) build/sim/hashes.b2 $(ISO_INPUTS) \
+                       | $(LIMINE_DIR) check-sim-hook
+	$(call make_iso,build/sim/limine.conf,$@,,$(SHIP_SIM_KERNEL),build/sim/hashes.b2)
 
 # `make release`: the same stick with the release kernel and its own list
 # of hashes (src/boot/boot_policy.h, docs/SECURE_BOOT.md "The boot
@@ -1023,8 +1072,8 @@ test: test-scrollback
 # K step B's end-to-end check (tests/battery-test.sh): with the KTEST SSDT
 # the battery is run down from a Terminal (`battery simulate`): the tray
 # icon, the warnings, and at 2 % a clean shutdown by the kernel itself.
-test-battery: kovalen.iso | $(if $(filter test,$(MAKECMDGOALS)),test-scrollback)
-	tests/battery-test.sh
+test-battery: build/kovalen-sim.iso | $(if $(filter test,$(MAKECMDGOALS)),test-scrollback)
+	ISO=build/kovalen-sim.iso tests/battery-test.sh
 test: test-battery
 .PHONY: test-battery
 .PHONY: test-hw-faults

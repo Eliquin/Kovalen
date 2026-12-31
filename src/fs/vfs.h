@@ -552,6 +552,10 @@ int  vfs_sync_path(const char *path);
 /* Unmount everything (shutdown). Returns how many writable volumes stay
  * mounted because they are in use (read-only ones in use are normal). */
 int  vfs_unmount_all(void);
+/* The same, but the volume mounted at `keep` stays mounted (and is not
+ * counted): the shutdown keeps the kernel log's volume to the last, so
+ * what the unmount found reaches the kept log (audit 13). */
+int  vfs_unmount_all_but(const char *keep);
 
 /* Run fn(fs, arg) on the filesystem mounted exactly at `mount_path`, with
  * its lock held and counted as a user (so it can't be unmounted meanwhile).

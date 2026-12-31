@@ -272,6 +272,10 @@ int  block_claim(struct block_device *disk);
 void block_unclaim(struct block_device *disk);
 /* Is `dev`'s disk claimed? */
 bool block_claimed(const struct block_device *dev);
+/* The shutdown (shell/power.c, audit 13): wait until no disk is claimed
+ * (the one changing it is done), or until the tick `deadline`. 0, or
+ * -ETIMEDOUT with the name of a disk still claimed in name[size]. */
+int  block_wait_unclaimed(uint64_t deadline, char *name, size_t size);
 
 /*
  * Read sectors straight from the DRIVER, around the cache: what the disk

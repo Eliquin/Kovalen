@@ -28,6 +28,7 @@
 #include "lib/time.h"
 #include "mm/kheap.h"
 #include "lib/errno.h"
+#include "shell/power.h"
 #include "mm/pmm.h"
 #include "sched/thread.h"
 #include "arch/x86_64/percpu.h"
@@ -943,6 +944,18 @@ void shell_execute(char *line)
         line++;
     if (*line == '\0')
         return;                     /* empty line: do nothing */
+
+    /* A shutdown or restart is on its way (shell/power.h): nothing new
+     * starts - a mount, a disk change or a program now would be cut off
+     * by the disks being switched off (audit 13). */
+    if (power_shutting_down()) {
+        struct power_state state;
+        power_state_get(&state);
+        kprintf("The computer is %s (now: %s): no commands are taken any more.\n",
+                state.action == POWER_RESTART ? "restarting" : "shutting down",
+                power_phase_name(state.phase));
+        return;
+    }
 
     /* Split "echo hello world" into name "echo" and args "hello world". */
     char *args = line;

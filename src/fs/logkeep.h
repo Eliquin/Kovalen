@@ -49,6 +49,10 @@ void logkeep_detach(void);
 /* Write everything up to now (shutdown; and the thread's own beat). */
 void logkeep_flush(void);
 
+/* Where the kept log's volume is mounted ("/disk") into out[size]; false
+ * without one (the shutdown unmounts it last: storage_shutdown_end). */
+bool logkeep_mount_path(char *out, size_t size);
+
 /* Where the previous boot's log is ("/disk/Kovalen/Logs/kernel.1.log"),
  * into out[size]; false without a system disk. */
 bool logkeep_previous_path(char *out, size_t size);

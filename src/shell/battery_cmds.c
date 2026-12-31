@@ -182,6 +182,11 @@ static void simulate(const char *args)
         kprintf("battery: only root may simulate\n");
         return;
     }
+    battery_simulate(args);
+}
+
+void battery_simulate(const char *args)
+{
     while (*args == ' ')
         args++;
     if (strcmp(args, "off") == 0) {

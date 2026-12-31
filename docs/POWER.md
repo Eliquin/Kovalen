@@ -316,6 +316,46 @@ The interesting differences are:
   panel);
 - **wake-ups per second.**
 
+## Shutting down and restarting (src/shell/power.c, audit 13)
+
+Every way to switch off or restart goes through one state machine: the
+desktop's Shut down (through `initk`), the kernel console's `shutdown`
+and `reboot`, and the power policy (the battery empty, the lid, heat, the
+power button). There is one claim for a request that waits for `initk`
+and one for the save itself, so a second request joins the first instead
+of running beside it: the console says which shutdown is on its way and
+who asked, and waits for it.
+
+| Phase | What happens | Budget (normal / urgent) |
+|---|---|---|
+| asked | `initk` stops the services in order; its answer is read (a refusal, no answer in 5 s or no `initk`: the kernel saves at once) | 75 s / 8 s, then the kernel saves itself |
+| programs | no program starts any more (`-EBUSY`); every program gets SIGTERM, the rest are killed - all of them, paged by pid | 5 s + 2 s / 1 s + 1 s |
+| work | the disk manager's job (cancelled where that is safe), the console's `fsck repair`, `image` and `recover` (they stop at their next step, their state saved), disks still claimed | 30 s / 3 s |
+| network | the access point told goodbye | 0.5 s |
+| storage | every volume written and unmounted, the kept log's volume last, so the busy-volume warning and the phase times are in `kernel.log` | the save's deadline |
+| disks | the disks told the power is going | the save's deadline |
+| hold | "Shutting down..." stays up 2 s from the start of the save (the owner's choice) | 0 |
+| off | power off or reset; without ACPI power-off every CPU halts | |
+
+The whole save has a deadline: 120 s, or 30 s when urgent. A phase that
+hangs (a dead USB bridge) is then named in the log, the screen speaks
+again, and the machine switches off or restarts without it - the person
+never has to hold the power button. Each phase's time is logged
+(`Power: stopping programs: 812 ms`), the baseline for the Legion.
+
+An urgent request (the battery empty, a thermal zone at `_CRT`) tells
+`initk` (`INIT_POWER_URGENT`: the services get 5 s in all) and uses the
+short budgets; it also makes a normal shutdown that is already on its
+way urgent. While a shutdown is on its way the kernel console takes no
+commands, and kernel disk work (`power_hold`) is refused.
+
+Tests: `make test-one KTEST=shutdown` (`src/shell/power_test.c`: one save
+for requests from every path at once, the console joining, `initk`'s
+answer, the urgent budget, the deadline, the work phase, no new programs,
+every program stopped past 128) and `initk_urgent` (`src/proc/
+initk_run_test.c`); end to end, `make test-battery` (an empty battery
+shuts down cleanly) and `make test-service-kill`.
+
 ## Not covered yet (and why)
 
 These are debt rows proposed for PLAN.md. Each is shown as "unavailable"
