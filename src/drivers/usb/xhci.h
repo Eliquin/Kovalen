@@ -183,6 +183,9 @@ uint64_t xhci_test_stale_bulk_events(void);
  * completion codes the driver makes up: no event in time, device or
  * controller broken, device forgotten while the transfer waited. */
 void xhci_test_fake_bulk_timeout(struct xhci *x, uint32_t ms);
+/* K1190 F1: the fake disk's last bulk wait: wake-ups that found nothing
+ * new (a stale permit on its semaphore). */
+uint32_t xhci_test_fake_storage_empty_wakes(struct xhci *x);
 #define XHCI_TEST_CC_TIMEOUT 0x100u
 #define XHCI_TEST_CC_BROKEN  0x101u
 #define XHCI_TEST_CC_GONE    0x102u

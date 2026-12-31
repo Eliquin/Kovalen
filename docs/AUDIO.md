@@ -305,6 +305,22 @@ the same (a device switched or restarted meanwhile: the answer is dropped
 and asked again next time). So the mixer thread sends no codec command in
 its steady state, and a slow codec never holds up the mixing or a
 program's sound. Test: `a_slow_headphone_jack_answer_does_not_hold_the_mixer`
-(an 800 ms answer: the lock stays free, the mixer keeps its passes). The
-microphone jack, looked at only while recording, is still asked by the
-mixer thread (K1301).
+(an 800 ms answer: the lock stays free, the mixer keeps its passes).
+
+The microphone jack, looked at only while recording, is asked by the same
+thread the same way (K1301): `capture_jack_watch_locked` notes whether the
+input records and a count of its starts and stops, `capture_jack_sense`
+asks without the lock, and `capture_jack_apply_locked` restarts the input
+on the other source if the answer changed - unless it stopped or
+restarted meanwhile. Test: `a_slow_microphone_jack_answer_does_not_hold_the_mixer`.
+So the mixer thread sends no codec command at all while it runs, and its
+passes never wait behind a slow jack answer on `verb_lock` either.
+
+What still sends codec commands under the audio lock: a stream's start
+and stop (the input's path set-up) and a volume change. One of those may
+now wait behind the jack thread's command in flight - one command at
+most: the mutex hands `verb_lock` to a waiter at the jack thread's next
+release, and a codec answers its commands in order anyway (K1302).
+`verb_lock` itself is tested by `codec_commands_from_several_threads_take_turns`
+(three threads, every command made slow: never two inside the driver at
+once, every answer right).

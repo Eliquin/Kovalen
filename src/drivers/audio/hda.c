@@ -207,10 +207,12 @@ struct hda_controller {
 
     /* Commands. One at a time, under `verb_lock` (K1193): the audio
      * layer's lock covers every other call into the driver, but the
-     * headphone jack is sensed without it (audio.c, THE JACK THREAD), so
-     * the command rings, `immediate`, the counters and the codecs' `dead`
-     * marks have a lock of their own. Taken inside the audio layer's
-     * lock, never around it. */
+     * jacks are sensed without it (audio.c, THE JACK THREAD), so the
+     * command rings and `immediate` have a lock of their own. The
+     * counters (verbs, waits, stray) and the codecs' `dead` marks are
+     * written under it too but read without it (the report, a stream's
+     * start): atomic. Taken inside the audio layer's lock, never around
+     * it. */
     struct mutex verb_lock;
     phys_addr_t rings_phys;         /* one page: CORB at 0, RIRB at 2048     */
     volatile uint32_t *corb;
@@ -361,7 +363,7 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
     wr8(c, REG_RIRBSTS, 0x05);
     if (c->irq)
         while (semaphore_trydown(&c->answered)) {}      /* earlier answers' */
-    c->verbs++;
+    __atomic_add_fetch(&c->verbs, 1, __ATOMIC_RELAXED);
     unsigned address = command >> 28;
     unsigned wp = (rd16(c, REG_CORBWP) & 0xFF) % c->corb_entries;
     wp = (wp + 1) % c->corb_entries;
@@ -383,7 +385,7 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
             /* WHICH ANSWER IS WHOSE (the top). */
             unsigned from = extra & 0xF;
             if (c->outstanding[from] == 0) {
-                c->stray++;                 /* nobody asked that codec */
+                __atomic_add_fetch(&c->stray, 1, __ATOMIC_RELAXED);    /* nobody asked that codec */
                 continue;
             }
             if (--c->outstanding[from] != 0 || from != address)
@@ -401,7 +403,7 @@ static bool ring_command(struct hda_controller *c, uint32_t command, uint32_t *r
                 return false;
             /* By interrupt: sleep until it says the answer came (5 ms at
              * most, then look anyway: a lost interrupt only costs time). */
-            c->waits++;
+            __atomic_add_fetch(&c->waits, 1, __ATOMIC_RELAXED);
             if (c->irq)
                 semaphore_down_timeout(&c->answered, 5);
             else
@@ -435,12 +437,56 @@ bool hda_command(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
     return ok;
 }
 
+/* Tests (K1193): every command - or only verb `test_slow_verb_id`, 12-bit
+ * verbs - takes `test_slow_verb_ms` longer (a slow codec), and how many
+ * commands were inside send_verb at once at most is kept (verb_lock
+ * makes it 1). */
+static uint32_t test_slow_verb_ms, test_slow_verb_id;
+static int test_in_verb, test_most_in_verb;
+
+static void test_slow_verb(uint32_t verb)
+{
+    uint32_t ms = __atomic_load_n(&test_slow_verb_ms, __ATOMIC_ACQUIRE);
+    if (ms == 0)
+        return;
+    uint32_t id = __atomic_load_n(&test_slow_verb_id, __ATOMIC_ACQUIRE);
+    if (id != 0 && (verb >> 8) != id)
+        return;
+    int in = __atomic_add_fetch(&test_in_verb, 1, __ATOMIC_ACQ_REL);
+    int most = __atomic_load_n(&test_most_in_verb, __ATOMIC_ACQUIRE);
+    while (in > most &&
+           !__atomic_compare_exchange_n(&test_most_in_verb, &most, in, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        ;
+    thread_sleep_ms(ms);
+    __atomic_sub_fetch(&test_in_verb, 1, __ATOMIC_ACQ_REL);
+}
+
+void hda_test_slow_verbs(uint32_t ms, uint32_t verb_id)
+{
+    __atomic_store_n(&test_slow_verb_id, verb_id, __ATOMIC_RELEASE);
+    __atomic_store_n(&test_most_in_verb, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&test_slow_verb_ms, ms, __ATOMIC_RELEASE);
+}
+
+bool hda_test_slow_verbs_disarm(void)
+{
+    return __atomic_exchange_n(&test_slow_verb_ms, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+int hda_test_most_verbs_at_once(void)
+{
+    return __atomic_load_n(&test_most_in_verb, __ATOMIC_ACQUIRE);
+}
+
 /* hda_command's work, under c->verb_lock. */
 static bool send_verb(struct hda_controller *c, struct hda_codec *codec, uint8_t nid,
                       uint32_t verb, uint32_t *response)
 {
-    if (c->dead || codec->dead || __atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
+    if (c->dead || __atomic_load_n(&codec->dead, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&c->iommu_stop, __ATOMIC_ACQUIRE) != 0)
         return false;
+    test_slow_verb(verb);
     uint32_t command = (uint32_t)codec->address << 28 | (uint32_t)nid << 20 | (verb & 0xFFFFF);
     if (!c->immediate) {
         if (ring_command(c, command, response))
@@ -460,7 +506,7 @@ static bool send_verb(struct hda_controller *c, struct hda_codec *codec, uint8_t
     } else if (immediate_command(c, command, response)) {
         return true;
     }
-    codec->dead = true;
+    __atomic_store_n(&codec->dead, true, __ATOMIC_RELEASE);
     klog_warn("HDA: codec %u at %02x:%02x.%u stopped answering; it is no longer used",
               codec->address, c->pci->bus, c->pci->slot, c->pci->function);
     return false;
@@ -784,8 +830,8 @@ void hda_test_interrupt_info(struct hda_interrupt_info *out)
     out->irq = c->irq;
     out->mode = c->msi.mode;
     out->interrupts = c->irq ? pci_msi_count(&c->msi, 0) : 0;
-    out->verbs = c->verbs;
-    out->waits = c->waits;
+    out->verbs = __atomic_load_n(&c->verbs, __ATOMIC_RELAXED);
+    out->waits = __atomic_load_n(&c->waits, __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------- the audio device -- */
@@ -793,6 +839,17 @@ void hda_test_interrupt_info(struct hda_interrupt_info *out)
 static struct hda_controller *controller_of(struct audio_device *d)
 {
     return d->driver;
+}
+
+/* Tests (K1193): ask the playing codec its vendor id (a command that
+ * changes nothing) without the audio lock; true if the answer is the one
+ * the probe read. */
+bool hda_test_ask_vendor(struct audio_device *d)
+{
+    struct hda_controller *c = controller_of(d);
+    uint32_t answer = 0;
+    return hda_command(c, c->codec, 0, 0xF00u << 8 | 0x00u /* GET_PARAMETER vendor */, &answer) &&
+           answer == c->codec->vendor_id;
 }
 
 static bool stream_reset(struct hda_controller *c)
@@ -1041,7 +1098,7 @@ static const struct hda_input *input_choose(struct hda_controller *c)
 static bool in_start(struct audio_device *d)
 {
     struct hda_controller *c = controller_of(d);
-    if (c->dead || c->in_codec->dead)
+    if (c->dead || __atomic_load_n(&c->in_codec->dead, __ATOMIC_ACQUIRE))
         return false;
     const struct hda_input *in = input_choose(c);
     if (c->in_path != NULL && c->in_path != in)
@@ -1157,7 +1214,8 @@ static bool input_setup(struct hda_controller *c)
         c->in_codec = c->codec;
     } else {
         for (unsigned i = 0; i < 15 && c->in_codec == NULL; i++)
-            if (c->codecs[i] != NULL && !c->codecs[i]->dead && c->codecs[i]->input_count > 0)
+            if (c->codecs[i] != NULL && !__atomic_load_n(&c->codecs[i]->dead, __ATOMIC_ACQUIRE) &&
+                c->codecs[i]->input_count > 0)
                 c->in_codec = c->codecs[i];
     }
     if (c->in_codec == NULL) {
@@ -1417,5 +1475,5 @@ void hda_test_rirb_push(struct hda_controller *c, uint32_t value, uint32_t extra
 
 uint64_t hda_test_stray_answers(const struct hda_controller *c)
 {
-    return c->stray;
+    return __atomic_load_n(&c->stray, __ATOMIC_RELAXED);
 }

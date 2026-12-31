@@ -102,7 +102,12 @@ If it stops early, the last lines say why. Some likely failures:
   on is joined again by itself (unless Wi-Fi was switched off in Kovalen
   meanwhile). To check on the Legion: switch it off while connected
   (`wifi log` shows `iwl: radio switch: off` and `the radio is switched
-  off by the Wi-Fi key or switch`), then on again.
+  off by the Wi-Fi key or switch`), then on again. While it is off, the
+  log must stay quiet: repeated `starting ...` or `radio switching on`
+  lines four times a second would mean the card reads its switch as on
+  while it is held in reset (K1303). If Wi-Fi was switched off in Kovalen
+  and the switch comes on, the card is not started at all until Wi-Fi is
+  switched on (`Wi-Fi stays off, as chosen`).
 - **`no ALIVE: CSR_INT ...`**: the firmware didn't start. This is the
   most likely place for a mistake in the driver, and the register
   values in that line are exactly what is needed to fix it.
