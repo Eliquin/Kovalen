@@ -27,6 +27,7 @@
 #include "mm/page_cache.h"
 #include "mm/user_memory.h"
 #include "proc/process.h"
+#include "proc/accounts.h"
 #include "fs/vfs.h"
 #include "arch/x86_64/stacktrace.h"
 #include "arch/x86_64/probe.h"
@@ -205,13 +206,25 @@ static size_t programs_after(int64_t max_pid, int64_t *pids, size_t max, char *n
     size_t count = 0;
     if (size > 0)
         names[0] = '\0';
+    /* The account service is the one program meant to outlive a test:
+     * the kernel starts it again on demand (accounts_service_start) and
+     * every later test that logs in needs it, so a test that brought it
+     * back left the system as it should be. Killing it would fail every
+     * account test after (found by the first broad run). */
+    int64_t service_pid = -1;
+    struct process *service = accounts_service_process();
+    if (service != NULL) {
+        service_pid = service->pid;
+        process_put(service);
+    }
     for (int64_t after = max_pid;;) {
         size_t n = process_list(proc_look, PIDS_PER_LOOK, after);
         int64_t most = after;
         for (size_t i = 0; i < n; i++) {
             if (proc_look[i].pid > most)
                 most = proc_look[i].pid;
-            if (proc_look[i].state != PROCESS_ENTRY_RUNNING)
+            if (proc_look[i].state != PROCESS_ENTRY_RUNNING ||
+                proc_look[i].pid == service_pid)
                 continue;
             if (count < max)
                 pids[count] = proc_look[i].pid;

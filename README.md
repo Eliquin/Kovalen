@@ -1995,7 +1995,8 @@ paused, interrupts off, the thread acting as another account, any fault
 switch or test hook still armed (the table in `src/test/ktest_knobs.c`;
 a test file's own state - a pretend battery, an apps folder - goes back
 through `ktest_at_end`), and programs it started that still run 5 s
-after it ended (killed and named). Kernel threads it started that still
+after it ended (killed and named; the account service, which the kernel
+starts again on demand, is left running). Kernel threads it started that still
 run get a `note:` line (some start for good on first use). A test that
 never ends is named by the runner's watchdog after 600 s
 (`ktest.timeout=SECONDS`, 0: no limit), with where the runner waits, its
