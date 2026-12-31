@@ -181,7 +181,7 @@ static int settle_rights(const struct file_save *s)
     return err;
 }
 
-int file_save_commit(struct file_save *s)
+int file_save_seal(struct file_save *s)
 {
     if (s->handle < 0)
         return -EBADF;
@@ -193,11 +193,33 @@ int file_save_commit(struct file_save *s)
     s->handle = -1;
     if (err == 0)
         err = closed;
-    if (err == 0)
-        err = failing_at(FILE_SAVE_FAIL_REPLACE) ? -EIO : file_replace(s->temp, s->path);
-    if (err < 0)
+    if (err < 0) {
         file_delete(s->temp);
-    s->temp[0] = '\0';
+        s->temp[0] = '\0';
+    }
+    return err;
+}
+
+int file_save_put_in_place(struct file_save *s)
+{
+    if (s->handle >= 0 || s->temp[0] == '\0')
+        return -EBADF;                  /* not sealed, or finished */
+    int err = failing_at(FILE_SAVE_FAIL_REPLACE) ? -EIO : file_replace(s->temp, s->path);
+    if (err == 0)
+        s->temp[0] = '\0';
+    return err;                         /* failed: still at s->temp */
+}
+
+int file_save_commit(struct file_save *s)
+{
+    int err = file_save_seal(s);
+    if (err < 0)
+        return err;
+    err = file_save_put_in_place(s);
+    if (err < 0) {
+        file_delete(s->temp);
+        s->temp[0] = '\0';
+    }
     return err;
 }
 

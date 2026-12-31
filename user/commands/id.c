@@ -45,6 +45,11 @@ int main(int argc, char **argv)
     if (argc == 2) {
         struct account_entry list[ACCOUNT_LIST_MAX];
         long n = account_list(list, ACCOUNT_LIST_MAX);
+        if (n < 0) {
+            /* The list's own failure, not "no account" (audit 16, L8). */
+            command_error(&c, (int)n, "can't list the accounts: %s", error_name((int)n));
+            return command_end(&c);
+        }
         long i = 0;
         while (i < n && strcmp(list[i].name, argv[1]) != 0)
             i++;

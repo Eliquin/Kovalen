@@ -25,7 +25,7 @@ static void remove_folder(const char *typed)
         return;
     }
     if (err == 0 && c.preview) {
-        command_print(&c, "Would remove the folder %s (if it is empty)\n", path);
+        command_would(&c, "Would remove the folder %s (if it is empty)", path);
         return;
     }
     if (err == 0)
@@ -62,6 +62,11 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(file, 2, out, sizeof out) == 1 &&
                             command_contains(out, "not a folder: use rm"), "a file refused");
     COMMAND_CHECK(failures, file_delete(inner) == 0, "empty it");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "rmdir", "--preview", "--json", path };
+    COMMAND_CHECK(failures, command_run_capture(pj, 4, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":") &&
+                            file_stat(path, &info) == 0, "--preview --json");
     COMMAND_CHECK(failures, command_run_capture(full, 2, out, sizeof out) == 0 &&
                             file_stat(path, &info) == -ENOENT, "an empty one goes");
     command_scratch_remove(dir);

@@ -1597,6 +1597,29 @@ static void test_root(void)
     CHECK_STR(r.info, "This package can't be installed: not a .kapp.");
     root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
     CHECK_EQ(start_calls, 0);
+    /* A package whose title turns text around (U+202E), or a version
+     * with a zero-width space: refused, never shown (audit 16, R2-6). */
+    root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
+    strlcpy(conf.title, "Hello \xE2\x80\xAEwodniW", sizeof conf.title);
+    rootask_package(&r, &conf, sha);
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EIO);
+    CHECK(strstr(r.info, "can't show as they are") != NULL);
+    CHECK(strstr(r.what, "\xE2\x80\xAE") == NULL);
+    root_send(&r, ROOT_MSG_OK, KUI_SOURCE_PERSON, NULL, 0);
+    CHECK_EQ(start_calls, 0);
+    root_ready(&r, WM_ROOT_INSTALL_APP, 0, "/home/person/hello.kapp");
+    strlcpy(conf.title, "Hello Window", sizeof conf.title);
+    strlcpy(conf.version, "1.\xE2\x80\x8B" "0", sizeof conf.version);
+    rootask_package(&r, &conf, sha);
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EIO);
+    strlcpy(conf.version, "1.0", sizeof conf.version);
+    /* ...and an account or app name the same way. */
+    CHECK(rootask_init(&r, WM_ROOT_DELETE_ACCOUNT, 0, "x", "bob\xE2\x80\xAE"));
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+    CHECK(strstr(r.what, "\xE2\x80\xAE") == NULL);
+    CHECK(strstr(r.info, "can't show as they are") != NULL);
+    CHECK(rootask_init(&r, WM_ROOT_UNINSTALL_APP, 0, "x", "paint"));
+    CHECK_EQ(r.phase, ROOTASK_ASKING);
     CHECK_EQ(rootask_what_height(&r), 22);              /* a short line: one line */
     test_package_image();
     root_ready(&r, WM_ROOT_UNINSTALL_APP, WM_ROOT_OPTION_DELETE, "paint");
@@ -1654,6 +1677,19 @@ static void test_root(void)
     CHECK(strstr(r.info, "does not allow") != NULL);
     CHECK_EQ(r.phase, ROOTASK_DONE);
     CHECK_EQ(r.status, -EPERM);
+    /* A program the kernel refuses after root's password on the secure
+     * screen (not the boot image's file): the kernel logged that itself;
+     * the dialog never tells it again as refused "before it asked for a
+     * password" - not when shown again, not at its end (audit 16, R2-2). */
+    refusals_told = 0;
+    root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/settings");
+    CHECK_EQ(r.phase, ROOTASK_SECURE);
+    root_answer(&r, -EPERM);
+    CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
+    CHECK(strstr(r.info, "kernel refused") != NULL);
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    rootask_tell_refusal(&r);
+    CHECK_EQ(refusals_told, 0);
     root_ready(&r, WM_ROOT_UNINSTALL_APP, 0, "paint");
     root_answer(&r, -ESRCH);
     CHECK(strstr(r.info, "program that asked has ended") != NULL);
@@ -1825,6 +1861,13 @@ static void test_root_program(void)
     CHECK_EQ(start_calls, 1);
     CHECK(r.phase == ROOTASK_DONE && r.status == -EPERM);
     CHECK(strstr(r.info, "kernel refused") != NULL);
+    /* ...and that refusal is the kernel's own, logged by it: the window
+     * coming back to the front, or the dialog ending, never tells it as
+     * one "before a password was asked" (audit 16, R2-2). */
+    refusals_told = 0;
+    root_send(&r, ROOT_MSG_SHOWN, KUI_SOURCE_PROGRAM, NULL, 1);
+    rootask_tell_refusal(&r);
+    CHECK_EQ(refusals_told, 0);
     /* An argument of spaces, or with spaces at its edges, is shown in
      * quotes: it can't pass for another line or argument (review 5c). */
     root_ready(&r, WM_ROOT_RUN_PROGRAM, 0, "/bin/files \"   \" \" x \"");

@@ -1079,17 +1079,23 @@ static void key(const struct input_event *e)
     case KEY_BACKSPACE:
         erase_last(field());
         break;
-    default:
-        if (e->codepoint < 0x20 || e->codepoint == 0x7F || (e->modifiers & (MOD_CTRL | MOD_ALT)))
+    default: {
+        /* kui's rules, AltGr characters included (keys.c, R2-1). */
+        uint32_t text[LOGIN_KEY_TEXT_MAX];
+        size_t n = login_key_text(e, text);
+        if (n == 0)
             return;
-        /* Names are lower case: type "Alice", get "alice". */
-        uint32_t c = e->codepoint;
-        if (step == STEP_NAME && c >= 'A' && c <= 'Z')
-            c += 32;
-        type_into(field(), c);
+        for (size_t i = 0; i < n; i++) {
+            /* Names are lower case: type "Alice", get "alice". */
+            uint32_t c = text[i];
+            if (step == STEP_NAME && c >= 'A' && c <= 'Z')
+                c += 32;
+            type_into(field(), c);
+        }
         if (step != STEP_PASSWORD || waiting_ms() == 0)
             say("", false);
         break;
+    }
     }
     draw();
 }

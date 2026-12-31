@@ -110,6 +110,11 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(preview, 5, out, sizeof out) == 0 &&
                             command_contains(out, "Would choose UTC+01:00 (Berlin)"),
                   "--preview");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "timezone", "--preview", "--json", "set", "+01:00", "Berlin" };
+    COMMAND_CHECK(failures, command_run_capture(pj, 6, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":"),
+                  "--preview --json");
     printf("timezone selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
@@ -150,7 +155,7 @@ int main(int argc, char **argv)
     if (used == 0)
         strlcpy(z.name, offset, sizeof z.name);
     if (c.preview) {
-        command_print(&c, "Would choose %s (%s)\n", offset, z.name);
+        command_would(&c, "Would choose %s (%s)", offset, z.name);
         return command_end(&c);
     }
     int err = clock_set_zone(&z);

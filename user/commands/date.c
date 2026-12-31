@@ -133,6 +133,11 @@ static int selftest(void)
     const char *preview[] = { "date", "--preview", "set", "2030-01-01", "10:00" };
     COMMAND_CHECK(failures, command_run_capture(preview, 5, out, sizeof out) == 0 &&
                             command_contains(out, "Would set the clock"), "--preview");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "date", "--preview", "--json", "set", "2030-01-01", "10:00" };
+    COMMAND_CHECK(failures, command_run_capture(pj, 6, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":"),
+                  "--preview --json");
     const char *bad[] = { "date", "set", "soon" };
     COMMAND_CHECK(failures, command_run_capture(bad, 3, out, sizeof out) == 2,
                   "a bad date is refused");
@@ -168,7 +173,7 @@ int main(int argc, char **argv)
     time_from_unix(when, &dt);
     time_format(&dt, shown);
     if (c.preview) {
-        command_print(&c, "Would set the clock to %s\n", shown);
+        command_would(&c, "Would set the clock to %s", shown);
         return command_end(&c);
     }
     int err = clock_set_seconds(when);

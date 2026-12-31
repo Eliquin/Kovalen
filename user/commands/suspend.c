@@ -24,7 +24,7 @@ static void act(const char *word)
     if (command_find_process(&c, word, &p) < 0)
         return;
     if (c.preview) {
-        command_print(&c, "Would suspend process %ld (%s)\n", (long)p.pid, p.name);
+        command_would(&c, "Would suspend process %ld (%s)", (long)p.pid, p.name);
         return;
     }
     int err = process_suspend(p.pid);
@@ -84,6 +84,11 @@ static int selftest(void)
     const char *preview[] = { "suspend", "--preview", pid_text };
     COMMAND_CHECK(failures, command_run_capture(preview, 3, out, sizeof out) == 0 &&
                             command_contains(out, "Would suspend"), "--preview");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "suspend", "--preview", "--json", pid_text };
+    COMMAND_CHECK(failures, command_run_capture(pj, 4, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":"),
+                  "--preview --json");
     int code;
     kill(pid);
     COMMAND_CHECK(failures, wait_child(pid, &code) == pid, "the sleeper ended");

@@ -1632,6 +1632,7 @@ host-tests: image-limits-host-test
 LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/programs/login/backdrop.c user/programs/login/welcome.c \
                       user/programs/login/rootprompt.c user/programs/login/face.c \
+                      user/programs/login/keys.c src/input/keymap.c \
                       user/lib/caldate.c src/lib/time.c src/lib/format.c \
                       user/look/glyphs.c user/kui/theme.c \
                       user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
@@ -1639,6 +1640,7 @@ LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/gfx/png.c user/gfx/inflate.c user/gfx/jpeg.c user/gfx/gif.c \
                       user/gfx/exif.c
 build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/look/glyphs.h \
+                       src/input/keymap.h src/abi/input.h \
                        user/include/keyboard_layouts.h user/include/calendar.h \
                        user/include/system_prefs.h user/include/desktop_prefs.h GNUmakefile
 	@mkdir -p $(dir $@)

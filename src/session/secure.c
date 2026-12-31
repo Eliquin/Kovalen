@@ -59,7 +59,14 @@
 #include "lib/format.h"
 #include "lib/sha256.h"
 
-#define SECURE_PROGRAM   "login"
+/* The secure screen reads the person's password and root's, so it is the
+ * boot image's own /bin/login, judged on the file opened (SPAWN_BOOT_IMAGE,
+ * as rootrun.c's start): never an installed app named "login", which a
+ * bare name falls back to when /bin/login is missing - left out by
+ * verified boot, say (audit 16, R2-3). Without it the screen doesn't
+ * start, and a locked session stays covered and ends (give_up). */
+#define SECURE_PROGRAM   "/bin/login"
+#define SECURE_FLAGS     (SPAWN_NEW_GROUP | SPAWN_HOLD | SPAWN_BOOT_IMAGE)
 #define POLL_MS          200
 #define FAILS_MAX        3          /* ended while locked, within ...      */
 #define FAILS_WINDOW_MS  60000      /* ... a minute: the session ends     */
@@ -158,8 +165,7 @@ static int start_screen(int why, uint64_t request)
     screen_request = why == LOGIN_SECURE_ROOT ? request : 0;
     unlocked_by_it = false;
     spin_unlock_irqrestore(&secure_lock, f);
-    int err = process_spawn_as(argv[0], argv, argc, NULL, "/", SPAWN_NEW_GROUP | SPAWN_HOLD,
-                               &nobody, &p);
+    int err = process_spawn_as(argv[0], argv, argc, NULL, "/", SECURE_FLAGS, &nobody, &p);
     if (err < 0) {
         klog_fail("Session: can't start the secure screen: %s", error_name(err));
         return err;

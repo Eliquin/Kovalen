@@ -39,7 +39,7 @@ static void change(const char *spec, const char *typed)
     command_mode_text(info.type, info.mode, was);
     command_mode_text(info.type, mode, asked);
     if (c.preview) {
-        command_print(&c, "Would change the permissions of %s from %s to %s\n", path, was + 1,
+        command_would(&c, "Would change the permissions of %s from %s to %s", path, was + 1,
                       asked + 1);
         return;
     }
@@ -106,6 +106,12 @@ static int selftest(void)
                             command_contains(out, "from rw-r--r-- to rw-------") &&
                             file_stat(a, &info) == 0 && (info.mode & 0777) == 0644,
                   "--preview changes nothing");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "chmod", "--preview", "--json", "600", a };
+    COMMAND_CHECK(failures, command_run_capture(pj, 5, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":") &&
+                            file_stat(a, &info) == 0 && (info.mode & 0777) == 0644,
+                  "--preview --json");
     const char *x[] = { "chmod", "u+x", a };
     COMMAND_CHECK(failures, command_run_capture(x, 3, out, sizeof out) == 0 &&
                             command_contains(out, "to rwxr--r--") &&

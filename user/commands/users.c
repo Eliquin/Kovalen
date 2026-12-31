@@ -106,14 +106,20 @@ static int list(void)
     return command_end(&c);
 }
 
-static bool exists(const char *name)
+/* 1: there is an account `name`; 0: there isn't; or the list's error,
+ * said (never folded into "no account": audit 16, L8). */
+static int exists(const char *name)
 {
     struct account_entry accounts[ACCOUNT_LIST_MAX];
     long n = account_list(accounts, ACCOUNT_LIST_MAX);
+    if (n < 0) {
+        command_error(&c, (int)n, "can't list the accounts: %s", error_name((int)n));
+        return (int)n;
+    }
     for (long i = 0; i < n; i++)
         if (strcmp(accounts[i].name, name) == 0)
-            return true;
-    return false;
+            return 1;
+    return 0;
 }
 
 /* The kernel's refusals, in words (a change needs root; never an agent). */
@@ -155,8 +161,10 @@ static int create(const char *name)
                                    "a letter or _", name);
         return command_end(&c);
     }
-    if (exists(name)) {
-        command_error(&c, -EEXIST, "'%s' exists already", name);
+    int there = exists(name);
+    if (there != 0) {
+        if (there > 0)
+            command_error(&c, -EEXIST, "'%s' exists already", name);
         return command_end(&c);
     }
     if (c.preview) {
@@ -213,8 +221,10 @@ static int delete(const char *name, bool delete_home)
         command_error(&c, -EPERM, "root can't be deleted");
         return command_end(&c);
     }
-    if (!exists(name)) {
-        command_error(&c, -ENOENT, "no account '%s'", name);
+    int there = exists(name);
+    if (there <= 0) {
+        if (there == 0)
+            command_error(&c, -ENOENT, "no account '%s'", name);
         return command_end(&c);
     }
     if (c.preview) {

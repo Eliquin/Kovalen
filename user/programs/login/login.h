@@ -363,14 +363,16 @@ int    login_root_next_focus(const struct login_root_view *v, int focus, bool ba
 struct login_root_arm {
     uint64_t armed_at;                  /* uptime; 0: not drawn yet          */
     uint8_t  down[LOGIN_ROOT_ARM_KEYS / 8]; /* presses that counted, still held */
+    bool     button;                    /* the left button's press counted   */
 };
 /* The prompt was drawn at `now` (the first time only). */
 void   login_root_arm_start(struct login_root_arm *a, uint64_t now);
 /* Does this key event count? `action`: 0 release, 1 press, 2 repeat (the
  * input ABI's KEY_ACTION_*). A release always ends a held key. */
 bool   login_root_arm_key(struct login_root_arm *a, uint64_t now, uint16_t key, uint16_t action);
-/* Does a click count (armed)? */
-bool   login_root_arm_click(const struct login_root_arm *a, uint64_t now);
+/* The left button went `down` or `up`: does this release make a click?
+ * Only once armed, and only if its press came once armed too. */
+bool   login_root_arm_button(struct login_root_arm *a, uint64_t now, bool down, bool up);
 void   login_root_layout(const struct login_root_view *v, struct login_root_layout *l);
 void   login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
                        const struct login_root_view *v);
@@ -426,6 +428,17 @@ int32_t login_draw_randomness(struct gfx_surface *s, int32_t centre_x, int32_t y
 
 /* The login screen's two stages (main.c). */
 enum login_stage { LOGIN_STAGE_FIRST, LOGIN_STAGE_SIGN_IN };
+
+/* WHAT A KEY TYPES (keys.c): the characters one key press puts into a
+ * field of the login, lock or secure screen, by kui's rules (right Alt is
+ * AltGr, never a shortcut; Ctrl or left Alt types nothing; an accent that
+ * didn't combine comes first). Writes 0, 1 or 2 code points to `out`
+ * (none for a release) and returns how many. Every field of the three
+ * screens types through it, so a password typed here is the one typed in
+ * Settings (audit 16, R2-1). */
+#define LOGIN_KEY_TEXT_MAX 2
+struct input_event;
+size_t login_key_text(const struct input_event *e, uint32_t out[LOGIN_KEY_TEXT_MAX]);
 
 /* login --selftest drives the real screen (main.c) without a window:
  * drawing into `s`, which must stay valid until login_screen_end. The

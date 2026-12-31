@@ -71,6 +71,54 @@ static int selftest(void)
     COMMAND_CHECK(failures, (r == 0 && command_contains(out, "\"would\":\"release\"")) ||
                             (r == 1 && command_contains(out, "only root")),
                   "--preview release");
+    /* Audit 16, M5: --json with standard output at the screen (here
+     * inherited, not a pipe) is refused before any key or password: the
+     * console's text reaches the serial port. Its words come on standard
+     * error, read here through a pipe. */
+    static const char *const key_jobs[][4] = {
+        { "homes", "--json", "recovery-key", NULL },
+        { "homes", "--json", "setup", "ktnosuchdisk9" },
+        { "homes", "--json", "stick", "existing" },
+    };
+    /* Only where this test's own output is the screen (as in the kernel's
+     * test); under a pipe the job would be allowed. Its input is an empty
+     * pipe, so nothing can wait at the keyboard. */
+    bool at_screen = !command_output_redirected();
+    for (size_t j = 0; at_screen && j < sizeof key_jobs / sizeof key_jobs[0]; j++) {
+        size_t argc = key_jobs[j][3] != NULL ? 4 : 3;
+        int ends[2] = { -1, -1 }, none[2] = { -1, -1 }, code = -1;
+        size_t got = 0;
+        if (pipe_create(none, 0) == 0)
+            handle_close(none[1]);      /* at once the end of the input */
+        if (none[0] >= 0 && pipe_create(ends, 0) == 0) {
+            struct process_spawn request = {
+                .program = (uint64_t)(uintptr_t)key_jobs[j][0],
+                .argv = (uint64_t)(uintptr_t)key_jobs[j],
+                .argc = argc,
+                .std = { none[0], PIPE_SPAWN_INHERIT, ends[1] },
+                .uid = PROCESS_SPAWN_SAME_ACCOUNT,
+                .gid = PROCESS_SPAWN_SAME_ACCOUNT,
+            };
+            struct process_spawned spawned;
+            int64_t pid = process_spawn(&request, &spawned);
+            handle_close(ends[1]);
+            if (pid >= 0) {
+                long n;
+                while (got + 1 < sizeof out &&
+                       (n = file_read(ends[0], out + got, sizeof out - 1 - got)) > 0)
+                    got += (size_t)n;
+                if (wait_child(pid, &code) < 0)
+                    code = -1;
+                handle_close(spawned.handle);
+            }
+            handle_close(ends[0]);
+        }
+        if (none[0] >= 0)
+            handle_close(none[0]);
+        out[got] = '\0';
+        COMMAND_CHECK(failures, code == 1 && command_contains(out, "leave out --json"),
+                      "--json at the screen: refused before the key");
+    }
     printf("homes selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;
 }
@@ -117,8 +165,25 @@ static bool read_root_password(char *out, size_t size)
 /* The key itself goes to the screen only (review r3, finding 2): text
  * on the console is also copied to the serial port - a log anyone with a
  * cable, or the test host, reads. With --json it is in the JSON on
- * standard output, wherever that goes: a program asked for it (a pipe
- * into a password manager, say), and the person chose that. */
+ * standard output - allowed only when that goes to a program (a pipe into
+ * a password manager, say: the person chose that). json_key_allowed
+ * refuses --json at the screen before any key is made (audit 16, M5: the
+ * JSON line went through the console to the serial log). */
+
+/* A job that hands out the recovery key, with --json: only into a pipe or
+ * a file. At the screen it is refused, before the password is asked and
+ * before a key exists - leaving out --json shows the key on the screen
+ * only. True: go on. */
+static bool json_key_allowed(void)
+{
+    if (!c.json || c.preview || command_output_redirected())
+        return true;
+    command_error(&c, -EPERM, "with --json the recovery key goes to standard output, and "
+                  "here that is the screen, whose text the serial port copies: leave out "
+                  "--json to see it on the screen only, or send the output to a program");
+    return false;
+}
+
 static void show_recovery_key(const char *key)
 {
     if (c.json) {
@@ -346,6 +411,8 @@ static bool partition_usable(const char *name)
 
 static int setup(const char *name)
 {
+    if (!json_key_allowed())
+        return command_end(&c);
     if (!root_or_say("encrypt the homes"))
         return command_end(&c);
     struct disk_homes_status st;
@@ -407,6 +474,8 @@ static int setup(const char *name)
 
 static int recovery_key(void)
 {
+    if (!json_key_allowed())
+        return command_end(&c);
     if (!root_or_say("make a recovery key"))
         return command_end(&c);
     struct disk_homes_status st;
@@ -450,8 +519,13 @@ static int release(void)
 {
     if (!root_or_say("release the homes"))
         return command_end(&c);
+    /* Zeroed: a failed status read leaves nothing of the stack's in the
+     * words below (audit 16, L9). */
     struct disk_homes_status st;
+    memset(&st, 0, sizeof st);
     int err = disk_homes_status(&st);
+    if (err < 0)
+        memset(&st, 0, sizeof st);
     if (err == 0 && !(st.flags & DISK_HOMES_ON_DISK)) {
         command_error(&c, -ENOENT, "the homes are in memory already; no disk holds them");
         return command_end(&c);
@@ -491,7 +565,8 @@ static int release(void)
                               "password.\n");
         command_print(&c, "The disk (%s) can be unmounted, resized or repartitioned now.\n"
                           "Until then, what you save in /home or /config stays in memory only "
-                          "and is gone\nat the next login.\n", st.where);
+                          "and is gone\nat the next login.\n",
+                      st.where[0] != '\0' ? st.where : "that held them");
     }
     return command_end(&c);
 }
@@ -501,7 +576,10 @@ static int attach(void)
     if (!root_or_say("attach the homes"))
         return command_end(&c);
     struct disk_homes_status st;
+    memset(&st, 0, sizeof st);
     int err = disk_homes_status(&st);
+    if (err < 0)
+        memset(&st, 0, sizeof st);      /* L9: no flags from a failed read */
     if (err == 0 && !(st.flags & DISK_HOMES_RELEASED)) {
         command_error(&c, -EALREADY, "the homes were not released ('homes' shows where they "
                                      "are)");
@@ -636,6 +714,8 @@ static bool parse_size(const char *word, uint64_t *sectors)
 
 static int stick_setup(const char *size_word, bool existing)
 {
+    if (!json_key_allowed())            /* it ends in follow(): the key */
+        return command_end(&c);
     if (!root_or_say("set up the stick"))
         return command_end(&c);
     struct disk_keep_info k;
