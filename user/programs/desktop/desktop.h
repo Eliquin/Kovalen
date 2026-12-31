@@ -1218,6 +1218,16 @@ size_t notify_islands_describe(char *out, size_t size);
 /* The rounded island surface with its shadow and an edge `width` px in
  * `edge` (the theme's island tokens; the privacy island's red edge). */
 void draw_island_surface(struct gfx_surface *s, struct gfx_rect r, uint32_t edge, int32_t width);
+/* Everything draw_island_surface can paint for an island at r: r and its
+ * shadow (draw_popup_shadow: 10 pixels of blur, 2 down), with a little
+ * spare. What an island's damage and its draw test must cover (K1390: the
+ * islands used gfx_rect_inset(r, -14), which SHRINKS r - the bottom of a
+ * shown island cut off, a gone one left on the screen). */
+#define ISLAND_REACH 14
+static inline struct gfx_rect island_reach(struct gfx_rect r)
+{
+    return gfx_rect_empty(r) ? r : gfx_rect_inset(r, ISLAND_REACH);
+}
 /* The shell scene's (shellscene.c): a program's notification without the
  * per-app record (subject and pid as the kernel would name them); how
  * many the bell's list holds; everything forgotten and the settings read
