@@ -325,13 +325,9 @@ struct sock {
      * completes a handshake (and learns the port is open) only to be reset
      * at accept. The accept still judges by the accepting program's agent
      * (a socket can be handed on). The record of a SYN refusal is written
-     * by the next accept, in the agent's own thread (syn_note). */
+     * by the inet thread, for the socket's owner (socket.c SYN REFUSALS'
+     * RECORDS; fresh review r2: before, only at the next accept). */
     uint32_t agent;
-    struct {
-        bool     due;
-        uint32_t peer, count;
-        uint16_t peer_port;
-    } syn_note;
     /* K420: a TCP connection this machine started (sock_connect), and for
      * whom the outgoing check decided: SOCK_OUT_PROGRAM (a system program
      * or an app: its app's list) or SOCK_OUT_AGENT (an agent's program:
@@ -407,6 +403,11 @@ struct sock *sock_new_child(struct sock *listener);    /* NULL: no memory */
 /* K1071, inet_lock held: may a SYN (or a returning cookie) from `peer`
  * start a connection on listener `l`? (Its agent's grants; socket.c.) */
 bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16_t peer_port);
+/* The inet thread (no lock held): write the agents' records of the SYNs
+ * their listeners refused (socket.c SYN REFUSALS' RECORDS). The count of
+ * notes a full queue dropped (tests, diagnostics). */
+void sock_flush_syn_notes(void);
+uint64_t sock_syn_notes_dropped(void);
 uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
 /* Buffers for a connection, counted against the system's socket memory:
  * the socket's sizes, or (a child nobody accepted yet) `send` and

@@ -823,11 +823,34 @@ static bool incoming_allowed(struct sock *s, uint32_t agent, uint32_t peer, uint
     return false;
 }
 
+/*
+ * SYN REFUSALS' RECORDS (K1071; fresh review r2). A SYN an agent's
+ * listener refuses is judged under inet_lock, in whatever thread carries
+ * the segment (the inet thread, or a loopback sender), where the agent's
+ * record can't be written: it reads the clock, which may take its time.
+ * Before, the record waited for the listener's next accept - which a
+ * program driven by poll never makes, since refused SYNs make nothing to
+ * accept - and then carried the ACCEPTING thread's uid. Now each note goes
+ * into this small queue (inet_lock), with the listener's owner (its uid
+ * and pid) and the inet thread writes the records (sock_flush_syn_notes).
+ * A full queue counts what it drops: the next record's count, the
+ * socket's total, still says how many were refused.
+ */
+#define SYN_NOTES_MAX 16
+
+struct syn_note {
+    uint32_t agent, uid, peer, count;
+    int64_t  pid;
+    uint16_t peer_port, local_port;
+};
+static struct syn_note syn_notes[SYN_NOTES_MAX];      /* inet_lock */
+static size_t syn_notes_head, syn_notes_count;
+static uint64_t syn_notes_dropped;
+
 /* K1071: inet_lock held, a SYN or a returning SYN cookie to listener `l`:
  * may it start a connection? Yes unless `l` was made by an agent's program
  * and that agent's grants don't cover the peer; then it is counted, and
- * (the 1st, 2nd, 4th... time) noted for the next accept to record, with
- * the listener's waiters woken for it. */
+ * (the 1st, 2nd, 4th... time) queued for the inet thread to record. */
 bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16_t peer_port)
 {
     if (l->agent == 0 ||
@@ -837,13 +860,44 @@ bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16
     if (l->agent_refused < UINT32_MAX)
         l->agent_refused++;
     if ((l->agent_refused & (l->agent_refused - 1)) == 0) {      /* a power of two */
-        l->syn_note.due = true;
-        l->syn_note.peer = peer;
-        l->syn_note.peer_port = peer_port;
-        l->syn_note.count = l->agent_refused;
-        wait_queue_wake_all(&l->waiters);
+        if (syn_notes_count == SYN_NOTES_MAX) {
+            syn_notes_dropped++;
+        } else {
+            syn_notes[(syn_notes_head + syn_notes_count) % SYN_NOTES_MAX] = (struct syn_note){
+                .agent = l->agent, .uid = l->uid, .pid = l->pid, .peer = peer,
+                .count = l->agent_refused, .peer_port = peer_port,
+                .local_port = l->local_port,
+            };
+            syn_notes_count++;
+            ip_kick();                          /* the inet thread records it */
+        }
     }
     return false;
+}
+
+void sock_flush_syn_notes(void)
+{
+    for (;;) {
+        uint64_t flags = spin_lock_irqsave(&inet_lock);
+        if (syn_notes_count == 0) {
+            spin_unlock_irqrestore(&inet_lock, flags);
+            return;
+        }
+        struct syn_note n = syn_notes[syn_notes_head];
+        syn_notes_head = (syn_notes_head + 1) % SYN_NOTES_MAX;
+        syn_notes_count--;
+        spin_unlock_irqrestore(&inet_lock, flags);
+        agent_net_incoming_refused_for(n.agent, NET_FW_PROTO_TCP, n.peer, n.peer_port,
+                                       n.local_port, n.count, n.pid, n.uid);
+    }
+}
+
+uint64_t sock_syn_notes_dropped(void)
+{
+    uint64_t flags = spin_lock_irqsave(&inet_lock);
+    uint64_t dropped = syn_notes_dropped;
+    spin_unlock_irqrestore(&inet_lock, flags);
+    return dropped;
 }
 
 /* The record of a refusal incoming_allowed asked for (no lock held). */
@@ -887,17 +941,6 @@ int sock_accept(struct sock *s, struct sock **out)
         if (c->state != SOCKET_STATE_LISTEN) {
             err = -EINVAL;
             break;
-        }
-        /* A SYN the listener's agent refused (K1071): recorded here, in
-         * an agent's thread, as the accept's own refusals are. */
-        if (s->syn_note.due && s->agent != 0) {
-            struct incoming_note syn = { true, s->syn_note.peer, s->syn_note.count,
-                                         s->syn_note.peer_port, s->local_port };
-            s->syn_note.due = false;
-            spin_unlock_irqrestore(&inet_lock, flags);
-            incoming_note_record(s, s->agent, &syn);
-            flags = spin_lock_irqsave(&inet_lock);
-            continue;
         }
         struct list_node *node = list_pop_front(&c->ready);
         if (node != NULL) {

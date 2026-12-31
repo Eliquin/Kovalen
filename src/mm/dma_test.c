@@ -122,10 +122,10 @@ KTEST(dma_map_phys_keeps_the_offset_and_refuses_a_second_mapping)
     /* Overlapping the same pages for the same device: refused (the first
      * unmap would take both away). */
     KCHECK_EQ(dma_map_phys(NULL, page, 16, DMA_FROM_DEVICE, &b), -EBUSY);
-    dma_unmap_phys(NULL, a, 100);
+    KCHECK_EQ(dma_unmap_phys(NULL, a, 100), 0);
     KCHECK_EQ(dma_map_phys(NULL, page, 16, DMA_FROM_DEVICE, &b), 0);
     KCHECK_EQ(b, page);
-    dma_unmap_phys(NULL, b, 16);
+    KCHECK_EQ(dma_unmap_phys(NULL, b, 16), 0);
     dma_get_stats(&after);
     KCHECK_EQ(after.mappings, before.mappings);
     KCHECK_EQ(after.mapped_pages, before.mapped_pages);
@@ -251,7 +251,7 @@ static int run_held_call(void *argument)
                                        &held_job.address);
         break;
     case CALL_UNMAP:
-        dma_unmap_phys(NULL, held_job.address, 100);
+        held_job.result = dma_unmap_phys(NULL, held_job.address, 100);
         break;
     case CALL_ALLOC:
         held_job.buffer = dma_alloc_coherent(NULL, 2 * PAGE_SIZE, 0, &held_job.address);
@@ -272,6 +272,8 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     hold_timeouts = 0;
     dma_test_hook saved = dma_set_test_hook(hold_here);
     dma_addr_t other;
+    int tidy = 0;               /* the clean-up unmaps (checked at the end:
+                                   no check may return while a thread is held) */
     struct thread *t;
 
     /* 1. A map held before its iommu_map: the pages are taken already,
@@ -283,7 +285,7 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     bool map_held = t != NULL && wait_until_held();
     int map_clash = dma_map_phys(NULL, page, 16, DMA_TO_DEVICE, &other);
     if (map_clash == 0)
-        dma_unmap_phys(NULL, other, 16);        /* (a failure: tidy up) */
+        tidy |= dma_unmap_phys(NULL, other, 16);        /* (a failure: tidy up) */
     bool map_listed_early = dma_is_mapped(NULL, page + 50, 100);
     dma_get_stats(&s);
     size_t mappings_while_mapping = s.mappings;
@@ -304,7 +306,7 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     bool unmap_held = t != NULL && wait_until_held();
     int unmap_clash = dma_map_phys(NULL, page, 16, DMA_FROM_DEVICE, &other);
     if (unmap_clash == 0)
-        dma_unmap_phys(NULL, other, 16);
+        tidy |= dma_unmap_phys(NULL, other, 16);
     bool mapped_while_unmapping = dma_is_mapped(NULL, a, 100);
     dma_get_stats(&s);
     size_t mappings_while_unmapping = s.mappings;
@@ -313,7 +315,7 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
         thread_join(t);
     int after_unmap = dma_map_phys(NULL, page, 16, DMA_FROM_DEVICE, &other);
     if (after_unmap == 0)
-        dma_unmap_phys(NULL, other, 16);
+        tidy |= dma_unmap_phys(NULL, other, 16);
 
     /* 3. The same for a buffer: its pages are taken from before its
      *    iommu_map until after its iommu_unmap. */
@@ -326,7 +328,7 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     int alloc_clash = alloc_held ? dma_map_phys(NULL, buffer_address + PAGE_SIZE, 8,
                                                 DMA_TO_DEVICE, &other) : 0;
     if (alloc_held && alloc_clash == 0)
-        dma_unmap_phys(NULL, other, 8);
+        tidy |= dma_unmap_phys(NULL, other, 8);
     dma_get_stats(&s);
     size_t buffers_while_mapping = s.buffers;
     let_go();
@@ -342,7 +344,7 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     int free_clash = free_held ? dma_map_phys(NULL, buffer_address, 8, DMA_TO_DEVICE, &other)
                                : 0;
     if (free_held && free_clash == 0)
-        dma_unmap_phys(NULL, other, 8);
+        tidy |= dma_unmap_phys(NULL, other, 8);
     dma_get_stats(&s);
     size_t buffers_while_freeing = s.buffers;
     let_go();
@@ -379,6 +381,7 @@ KTEST(dma_records_stay_listed_while_their_iommu_call_runs)
     KCHECK_EQ(after.mapped_pages, before.mapped_pages);
     KCHECK_EQ(after.buffers, before.buffers);
     KCHECK_EQ(after.failures, before.failures + 4);     /* the four clashes */
+    KCHECK_EQ(tidy, 0);
 }
 
 /*

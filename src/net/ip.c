@@ -677,6 +677,7 @@ static int inet_thread(void *unused)
         if (gone_next < next)
             next = gone_next;
         fwguard_flush_audit();          /* G7b: the guard's block records (fwguard.h) */
+        sock_flush_syn_notes();         /* K1071: agents' refused SYNs (socket.c) */
         uint64_t flags = spin_lock_irqsave(&loop_lock);
         if (!kicked && list_empty(&loop_queue)) {
             uint64_t wake = next > now ? next : now + 1;
