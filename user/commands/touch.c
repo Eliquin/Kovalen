@@ -32,7 +32,7 @@ static void touch(const char *typed)
         return;
     }
     if (c.preview) {
-        command_print(&c, "Would create %s\n", path);
+        command_would(&c, "Would create %s", path);
         return;
     }
     int file = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
@@ -62,6 +62,12 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(preview, 3, out, sizeof out) == 0 &&
                             command_contains(out, "Would create") &&
                             file_stat(path, &info) == -ENOENT, "--preview makes nothing");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "touch", "--preview", "--json", path };
+    COMMAND_CHECK(failures, command_run_capture(pj, 4, out, sizeof out) == 0 &&
+                            command_json_whole(out) &&
+                            command_contains(out, "\"would\":\"Would create") &&
+                            file_stat(path, &info) == -ENOENT, "--preview --json");
     const char *make[] = { "touch", path };
     COMMAND_CHECK(failures, command_run_capture(make, 2, out, sizeof out) == 0 &&
                             command_contains(out, "Created") &&

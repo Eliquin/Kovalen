@@ -24,10 +24,18 @@ void command_flush(struct command *c)
     size_t done = 0;
     while (done < c->used && !c->out_failed) {
         long n = console_write(c->out + done, c->used - done);
-        if (n <= 0)
-            c->out_failed = true;       /* the reader went away: stop */
-        else
+        if (n <= 0) {
+            c->out_failed = true;       /* stop writing, either way */
+            /* The reader went away (-EPIPE, or nothing taken): quiet, as
+             * a pipe into `head` should be. Anything else - standard
+             * output is a file on a full disk (-ENOSPC), a failing one
+             * (-EIO) - is a failure the exit code must tell (audit 16,
+             * M1): command_end says it and gives 1. */
+            if (n < 0 && n != -EPIPE && c->out_error == 0)
+                c->out_error = (int)n;
+        } else {
             done += (size_t)n;
+        }
     }
     c->used = 0;
 }
@@ -45,6 +53,33 @@ void command_write(struct command *c, const void *data, size_t size)
         c->used += n;
         p += n;
         size -= n;
+    }
+}
+
+void command_would(struct command *c, const char *format, ...)
+{
+    char text[1024];
+    va_list args;
+    va_start(args, format);
+    size_t n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n >= sizeof text)
+        n = sizeof text - 1;
+    text[n] = '\0';
+    if (!c->json) {
+        command_write(c, text, n);
+        command_write(c, "\n", 1);
+        return;
+    }
+    /* Inside the JSON (audit 16, M4: the plain line used to land in the
+     * middle of it): an element of the array being written, or the
+     * object's "would". */
+    if (c->depth > 0 && c->closer[c->depth - 1] == ']') {
+        json_object(c, NULL);
+        json_string(c, "would", text);
+        json_end_object(c);
+    } else {
+        json_string(c, "would", text);
     }
 }
 
@@ -465,6 +500,7 @@ int command_begin(struct command *c, int *argc, char **argv)
     c->status = 0;
     c->used = 0;
     c->out_failed = false;
+    c->out_error = 0;
     c->depth = 0;
     c->error_count = 0;
     c->errors = NULL;
@@ -546,6 +582,17 @@ int command_end(struct command *c)
         c->errors = NULL;
     }
     command_flush(c);
+    if (c->out_error != 0) {
+        /* The output is cut: never a success (M1). Said on standard error
+         * (standard output is what failed). */
+        char line[160];
+        size_t n = snprintf(line, sizeof line, "%s: can't write standard output: %s (the "
+                            "output is cut)\n", c->name, error_name(c->out_error));
+        if (n >= sizeof line)
+            n = sizeof line - 1;
+        (void)file_write(2, line, n);   /* failing too: the exit code still tells */
+        c->status = 1;
+    }
     return c->status;
 }
 
@@ -842,7 +889,8 @@ static bool command_keeps_modes(const char *path)
            strcmp(type, "ntfs") != 0;
 }
 
-int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
+int command_copy_file_staged(const char *from, const char *to, struct file_save *staged,
+                             uint64_t *copied, bool *reading)
 {
     enum { CHUNK = 64 * 1024 };
     *copied = 0;
@@ -895,7 +943,22 @@ int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *
         file_save_abort(&save);
         return err;
     }
-    return file_save_commit(&save);
+    err = file_save_seal(&save);        /* an error: the new file is gone */
+    if (err == 0)
+        *staged = save;
+    return err;
+}
+
+int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
+{
+    struct file_save save;
+    int err = command_copy_file_staged(from, to, &save, copied, reading);
+    if (err < 0)
+        return err;
+    err = file_save_put_in_place(&save);
+    if (err < 0)
+        file_save_abort(&save);         /* `to` as it was, the copy gone */
+    return err;
 }
 
 int command_destination(struct command *c, const char *from, const char *typed_to,
@@ -1271,4 +1334,120 @@ void command_scratch_remove(const char *path)
 bool command_contains(const char *haystack, const char *needle)
 {
     return strstr(haystack, needle) != NULL;
+}
+
+/* A strict reader for command_json_whole: each returns where the value it
+ * read ends, or NULL (not JSON). `depth` bounds the nesting. */
+static const char *json_skip_space(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    return p;
+}
+
+static const char *json_read_value(const char *p, int depth);
+
+static const char *json_read_string(const char *p)
+{
+    if (*p++ != '"')
+        return NULL;
+    while (*p != '"') {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20)
+            return NULL;                /* a raw control character, or the end */
+        if (ch == '\\') {
+            p++;
+            if (*p == 'u') {
+                for (int i = 1; i <= 4; i++) {
+                    char h = p[i];
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                          (h >= 'A' && h <= 'F')))
+                        return NULL;
+                }
+                p += 4;
+            } else if (*p == '\0' || strchr("\"\\/bfnrt", *p) == NULL) {
+                return NULL;
+            }
+        }
+        p++;
+    }
+    return p + 1;
+}
+
+static const char *json_read_number(const char *p)
+{
+    if (*p == '-')
+        p++;
+    if (*p == '0')
+        p++;
+    else if (*p >= '1' && *p <= '9')
+        while (*p >= '0' && *p <= '9')
+            p++;
+    else
+        return NULL;
+    if (*p == '.') {
+        p++;
+        if (!(*p >= '0' && *p <= '9'))
+            return NULL;
+        while (*p >= '0' && *p <= '9')
+            p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-')
+            p++;
+        if (!(*p >= '0' && *p <= '9'))
+            return NULL;
+        while (*p >= '0' && *p <= '9')
+            p++;
+    }
+    return p;
+}
+
+static const char *json_read_list(const char *p, int depth, char close, bool keys)
+{
+    p = json_skip_space(p + 1);
+    if (*p == close)
+        return p + 1;
+    for (;;) {
+        if (keys) {
+            p = json_read_string(p);
+            if (p == NULL)
+                return NULL;
+            p = json_skip_space(p);
+            if (*p++ != ':')
+                return NULL;
+        }
+        p = json_read_value(p, depth + 1);
+        if (p == NULL)
+            return NULL;
+        p = json_skip_space(p);
+        if (*p == close)
+            return p + 1;
+        if (*p++ != ',')
+            return NULL;
+        p = json_skip_space(p);
+    }
+}
+
+static const char *json_read_value(const char *p, int depth)
+{
+    if (depth > 64)
+        return NULL;
+    p = json_skip_space(p);
+    switch (*p) {
+    case '{': return json_read_list(p, depth, '}', true);
+    case '[': return json_read_list(p, depth, ']', false);
+    case '"': return json_read_string(p);
+    case 't': return strncmp(p, "true", 4) == 0 ? p + 4 : NULL;
+    case 'f': return strncmp(p, "false", 5) == 0 ? p + 5 : NULL;
+    case 'n': return strncmp(p, "null", 4) == 0 ? p + 4 : NULL;
+    default:  return json_read_number(p);
+    }
+}
+
+bool command_json_whole(const char *text)
+{
+    const char *end = json_read_value(text, 0);
+    return end != NULL && *json_skip_space(end) == '\0';
 }

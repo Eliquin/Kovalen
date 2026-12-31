@@ -417,6 +417,15 @@ int  file_save_write(struct file_save *s, const void *data, size_t size);
 int  file_save_commit(struct file_save *s);
 /* Give up: the new file goes, the old one stays. */
 void file_save_abort(struct file_save *s);
+/* file_save_commit in two halves, for a caller that must do something
+ * between "the new file is whole on the disk" and "it has the name" (mv
+ * across volumes deletes the original there: audit 16, H1). seal: sync,
+ * rights, close - an error deletes the new file (`s` finished). Then
+ * put_in_place: the new file takes PATH's place (0, `s` finished), or an
+ * error with the whole new file still at s->temp - kept, for the caller
+ * to name or file_save_abort. */
+int  file_save_seal(struct file_save *s);
+int  file_save_put_in_place(struct file_save *s);
 /* The whole job for content in memory. */
 int  file_save_atomic(const char *path, const void *data, size_t size);
 /* Self-tests: make the next commit fail at a step (FILE_SAVE_FAIL_SYNC,

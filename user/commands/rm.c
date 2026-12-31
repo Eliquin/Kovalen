@@ -125,7 +125,8 @@ static void remove_path(const char *typed)
             said(path, "would delete", count.files + count.folders);
         else if (info.type == FILE_TYPE_DIR)
             command_print(&c, "Would delete the folder %s and everything in it: %u file(s), "
-                          "%u folder(s), %s%s\n", path, count.files, count.folders - 1, size,
+                          "%u folder(s), %s%s\n", path, count.files,
+                          count.folders > 0 ? count.folders - 1 : 0, size,   /* nit: no wrap */
                           err < 0 ? " (or more: a part couldn't be read)" : "");
         else
             command_print(&c, "Would delete %s\n", path);

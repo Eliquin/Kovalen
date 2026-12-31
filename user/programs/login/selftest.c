@@ -42,6 +42,7 @@
 #include "kui/theme.h"
 #include "system_prefs.h"       /* SYSTEM_DATE_MDY */
 #include "login.h"
+#include "input/keymap.h"     /* the kernel's own layouts, for AltGr */
 
 /* The picture of the line at 96/256 bits, 640 x 80, on (0x12, 0x3C, 0x6E),
  * Sans 13 (December 2026). */
@@ -158,6 +159,28 @@ static void type(const char *text)
 {
     for (; *text != '\0'; text++)
         press((uint16_t)(KEY_A + (*text - 'a')), (uint32_t)*text);
+}
+
+/* A press of `key` with `mods` held, as the kernel sends it in layout
+ * `layout` (its own tables): codepoint and accent from keymap_translate. */
+static void press_in(const char *layout, struct keymap_state *st, uint16_t key, uint32_t mods)
+{
+    const struct keymap *m = keymap_find(layout);
+    CHECK(m != NULL);
+    if (m == NULL)
+        return;
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.key = key;
+    e.modifiers = (uint16_t)mods;
+    e.action = KEY_ACTION_PRESS;
+    keymap_translate(m, st, key, mods, &e.codepoint, &e.accent);
+    login_screen_key(&e);
+    e.action = KEY_ACTION_RELEASE;
+    e.codepoint = 0;
+    e.accent = 0;
+    login_screen_key(&e);
 }
 
 static void click(int32_t x, int32_t y)
@@ -609,6 +632,23 @@ static void test_stages(bool root)
     CHECK(login_screen_typed() == 0);
     type("z");
     CHECK(login_screen_typed() == 1);
+
+    /* AltGr on a German keyboard (audit 16, R2-1): '@' (AltGr+Q) and '€'
+     * (AltGr+E, 3 bytes) reach the field, as they do in Settings; Ctrl
+     * and left Alt type nothing; ^ then x types "^x". */
+    struct keymap_state st = { 0 };
+    press_in("de", &st, KEY_Q, MOD_RIGHT_ALT);
+    CHECK(login_screen_typed() == 2);
+    press_in("de", &st, KEY_E, MOD_RIGHT_ALT);
+    CHECK(login_screen_typed() == 5);
+    press_in("de", &st, KEY_Q, MOD_LEFT_CTRL);
+    press_in("de", &st, KEY_Q, MOD_LEFT_ALT);
+    press_in("de", &st, KEY_Q, MOD_LEFT_CTRL | MOD_RIGHT_ALT);
+    CHECK(login_screen_typed() == 5);
+    press_in("de", &st, KEY_GRAVE, 0);
+    CHECK(login_screen_typed() == 5);
+    press_in("de", &st, KEY_X, 0);
+    CHECK(login_screen_typed() == 7);
 
     login_screen_end();
     gfx_surface_free(&s);

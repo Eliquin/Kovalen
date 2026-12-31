@@ -791,15 +791,19 @@ static void key(const struct input_event *e)
         case KEY_BACKSPACE:
             erase_last(sc.password);
             break;
-        default:
-            if (e->codepoint >= 0x20 && e->codepoint != 0x7F &&
-                !(e->modifiers & (MOD_CTRL | MOD_ALT)))
-                type_into(sc.password, e->codepoint);
-            else
+        default: {
+            /* kui's rules, AltGr characters included (keys.c, R2-1): the
+             * password is the one typed in Settings. */
+            uint32_t text[LOGIN_KEY_TEXT_MAX];
+            size_t n = login_key_text(e, text);
+            if (n == 0)
                 return;
+            for (size_t i = 0; i < n; i++)
+                type_into(sc.password, text[i]);
             if (waiting_ms() == 0)
                 sc.message[0] = '\0';
             break;
+        }
         }
         break;
     case ROOT:
@@ -836,7 +840,12 @@ static void key(const struct input_event *e)
             }
             if (!(sc.root.flags & LOGIN_SECURE_ROOT_ATTENDED))
                 return;                 /* locked until Ctrl+Alt+Del */
-            type_into_root(' ');
+            /* What Space types: ' ', or a pending dead accent by itself
+             * (keys.c); nothing with Ctrl or left Alt. */
+            uint32_t text[LOGIN_KEY_TEXT_MAX];
+            size_t n = login_key_text(e, text);
+            for (size_t i = 0; i < n; i++)
+                type_into_root(text[i]);
             break;
         }
         case KEY_ESCAPE:
@@ -852,22 +861,24 @@ static void key(const struct input_event *e)
             erase_last(field);
             break;
         }
-        default:
-            if (e->codepoint >= 0x20 && e->codepoint != 0x7F &&
-                !(e->modifiers & (MOD_CTRL | MOD_ALT))) {
-                if (!(sc.root.flags & LOGIN_SECURE_ROOT_ATTENDED)) {
-                    /* Locked (owner, 31 December 2026): typed text goes
-                     * nowhere; the card says why. */
-                    strlcpy(sc.message, LOGIN_ROOT_PRESS, sizeof sc.message);
-                    break;
-                }
-                type_into_root(e->codepoint);       /* the focused field */
-            } else {
+        default: {
+            /* kui's rules, AltGr characters included (keys.c, R2-1). */
+            uint32_t text[LOGIN_KEY_TEXT_MAX];
+            size_t n = login_key_text(e, text);
+            if (n == 0)
                 return;
+            if (!(sc.root.flags & LOGIN_SECURE_ROOT_ATTENDED)) {
+                /* Locked (owner, 31 December 2026): typed text goes
+                 * nowhere; the card says why. */
+                strlcpy(sc.message, LOGIN_ROOT_PRESS, sizeof sc.message);
+                break;
             }
+            for (size_t i = 0; i < n; i++)
+                type_into_root(text[i]);            /* the focused field */
             if (waiting_ms() == 0)
                 sc.message[0] = '\0';
             break;
+        }
         }
         break;
     case LEAVING:
@@ -900,8 +911,8 @@ static void pointer(const struct input_event *e)
         struct login_root_view v;
         root_view(&v);
         int at = login_root_hit(&v, e->x, e->y);
-        if (!login_root_arm_click(&sc.root_arm, uptime_ms()))
-            up = false;                 /* not armed yet: a click does nothing */
+        if (!login_root_arm_button(&sc.root_arm, uptime_ms(), down, up))
+            up = false;                 /* not armed, or pressed before it was */
         int hover = at == LOGIN_ROOT_CANCEL || at == LOGIN_ROOT_OK ? at : -1;
         bool redraw = hover != sc.root_hover;
         sc.root_hover = hover;

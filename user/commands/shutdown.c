@@ -64,7 +64,7 @@ int main(int argc, char **argv)
     else if (err == -EBUSY)
         command_error(&c, err, "the computer is already shutting down");
     else if (err < 0)
-        command_error(&c, err, "initk did not take the request");
+        command_error(&c, err, "initk did not take the request: %s", error_name(err));
     else if (c.json)
         json_bool(&c, "started", true);
     else

@@ -426,7 +426,7 @@ enum syscall_number {
                                          * missing or not the same twice,
                                          * -ERANGE shorter than
                                          * LOGIN_NEW_PASSWORD_MIN
-                                         * characters, a control byte or
+                                         * bytes, a control byte or
                                          * root's built-in one (nothing
                                          * counted against root). Kept by
                                          * the kernel and handed to the job
@@ -468,7 +468,7 @@ enum syscall_number {
                                          * who asks, for what, root's password */
 #define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
-#define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
+#define LOGIN_NEW_PASSWORD_MIN 4        /* bytes of UTF-8, for LOGIN_CHANGE       */
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor" (told
                                            only to root, the login screen and
                                            the person logged in, K889) */

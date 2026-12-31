@@ -48,6 +48,12 @@
  *     is inside the screen, its parts in order, each control found where
  *     it is drawn; a not-system program and an agent's are marked; a long
  *     job wraps whole; the meaning text names every control.
+ *   - WHAT A KEY TYPES (keys.c, audit 16 R2-1): events made by the
+ *     kernel's own layouts (src/input/keymap.c) for German, French and
+ *     Spanish: AltGr characters ('@', '€', '{', '\\', '|', '~') are typed,
+ *     a dead accent that didn't combine comes first, Ctrl and left Alt
+ *     type nothing, right Alt on the US layout types the plain letter -
+ *     kui's rules, so a password set in Settings unlocks the screen.
  *
  * With --out DIR it also writes, as BMPs (tools/golden_png.py makes PNGs),
  * the curtain's golden pictures, the curtain on the real wallpaper
@@ -70,6 +76,8 @@
 #include "kui/theme.h"
 #include "programs/login/login.h"
 #include "abi/syscall.h"            /* LOGIN_SECURE_ROOT_WHAT_ROWS ... */
+#include "abi/input.h"
+#include "input/keymap.h"
 
 bool kui_host_fonts(const char *path);
 void kui_host_fonts_forget_display(bool forget);
@@ -1143,13 +1151,16 @@ static void test_root_prompt(void)
     struct login_root_arm arm;
     memset(&arm, 0, sizeof arm);
     CHECK(!login_root_arm_key(&arm, 5000, 30, 1));          /* not drawn yet */
-    CHECK(!login_root_arm_click(&arm, 5000));
+    CHECK(!login_root_arm_button(&arm, 5000, true, false));
+    CHECK(!login_root_arm_button(&arm, 5000, false, true));
     login_root_arm_start(&arm, 1000);
     login_root_arm_start(&arm, 1500);                       /* the first draw only */
     CHECK(arm.armed_at == 1000 + LOGIN_ROOT_ARM_MS);
     CHECK(!login_root_arm_key(&arm, 1000, 30, 1));          /* typed into the moment */
     CHECK(!login_root_arm_key(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1, 28, 1));   /* Enter */
-    CHECK(!login_root_arm_click(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1));
+    /* The button pressed before arming, let go after: no click (R2-8). */
+    CHECK(!login_root_arm_button(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1, true, false));
+    CHECK(!login_root_arm_button(&arm, 1000 + LOGIN_ROOT_ARM_MS + 5, false, true));
     uint64_t armed = 1000 + LOGIN_ROOT_ARM_MS;
     CHECK(!login_root_arm_key(&arm, armed, 28, 2));         /* Enter held: its repeats */
     CHECK(!login_root_arm_key(&arm, armed + 50, 28, 0));    /* let go */
@@ -1159,7 +1170,10 @@ static void test_root_prompt(void)
     CHECK(!login_root_arm_key(&arm, armed + 99, 28, 2));    /* no repeat after a release */
     CHECK(login_root_arm_key(&arm, armed, 600, 1));         /* a key beyond the table */
     CHECK(!login_root_arm_key(&arm, armed, 600, 2));
-    CHECK(login_root_arm_click(&arm, armed));
+    /* Pressed anew once armed: its release is a click, once. */
+    CHECK(!login_root_arm_button(&arm, armed + 10, true, false));
+    CHECK(login_root_arm_button(&arm, armed + 20, false, true));
+    CHECK(!login_root_arm_button(&arm, armed + 30, false, true));
 }
 
 static void root_shot(const struct login_backdrop *b, struct gfx_surface *s,
@@ -1266,6 +1280,101 @@ static void test_wallpaper(const char *path)
     gfx_surface_free(&wallpaper);
 }
 
+/* ------------------------------------------------ what a key types -- */
+
+/* The event the kernel sends for a press of `key` with `mods` held in
+ * layout `name` (the kernel's own tables), and what keys.c types for it,
+ * as UTF-32 into `out` (0-terminated). */
+static size_t typed_in(const char *name, struct keymap_state *st, uint16_t key, uint32_t mods,
+                       uint32_t out[LOGIN_KEY_TEXT_MAX + 1])
+{
+    const struct keymap *m = keymap_find(name);
+    CHECK(m != NULL);
+    out[0] = 0;
+    if (m == NULL)
+        return 0;
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.key = key;
+    e.action = KEY_ACTION_PRESS;
+    e.modifiers = (uint16_t)mods;
+    keymap_translate(m, st, key, mods, &e.codepoint, &e.accent);
+    size_t n = login_key_text(&e, out);
+    CHECK(n <= LOGIN_KEY_TEXT_MAX);
+    out[n] = 0;
+    return n;
+}
+
+static bool types(const char *name, uint16_t key, uint32_t mods, uint32_t want)
+{
+    struct keymap_state st = { 0 };
+    uint32_t out[LOGIN_KEY_TEXT_MAX + 1];
+    size_t n = typed_in(name, &st, key, mods, out);
+    if (want == 0)
+        return n == 0;
+    return n == 1 && out[0] == want;
+}
+
+static void test_keys(void)
+{
+    /* German: AltGr (right Alt) characters reach the field. */
+    CHECK(types("de", KEY_Q, MOD_RIGHT_ALT, '@'));
+    CHECK(types("de", KEY_E, MOD_RIGHT_ALT, 0x20AC));          /* € */
+    CHECK(types("de", KEY_7, MOD_RIGHT_ALT, '{'));
+    CHECK(types("de", KEY_MINUS, MOD_RIGHT_ALT, '\\'));
+    CHECK(types("de", KEY_102ND, MOD_RIGHT_ALT, '|'));
+    CHECK(types("de", KEY_RIGHT_BRACKET, MOD_RIGHT_ALT, '~'));
+    CHECK(types("de", KEY_Q, MOD_RIGHT_ALT | MOD_CAPS_LOCK, '@'));
+    /* French and Spanish too (their '@'). */
+    CHECK(types("fr", KEY_0, MOD_RIGHT_ALT, '@'));
+    CHECK(types("es", KEY_2, MOD_RIGHT_ALT, '@'));
+    /* Plain, Shift and the layout's own letters as before. */
+    CHECK(types("de", KEY_Q, 0, 'q'));
+    CHECK(types("de", KEY_Q, MOD_LEFT_SHIFT, 'Q'));
+    CHECK(types("de", KEY_Y, 0, 'z'));
+    CHECK(types("de", KEY_SEMICOLON, 0, 0xF6));                /* ö */
+    /* Shortcuts type nothing: Ctrl (either), left Alt, Ctrl with AltGr. */
+    CHECK(types("de", KEY_Q, MOD_LEFT_CTRL, 0));
+    CHECK(types("de", KEY_Q, MOD_RIGHT_CTRL, 0));
+    CHECK(types("de", KEY_Q, MOD_LEFT_ALT, 0));
+    CHECK(types("de", KEY_Q, MOD_LEFT_CTRL | MOD_RIGHT_ALT, 0));
+    CHECK(types("us", KEY_A, MOD_LEFT_ALT, 0));
+    /* A layout without AltGr: right Alt types the plain letter, as kui. */
+    CHECK(types("us", KEY_A, MOD_RIGHT_ALT, 'a'));
+    /* Control keys type nothing. */
+    CHECK(types("de", KEY_ENTER, 0, 0));
+    CHECK(types("de", KEY_ESCAPE, 0, 0));
+
+    /* Dead keys (German ^): ^ then e is ê; ^ then x types "^x", the
+     * accent first; ^ then Space the accent alone. */
+    struct keymap_state st = { 0 };
+    uint32_t out[LOGIN_KEY_TEXT_MAX + 1];
+    CHECK(typed_in("de", &st, KEY_GRAVE, 0, out) == 0);
+    CHECK(typed_in("de", &st, KEY_E, 0, out) == 1 && out[0] == 0xEA);
+    CHECK(typed_in("de", &st, KEY_GRAVE, 0, out) == 0);
+    CHECK(typed_in("de", &st, KEY_X, 0, out) == 2 && out[0] == '^' && out[1] == 'x');
+    CHECK(typed_in("de", &st, KEY_GRAVE, 0, out) == 0);
+    CHECK(typed_in("de", &st, KEY_SPACE, 0, out) == 1 && out[0] == '^');
+
+    /* A release types nothing; nor do code points a field can't store. */
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.action = KEY_ACTION_RELEASE;
+    e.codepoint = 'a';
+    CHECK(login_key_text(&e, out) == 0);
+    e.action = KEY_ACTION_REPEAT;
+    CHECK(login_key_text(&e, out) == 1 && out[0] == 'a');
+    e.codepoint = 0xD800;
+    CHECK(login_key_text(&e, out) == 0);
+    e.codepoint = 0x110000;
+    CHECK(login_key_text(&e, out) == 0);
+    e.codepoint = 0x7F;
+    CHECK(login_key_text(&e, out) == 0);
+    CHECK(login_key_text(NULL, out) == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "--out") == 0))) {
@@ -1280,6 +1389,7 @@ int main(int argc, char **argv)
     test_curtain();
     test_blur();
     test_root_prompt();
+    test_keys();
     test_wallpaper(argv[3]);
     printf("login host test: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;

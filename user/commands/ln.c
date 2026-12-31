@@ -32,6 +32,11 @@ static int selftest(void)
     snprintf(b, sizeof b, "%s/b", dir);
     snprintf(s, sizeof s, "%s/s", dir);
     COMMAND_CHECK(failures, file_save_atomic(a, "x", 1) == 0, "make a");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "ln", "--preview", "--json", a, b };
+    COMMAND_CHECK(failures, command_run_capture(pj, 5, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":") &&
+                            file_stat(b, &info) == -ENOENT, "--preview --json");
     /* /tmp is a memory volume with links (fs/ramfs). */
     const char *hard[] = { "ln", a, b };
     COMMAND_CHECK(failures, command_run_capture(hard, 3, out, sizeof out) == 0 &&
@@ -79,7 +84,7 @@ int main(int argc, char **argv)
     struct file_info info;
     int err = 0;
     if (c.preview) {
-        command_print(&c, "Would link %s %s %s\n", name, symbolic ? "->" : "to",
+        command_would(&c, "Would link %s %s %s", name, symbolic ? "->" : "to",
                       symbolic ? typed_target : existing);
     } else if (symbolic) {
         err = file_symlink(typed_target, name);

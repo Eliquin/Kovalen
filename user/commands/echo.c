@@ -32,6 +32,47 @@ static int selftest(void)
     const char *dash[] = { "echo", "--", "-n" };
     COMMAND_CHECK(failures, command_run_capture(dash, 3, out, sizeof out) == 0 &&
                             strcmp(out, "-n\n") == 0, "-- ends the options");
+    /* Audit 16, M1: standard output that fails with a real error is a
+     * failure: exit 1, said on standard error - never a quiet success.
+     * The error here is a /tmp file whose shared position is at 4 GiB,
+     * where ramfs refuses every write (-EFBIG), as a full disk would. */
+    char dir[FILE_PATH_MAX], path[FILE_PATH_MAX], said[256];
+    COMMAND_CHECK(failures, command_scratch("echo", dir) == 0, "make the test folder");
+    snprintf(path, sizeof path, "%s/out", dir);
+    int full = -1, ends[2] = { -1, -1 }, code = -1;
+    size_t got = 0;
+    if (file_save_atomic(path, "", 0) == 0 && (full = file_open(path, FILE_WRITE)) >= 0 &&
+        file_seek(full, (int64_t)1 << 32, SEEK_SET) == (int64_t)1 << 32 &&
+        file_write(full, "x", 1) < 0 && pipe_create(ends, 0) == 0) {
+        const char *hello[] = { "echo", "hello" };
+        struct process_spawn request = {
+            .program = (uint64_t)(uintptr_t)hello[0],
+            .argv = (uint64_t)(uintptr_t)hello,
+            .argc = 2,
+            .std = { PIPE_SPAWN_INHERIT, full, ends[1] },
+            .uid = PROCESS_SPAWN_SAME_ACCOUNT,
+            .gid = PROCESS_SPAWN_SAME_ACCOUNT,
+        };
+        struct process_spawned spawned;
+        int64_t pid = process_spawn(&request, &spawned);
+        handle_close(ends[1]);
+        if (pid >= 0) {
+            long n;
+            while (got + 1 < sizeof said &&
+                   (n = file_read(ends[0], said + got, sizeof said - 1 - got)) > 0)
+                got += (size_t)n;
+            if (wait_child(pid, &code) < 0)
+                code = -1;
+            handle_close(spawned.handle);
+        }
+        handle_close(ends[0]);
+    }
+    said[got] = '\0';
+    if (full >= 0)
+        handle_close(full);
+    COMMAND_CHECK(failures, code == 1 && command_contains(said, "can't write standard output"),
+                  "a failing standard output is a failure");
+    command_scratch_remove(dir);
     printf("echo selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;
 }

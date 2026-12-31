@@ -37,6 +37,11 @@ static int selftest(void)
     const char *normal[] = { "nice", me, "normal" };
     COMMAND_CHECK(failures, command_run_capture(normal, 3, out, sizeof out) == 0 &&
                             sched_get_priority(0) == 2, "puts it back");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "nice", "--preview", "--json", me, "low" };
+    COMMAND_CHECK(failures, command_run_capture(pj, 5, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":") &&
+                            sched_get_priority(0) == 2, "--preview --json");
     const char *bad[] = { "nice", me, "fast" };
     COMMAND_CHECK(failures, command_run_capture(bad, 3, out, sizeof out) == 2 &&
                             command_contains(out, "idle, low, normal and high"), "a bad level");
@@ -70,7 +75,7 @@ int main(int argc, char **argv)
         return command_end(&c);
     }
     if (want >= 0 && c.preview) {
-        command_print(&c, "Would change process %ld (%s) from %s to %s priority\n",
+        command_would(&c, "Would change process %ld (%s) from %s to %s priority",
                       (long)p.pid, p.name, now < 4 ? levels[now] : "?", levels[want]);
         return command_end(&c);
     }

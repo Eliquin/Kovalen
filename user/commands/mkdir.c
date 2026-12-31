@@ -33,7 +33,7 @@ static void said(const char *path, const char *result)
 }
 
 /* Make `path`; with -p its parents first. 0 or the error (said). */
-static int make(const char *path, bool last)
+static int make(const char *path)
 {
     struct file_info info;
     if (parents && file_stat(path, &info) == 0) {
@@ -45,7 +45,7 @@ static int make(const char *path, bool last)
     if (parents && !path_is_root(path)) {
         char parent[FILE_PATH_MAX];
         path_parent(path, parent);
-        int err = make(parent, false);
+        int err = make(parent);
         if (err < 0)
             return err;
     }
@@ -54,9 +54,19 @@ static int make(const char *path, bool last)
         return 0;
     }
     int err = dir_create(path);
+    if (err == -EEXIST && parents) {
+        /* There after all: made meanwhile by another program (fine, if a
+         * folder), or a name that stat didn't follow - a link to nothing
+         * (not fine). Every -EEXIST is said, the parents' too: it used to
+         * end the walk without a word, exit 0, nothing made (audit 16,
+         * M3). */
+        if (file_stat(path, &info) == 0 && info.type == FILE_TYPE_DIR)
+            return 0;
+        command_fail(&c, "create", path, err);
+        return err;
+    }
     if (err < 0) {
-        if (last || err != -EEXIST)
-            command_fail(&c, "create", path, err);
+        command_fail(&c, "create", path, err);
         return err;
     }
     said(path, "created");
@@ -89,6 +99,19 @@ static int selftest(void)
                             file_stat(path, &info) == 0, "-p makes the way");
     COMMAND_CHECK(failures, command_run_capture(p, 3, out, sizeof out) == 0,
                   "-p: one that exists is fine");
+    /* Audit 16, M3: a link to nothing on the way - stat can't follow it,
+     * the folder can't be made: exit 1 and said, never a silent 0. */
+    char link[FILE_PATH_MAX];
+    snprintf(link, sizeof link, "%s/dangling", dir);
+    snprintf(path, sizeof path, "%s/dangling/x/y", dir);
+    const char *through[] = { "mkdir", "-p", path };
+    COMMAND_CHECK(failures, file_symlink("/no-such-folder-here", link) == 0 &&
+                            command_run_capture(through, 3, out, sizeof out) == 1 &&
+                            command_contains(out, "dangling") &&
+                            file_stat(path, &info) < 0, "-p through a link to nothing fails");
+    const char *at_link[] = { "mkdir", "-p", link };
+    COMMAND_CHECK(failures, command_run_capture(at_link, 3, out, sizeof out) == 1,
+                  "-p onto a link to nothing fails");
     command_scratch_remove(dir);
     printf("mkdir selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;
@@ -119,7 +142,7 @@ int main(int argc, char **argv)
     for (int i = first; i < argc; i++) {
         char path[FILE_PATH_MAX];
         if (command_path(&c, argv[i], path) == 0)
-            make(path, true);
+            make(path);
     }
     return command_end(&c);
 }

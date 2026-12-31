@@ -68,7 +68,7 @@ static void change(const char *spec, const char *typed)
     command_user_name(uid, user, sizeof user);
     command_group_name(gid, group, sizeof group);
     if (c.preview) {
-        command_print(&c, "Would give %s to %s:%s\n", path, user, group);
+        command_would(&c, "Would give %s to %s:%s", path, user, group);
         return;
     }
     err = file_chown(path, uid, gid);
@@ -111,6 +111,11 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_scratch("chown", dir) == 0, "make the test folder");
     snprintf(a, sizeof a, "%s/a", dir);
     COMMAND_CHECK(failures, file_save_atomic(a, "x", 1) == 0, "make a");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "chown", "--preview", "--json", "root:root", a };
+    COMMAND_CHECK(failures, command_run_capture(pj, 5, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":"),
+                  "--preview --json");
     const char *bad[] = { "chown", "no-such-account-x", a };
     COMMAND_CHECK(failures, command_run_capture(bad, 3, out, sizeof out) == 1 &&
                             command_contains(out, "no such account"), "names the problem");

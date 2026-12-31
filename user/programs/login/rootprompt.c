@@ -560,9 +560,19 @@ bool login_root_arm_key(struct login_root_arm *a, uint64_t now, uint16_t key, ui
     return true;
 }
 
-bool login_root_arm_click(const struct login_root_arm *a, uint64_t now)
+bool login_root_arm_button(struct login_root_arm *a, uint64_t now, bool down, bool up)
 {
-    return a->armed_at != 0 && now >= a->armed_at;
+    bool armed = a->armed_at != 0 && now >= a->armed_at;
+    if (down)
+        a->button = armed;              /* a press counts only once armed */
+    if (!up)
+        return false;
+    /* A release: a click only if its press counted - a button already
+     * held when the card armed counts once let go and pressed anew, as
+     * a key does (audit 16, R2-8). */
+    bool counts = armed && a->button;
+    a->button = false;
+    return counts;
 }
 
 /* -------------------------------------------------- the golden view -- */

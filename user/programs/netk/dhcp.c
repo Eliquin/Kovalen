@@ -32,6 +32,7 @@
 #define MAGIC_COOKIE    0x63825363u
 #define RENEW_RETRY_MS  10000
 #define MAX_BACKOFF_MS  16000
+#define RENEWAL_MIN_S   (LEASE_MIN_S / 2)  /* the soonest renewal: half the least */
 #define LEASE_MIN_S     60              /* shorter leases are taken as this:
                                          * a 1-second lease would have us
                                          * asking again all the time      */
@@ -342,6 +343,11 @@ void dhcp_receive(uint32_t index, const uint8_t *m, size_t length, uint64_t now_
         uint64_t lease_end = lease == 0xFFFFFFFFu ? 0 : now_ms + (uint64_t)lease * 1000;
         if (renewal == 0 || renewal >= lease)
             renewal = lease / 2;
+        /* ...and never sooner than RENEWAL_MIN_S: a server's T1 of 1 s
+         * would have netk wake and send a REQUEST every second for the
+         * whole lease, re-armed by each ACK (audit 16, L15). */
+        if (renewal < RENEWAL_MIN_S)
+            renewal = RENEWAL_MIN_S;
         struct net_svc_address a;
         memset(&a, 0, sizeof a);
         a.adapter = index;

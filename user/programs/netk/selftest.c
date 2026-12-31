@@ -377,6 +377,21 @@ static void dhcp_tests(void)
     CHECK(a != NULL && a->address.gateway == SERVER && strcmp(a->address.domain, "example") == 0 &&
           a->address.lease_s == 86400, "a good ACK is passed on whole");
 
+    /* A renewal time (T1, option 58) of 1 s in an hour's lease: taken as
+     * no sooner than 30 s, not a REQUEST every second (audit 16, L15). */
+    const uint8_t eager[] = { 1, 4, 255, 255, 255, 0, 51, 4, 0, 0, 0x0E, 0x10,
+                              58, 4, 0, 0, 0, 1 };
+    bind_with(eager, sizeof eager);
+    a = last(R_ADDRESS);
+    CHECK(a != NULL && a->address.lease_s == 3600, "an hour's lease");
+    clear();
+    for (uint64_t t = 1000; t < 30000; t += 1000)
+        dhcp_tick(now + t);
+    CHECK(count(R_DHCP) == 0, "a T1 of 1 s: no REQUEST before 30 s");
+    dhcp_tick(now + 30000);
+    r = last(R_DHCP);
+    CHECK(r != NULL && option_type(r) == 3, "... and the renewal at 30 s");
+
     /* The kernel refuses the address: ask again. */
     dhcp_reset();
     clear();

@@ -42,6 +42,7 @@
 #include "proc/cred.h"
 #include "abi/syscall.h"
 #include "abi/security.h"
+#include "security/security.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "lib/errno.h"
@@ -263,9 +264,20 @@ static void grants_once_body(struct ktest_context *ktest_ctx, int64_t dialog, in
      * Ended, never started. */
     rootprompt_test_begin(dialog, desktop, asker, &job);
     KCHECK_EQ(rootprompt_test_verdict(0), 0);
+    uint64_t before = security_events_last();
     KCHECK_EQ(rootprompt_test_collect(dialog, &changed), -EINVAL);
     KCHECK_EQ(rootprompt_test_phase(), ROOTPROMPT_NONE);
     KCHECK_EQ(rootprompt_test_collect(dialog, &job), -ENOENT);
+    /* ...and only a bug or tampering gets there: the security log says
+     * so, with the rule (audit 16, R2-7). */
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    bool logged = false;
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_ROOT_DIALOG &&
+            strstr(events[i].detail, "the request changed while it was asked") != NULL)
+            logged = true;
+    KCHECK(logged);
 
     /* Cancel (or Esc, or the screen ending): -ECANCELED for the dialog. */
     rootprompt_test_begin(dialog, desktop, asker, &job);

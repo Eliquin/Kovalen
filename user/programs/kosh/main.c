@@ -212,14 +212,15 @@ static bool read_typed_line(char *line, size_t capacity)
 }
 
 /* One line from a pipe or a file. 1: a line; 0: the end; -1: a line too
- * long (skipped, reported). */
+ * long, -2: a line holding a NUL byte (skipped, reported: as a C string
+ * it would run cut short - "rm a\0 b" as "rm a"; audit 16, L7). */
 static int read_piped_line(char *line, size_t capacity)
 {
     static char buffer[4096];
     static size_t have, at;
     static bool ended;
     size_t length = 0;
-    bool too_long = false;
+    bool too_long = false, nul = false;
     for (;;) {
         if (at == have) {
             if (ended)
@@ -237,20 +238,34 @@ static int read_piped_line(char *line, size_t capacity)
         char c = buffer[at++];
         if (c == '\n') {
             line[length] = '\0';
-            return too_long ? -1 : 1;
+            return too_long ? -1 : nul ? -2 : 1;
         }
+        if (c == '\0')
+            nul = true;
         if (length + 1 < capacity)
             line[length++] = c;
         else
             too_long = true;
     }
-    if (length == 0 && !too_long)
+    if (length == 0 && !too_long && !nul)
         return 0;
     line[length] = '\0';                /* a last line without '\n' */
-    return too_long ? -1 : 1;
+    return too_long ? -1 : nul ? -2 : 1;
 }
 
 /* --------------------------------------------------------- self test -- */
+
+/* How many running processes are named `name`. */
+static size_t processes_named(const char *name)
+{
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long n = process_list(list, PROCESS_LIST_MAX);
+    size_t found = 0;
+    for (long i = 0; i < n; i++)
+        if (list[i].state == PROCESS_ENTRY_RUNNING && strcmp(list[i].name, name) == 0)
+            found++;
+    return found;
+}
 
 /* Does the file hold `text` (somewhere in its first 4 KiB)? */
 static bool file_says(const char *path, const char *text)
@@ -330,6 +345,16 @@ static int selftest(void)
     CHECK(run_line("kosh -c 'exit 7' || kosh -c 'exit 3'") == 3);
     CHECK(run_line("kosh -c 'exit 300'") == 2);
     file_delete("/tmp/kosh-selftest.out");
+    /* Audit 16, L7: a piped line with a NUL byte is skipped and said, not
+     * run cut short ("exit 3\0..." would end it with 3). */
+    static const char nul_lines[] = "KOSH_N=1\nexit 3\0 more\n";
+    CHECK(file_save_atomic("/tmp/kosh-selftest.in", nul_lines, sizeof nul_lines - 1) == 0);
+    CHECK(run_line("kosh < /tmp/kosh-selftest.in") == 2);
+    file_delete("/tmp/kosh-selftest.in");
+    /* Audit 16, L1: `kosh -c` ends its background jobs as it ends. */
+    size_t sleeping = processes_named("sleep");
+    CHECK(run_line("kosh -c 'sleep 300 &'") == 0);
+    CHECK(processes_named("sleep") == sleeping);
     /* The kernel's job-control rules (abi/syscall.h, SYS_CONSOLE_MODE):
      * nobody to give the keyboard to, a signal to a foreground kosh never
      * handed over, a signal that is not allowed, a handle given. */
@@ -398,7 +423,12 @@ int main(int argc, char **argv)
         return selftest();
     if (argc == 3 && strcmp(argv[1], "-c") == 0) {
         kosh.interactive = false;
-        return run_line(argv[2]);
+        int code = run_line(argv[2]);
+        /* Its background jobs end with it, as the other two ways' do
+         * (run.c): a `kosh -c 'x &'` left x running, adopted by process 1
+         * and seen by no `jobs` (audit 16, L1). */
+        jobs_stop_all();
+        return code;
     }
     if (argc != 1) {
         kosh_error("Usage: kosh [-c 'LINE' | --selftest]   (no arguments: read lines)");
@@ -415,6 +445,11 @@ int main(int argc, char **argv)
         /* Lines from a pipe or a file: each run in turn, no prompt. */
         int r;
         while (!kosh.ended && (r = read_piped_line(line, sizeof line)) != 0) {
+            if (r == -2) {
+                kosh_error("kosh: a line holding a NUL byte was skipped");
+                kosh.last_code = 2;
+                continue;
+            }
             if (r < 0) {
                 kosh_error("kosh: a line longer than %d bytes was skipped", KOSH_LINE_MAX);
                 kosh.last_code = 2;

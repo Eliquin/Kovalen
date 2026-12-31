@@ -68,6 +68,8 @@ struct command {
     char   out[COMMAND_OUT_SIZE];
     size_t used;
     bool   out_failed;                  /* standard output went away         */
+    int    out_error;                   /* ...with this error (not -EPIPE):
+                                         * command_end fails (audit 16 M1)   */
     /* The JSON writer. */
     unsigned depth;
     bool     comma[COMMAND_JSON_DEPTH];
@@ -128,6 +130,14 @@ int  command_path(struct command *c, const char *typed, char *out);
  * `copied` gets the bytes; `reading` is set when the error came from
  * reading `from`. 0 or the error. */
 int  command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading);
+/* The same, stopped before the last step: the copy is whole and synced
+ * beside `to` (in *staged, sealed: file_save_seal), not yet in its place.
+ * The caller ends it with file_save_put_in_place (and, if that fails, the
+ * copy is still at staged->temp) or file_save_abort. mv across volumes
+ * deletes the original in between, so a failed delete never costs the
+ * file that was at `to` (audit 16, H1). */
+int  command_copy_file_staged(const char *from, const char *to, struct file_save *staged,
+                              uint64_t *copied, bool *reading);
 
 /* Where `from` goes when the person typed `typed_to`: that path, or,
  * when it is a folder, the same name inside it ("cp a.txt docs" means
@@ -139,6 +149,12 @@ int  command_destination(struct command *c, const char *from, const char *typed_
 
 void command_write(struct command *c, const void *data, size_t size);
 void command_print(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
+/* What --preview would do ("Would remove the folder x"): the line, ended
+ * here, on the screen; with --json part of the JSON - {"would": TEXT} in
+ * the array being written, or the key "would" of the object. Every
+ * command's preview goes through it, so --preview --json is JSON (audit
+ * 16, M4). */
+void command_would(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
 void command_flush(struct command *c);
 /* A secret for the person at the screen (review r3, finding 2: the
  * recovery key): standard output flushed, then `text` with
@@ -255,5 +271,9 @@ void command_scratch_remove(const char *path);
 
 /* Is `needle` in `haystack`? (For self-tests reading output.) */
 bool command_contains(const char *haystack, const char *needle);
+/* Is `text` one whole JSON value and nothing else (RFC 8259's grammar,
+ * strictly: no raw control characters in strings, nesting to 64)? For
+ * self-tests checking --json output (audit 16, M4). */
+bool command_json_whole(const char *text);
 
 #endif

@@ -14,6 +14,7 @@
  * is the program's, --json included.
  */
 #include "command.h"
+#include "security/shell_names.h"
 
 static struct command c = {
     .name = "sudo",
@@ -43,6 +44,16 @@ static int selftest(void)
                   "a kosh command refused");
     const char *nested[] = { "sudo", "su" };
     COMMAND_CHECK(failures, command_run_capture(nested, 2, out, sizeof out) == 2, "sudo su");
+    /* Every name kosh keeps for itself gets "not a program" (exit 2), from
+     * the shared list (audit 16, L5). */
+    static const char *const reserved[] = { KOSH_BUILTIN_NAMES, KOSH_WORD_NAMES };
+    for (size_t i = 0; i < sizeof reserved / sizeof reserved[0]; i++) {
+        /* --preview: even a sudo without this check would only say what
+         * it would do, never ask for a password here. */
+        const char *word[] = { "sudo", "--preview", reserved[i] };
+        COMMAND_CHECK(failures, command_run_capture(word, 3, out, sizeof out) == 2 &&
+                                command_contains(out, "not a program"), "a kosh name");
+    }
     /* Nothing that would ask for a password (a captured child still
      * reads the console): the prompt is tested through a terminal by
      * src/session/run_as_test.c. */
@@ -50,15 +61,24 @@ static int selftest(void)
     return failures == 0 ? 0 : 1;
 }
 
-/* kosh's own commands: not programs (they change kosh itself). */
+/* kosh's own commands: not programs (they change kosh itself). From the
+ * list kosh and the installer share (security/shell_names.h), so sudo
+ * can't drift from them (audit 16, L5: its own copy didn't know kosh's
+ * words for other programs). */
 static bool kosh_command(const char *name)
 {
-    /* As user/programs/kosh/builtins.c's builtin_names. */
-    static const char *const words[] = { "cd", "exit", "help", "jobs", "unset" };
+    static const char *const words[] = { KOSH_BUILTIN_NAMES };
     for (size_t i = 0; i < sizeof words / sizeof words[0]; i++)
         if (strcmp(name, words[i]) == 0)
             return true;
     return false;
+}
+
+/* kosh's words that stand for another program's command (`install X` is
+ * `kondensar install X`): no program of that name exists in /bin. */
+static bool kosh_word(const char *name)
+{
+    return !kosh_command(name) && shell_name_reserved(name);
 }
 
 int main(int argc, char **argv)
@@ -86,6 +106,10 @@ int main(int argc, char **argv)
     if (kosh_command(program))
         return command_usage(&c, "'%s' is part of kosh, not a program; sudo starts programs",
                              program);
+    if (kosh_word(program))
+        return command_usage(&c, "'%s' is kosh's word for another program's command, not a "
+                             "program; sudo starts programs: run that program with sudo "
+                             "(kosh's 'help' names it)", program);
     if (strcmp(program, "su") == 0 || strcmp(program, "sudo") == 0)
         return command_usage(&c, "sudo doesn't start %s; 'su' alone starts a shell as root",
                              program);

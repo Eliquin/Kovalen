@@ -45,14 +45,18 @@ static int selftest(void)
     return failures == 0 ? 0 : 1;
 }
 
-static bool account_exists(const char *name)
+/* 1: there is an account `name`; 0: there isn't; or the list's error
+ * (never folded into "no account": audit 16, L8). */
+static int account_exists(const char *name)
 {
     struct account_entry list[ACCOUNT_LIST_MAX];
     long n = account_list(list, ACCOUNT_LIST_MAX);
+    if (n < 0)
+        return (int)n;
     for (long i = 0; i < n; i++)
         if (strcmp(list[i].name, name) == 0)
-            return true;
-    return false;
+            return 1;
+    return 0;
 }
 
 static void changed(const char *name)
@@ -81,7 +85,12 @@ int main(int argc, char **argv)
     }
     const char *name = argc == 2 ? argv[1] : me.name;
     bool root = me.uid == 0;
-    if (!account_exists(name)) {
+    int there = account_exists(name);
+    if (there < 0) {
+        command_error(&c, there, "can't list the accounts: %s", error_name(there));
+        return command_end(&c);
+    }
+    if (there == 0) {
         command_error(&c, -ENOENT, "no account '%s'", name);
         return command_end(&c);
     }
