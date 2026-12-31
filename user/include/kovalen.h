@@ -587,6 +587,13 @@ static inline int login_lock(void)
  * and who is logged in (info->last_name). */
 static inline int login_secure_info(struct login_info *info)
 { return (int)syscall4(SYS_LOGIN, LOGIN_SECURE_INFO, 0, 0, info); }
+/* The session's desktop: the person's choices the lock screen's curtain
+ * follows (week start, date format, 12/24-hour clock, high contrast).
+ * The secure screen only: read them (the defaults until given). */
+static inline int login_lock_look(const struct login_lock_look *look)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_LOCK_LOOK, 0, 0, look); }
+static inline int login_secure_look(struct login_lock_look *out)
+{ return (int)syscall4(SYS_LOGIN, LOGIN_SECURE_LOOK, 0, 0, out); }
 static inline int login_try(const char *name, const char *password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_TRY, name, password, 0); }
 static inline int logout(void)

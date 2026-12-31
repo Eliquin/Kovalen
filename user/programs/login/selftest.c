@@ -40,6 +40,7 @@
 #include "gfx/system.h"
 #include "keyboard_layouts.h"
 #include "kui/theme.h"
+#include "system_prefs.h"       /* SYSTEM_DATE_MDY */
 #include "login.h"
 
 /* The picture of the line at 96/256 bits, 640 x 80, on (0x12, 0x3C, 0x6E),
@@ -96,6 +97,17 @@ static void test_kernel(void)
     /* The test kernel is seeded at boot (the CPU or the jitter). */
     CHECK(r.ready);
     CHECK(!login_randomness_shown(&r));
+    /* The curtain's look (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK): this
+     * program is neither the desktop nor the secure screen - refused both
+     * ways, a valid look or not, and nothing is read back. */
+    struct login_lock_look look = { LOGIN_LOCK_LOOK_VERSION, LOGIN_LOCK_LOOK_24H, 1, 0, 0 };
+    CHECK(login_lock_look(&look) == -EPERM);
+    look.week_start = 2;
+    CHECK(login_lock_look(&look) == -EPERM);
+    struct login_lock_look out;
+    memset(&out, 0xA5, sizeof out);
+    CHECK(login_secure_look(&out) == -EPERM);
+    CHECK(out.version == 0xA5A5A5A5u);
 }
 
 static void test_golden(void)
@@ -224,6 +236,47 @@ static void test_first_golden(void)
     gfx_surface_free(&s);
 }
 
+/* THE CURTAIN'S GOLDEN IMAGES (31 December 2026): face.c's drawing of the
+ * lock screen's curtain at the golden moment, on the gradient - the
+ * numbers tests/host/login_test.c checks. secure.c draws the live curtain
+ * with the same function (and the version corner over it). */
+static void test_curtain_golden(void)
+{
+    static const struct { int32_t w, h; bool hc; uint32_t text; bool h12; uint64_t golden;
+                          const char *what; } goldens[] = {
+        { 800, 600, false, 100, false, LOGIN_GOLDEN_CURTAIN, "the curtain" },
+        { 800, 600, true, 100, false, LOGIN_GOLDEN_CURTAIN_HC, "the curtain in high contrast" },
+        { 1920, 1080, false, 150, false, LOGIN_GOLDEN_CURTAIN_150, "the curtain at 150 %" },
+        { 800, 600, false, 100, true, LOGIN_GOLDEN_CURTAIN_12H, "the curtain, 12-hour" },
+        { 640, 480, false, 100, false, LOGIN_GOLDEN_CURTAIN_SMALL, "the curtain at 640 x 480" },
+    };
+    for (size_t i = 0; i < sizeof goldens / sizeof goldens[0]; i++) {
+        struct gfx_surface s;
+        struct login_backdrop b = { 0 };
+        if (gfx_surface_alloc(&s, goldens[i].w, goldens[i].h) < 0 ||
+            !login_backdrop_set(&b, NULL, goldens[i].w, goldens[i].h)) {
+            CHECK(!"a picture in memory");
+            return;
+        }
+        struct login_curtain v;
+        login_curtain_golden_view(&v, goldens[i].w, goldens[i].h);
+        v.look.high_contrast = goldens[i].hc;
+        v.look.text_size = goldens[i].text;
+        if (goldens[i].h12) {
+            v.look.clock_24h = false;
+            v.look.week_start = 7;
+            v.look.date_format = SYSTEM_DATE_MDY;
+        }
+        struct login_face f;
+        login_face_layout(&v.look, &v.time, v.width, v.height, &f);
+        CHECK(f.shown);
+        login_draw_curtain(&s, &b, &v, &f);
+        check_golden(&s, goldens[i].golden, goldens[i].what);
+        login_backdrop_free(&b);
+        gfx_surface_free(&s);
+    }
+}
+
 
 /* THE ROOT PROMPT'S GOLDEN IMAGES (K1400): rootprompt.c's drawing of its
  * fixed view, as the secure screen draws the live one. */
@@ -301,8 +354,14 @@ static void test_stages(bool root)
     CHECK(login_screen_stage() == LOGIN_STAGE_FIRST);
     CHECK(v->focus == LOGIN_ITEM_LOG_IN && v->menu == LOGIN_MENU_NONE && !v->ring);
 
-    /* Every control named in the meaning tree; Log in has the keys. */
-    CHECK(meaning_has("kui-meaning 1 elements=6 width=800 height=600"));
+    /* Every control named in the meaning tree; Log in has the keys. The
+     * face too (face.c): the day, the time and the date (the self-test's
+     * screen shows the golden moment; 800 x 600 has no room for the
+     * calendar). */
+    CHECK(meaning_has("kui-meaning 1 elements=9 width=800 height=600"));
+    CHECK(meaning_has("  text name=\"Thursday\" at="));
+    CHECK(meaning_has("  text name=\"15:42\" at="));
+    CHECK(meaning_has("  text name=\"Thursday 31 December\" at="));
     CHECK(meaning_has("  button name=\"Log in\" state=focused actions=press,focus"));
     CHECK(meaning_has("  button name=\"Keyboard layout: "));
     CHECK(meaning_has("  button name=\"Network: "));
@@ -561,6 +620,7 @@ int login_selftest(void)
     test_kernel();
     test_golden();
     test_first_golden();
+    test_curtain_golden();
     test_root_golden();
     struct account_entry me;
     memset(&me, 0, sizeof me);

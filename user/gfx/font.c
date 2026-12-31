@@ -354,7 +354,7 @@ int32_t gfx_draw_text_n(struct gfx_surface *s, const struct gfx_font *font, int3
         int64_t gx = (int64_t)x + pen_pixels(pen) + g->left;
         if (visible && gx < clip_right && gx + g->width > s->clip.x &&
             gx >= INT32_MIN && gx <= INT32_MAX)
-            draw_glyph(s, font, g, (int32_t)gx, y + g->top, value);
+            draw_glyph(s, font, g, (int32_t)gx, y + gfx_glyph_top(font, g), value);
         pen += g->advance;
     }
     int64_t right = (int64_t)x + pen_pixels(pen);

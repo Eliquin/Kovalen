@@ -1628,6 +1628,7 @@ bool summon_key(const struct input_event *e);
 int  lock_screen(void);
 bool lock_requested(void);     /* we locked; the cover hasn't gone yet */
 bool lock_possible(void);      /* false: the kernel said we may not    */
+void lock_look_send(void);     /* the curtain's look to the kernel (K580) */
 void lock_exposed(void);       /* INPUT_EVENT_EXPOSE: the cover is gone */
 void lock_unlocked(void);      /* main.c: WM_LOCK waits GATES_LOCK_GAP_MS after it */
 

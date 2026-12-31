@@ -300,6 +300,15 @@ int64_t session_sys_login(uint32_t op, const char *name, const char *password,
     }
     if (op == LOGIN_SECURE_INFO)
         return session_secure_info(me != NULL ? process_pid(me) : 0, info);
+    if (op == LOGIN_LOCK_LOOK) {        /* the desktop: the curtain's look */
+        if (me != NULL && process_cred(me).agent != 0)
+            return -EACCES;             /* an agent never */
+        return session_lock_look_set(me != NULL ? process_pid(me) : 0,
+                                     (const struct login_lock_look *)(const void *)info);
+    }
+    if (op == LOGIN_SECURE_LOOK)        /* the secure screen reads it */
+        return session_secure_look(me != NULL ? process_pid(me) : 0,
+                                   (struct login_lock_look *)(void *)info);
     if (op == LOGIN_WAIT) {
         /* How long a name must wait after wrong passwords: for the login
          * screen's and the secure screen's "Try again in 8 s" - only them,

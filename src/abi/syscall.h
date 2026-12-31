@@ -437,6 +437,31 @@ enum syscall_number {
                                          * not checked, not counted).
                                          * -ENOENT no request any more, or not
                                          * that one                            */
+#define LOGIN_LOCK_LOOK 14u             /* (NULL, NULL, const struct login_lock_look *)
+                                         * the session's desktop only (not an
+                                         * agent): the logged-in person's
+                                         * choices the lock screen's curtain
+                                         * follows - week start, date format,
+                                         * 12- or 24-hour clock, high contrast
+                                         * (owner, 31 December 2026; K580).
+                                         * Only looks: nothing about the
+                                         * person is shown that the curtain
+                                         * did not show before. Kept until
+                                         * the next call or the logout. 0;
+                                         * -EINVAL a value out of range, a
+                                         * flag or reserved byte not 0, the
+                                         * wrong version; -EPERM not the
+                                         * desktop; -ENOENT nobody logged in;
+                                         * -EFAULT                          */
+#define LOGIN_SECURE_LOOK 15u           /* (NULL, NULL, struct login_lock_look *)
+                                         * the secure screen only: what the
+                                         * desktop last gave with
+                                         * LOGIN_LOCK_LOOK for this session,
+                                         * else LOGIN_LOCK_LOOK_DEFAULT's
+                                         * values (Monday, dmy, 24-hour, no
+                                         * high contrast). -EPERM not the
+                                         * secure screen, -ENOENT nobody
+                                         * logged in, -EFAULT               */
 #define LOGIN_SECURE_ATTENTION 1        /* Ctrl+Alt+Del: Lock, Sign out, Cancel */
 #define LOGIN_SECURE_LOCKED    2        /* locked: only the password ends it */
 #define LOGIN_SECURE_ROOT      3        /* a root request (audit 15 r3 F1, K1400):
@@ -470,6 +495,24 @@ struct login_info {
     uint32_t accounts;                  /* how many there are                  */
     char     last_name[32];             /* who logged in last ("" at first)    */
     char     reserved[24];
+};
+
+/* LOGIN_LOCK_LOOK and LOGIN_SECURE_LOOK: the person's choices for the
+ * lock screen's curtain (user/programs/login/face.c draws the day, the
+ * clock and the calendar with them). The values are system_prefs.h's:
+ * week_start an ISO weekday (1 Monday, 6 Saturday, 7 Sunday: Settings >
+ * Region offers only these), date_format 0 dmy, 1 mdy, 2 ymd. Anything
+ * else is refused (-EINVAL), never guessed at. */
+#define LOGIN_LOCK_LOOK_VERSION        1u
+#define LOGIN_LOCK_LOOK_24H            1u       /* 14:05, not 2:05 PM            */
+#define LOGIN_LOCK_LOOK_HIGH_CONTRAST  2u       /* High contrast black (TK9)     */
+#define LOGIN_LOCK_LOOK_ALL            3u
+struct login_lock_look {
+    uint32_t version;                   /* LOGIN_LOCK_LOOK_VERSION           */
+    uint32_t flags;                     /* LOGIN_LOCK_LOOK_*                 */
+    uint8_t  week_start;                /* 1, 6 or 7                         */
+    uint8_t  date_format;               /* 0, 1 or 2                         */
+    uint16_t reserved;                  /* 0                                 */
 };
 
 /* LOGIN_ROOT_RUN's request. `program` and `args[0..argc)` must be one

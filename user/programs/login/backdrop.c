@@ -7,18 +7,23 @@
  * login", and that its first stage show that picture sharp. So both
  * screens make their two backgrounds here, from the same picture, with the
  * same blur and the same shades: the lock screen's look is defined once,
- * and the two can't drift apart.
+ * and the two can't drift apart. Since 31 December 2026 (owner: "both
+ * screens blurred") the curtain and the first stage use the blurred one
+ * too, with the face (face.c) on it; the sharp one stays for a screen
+ * without memory for the blur (drawn shaded instead).
  *
  *   sharp     the picture covering the screen, cropped to its shape. Drawn
- *             with a light shade (0x18): the lock screen's curtain, the
- *             login screen's first stage.
+ *             with a light shade (0x18) where asked; the blurred one is
+ *             made from it.
  *   blurred   the same, made small (1/16), box-blurred three times each
  *             way, made big again, darkened (0x70): the lock screen's
- *             sign-in, the login screen's sign-in.
+ *             curtain and sign-in, the login screen's first stage and
+ *             sign-in.
  *
- * The blur is made ONCE per screen size (login_backdrop_blur; the login
- * screen calls it the first time the sign-in is shown, so its first frame
- * isn't held up), never per frame: drawing a background is one copy.
+ * The blur is made ONCE per screen size (login_backdrop_blur; both
+ * screens make it before their first frame - about 20 ms at 1920 x 1080
+ * on the build host, the login screen logs its own cost once), never per
+ * frame: drawing a background is one copy.
  *
  * Also here: THE PALETTE - the login screen's colours, as the lock
  * screen has them, and "High contrast black" (kui's compiled-in theme,

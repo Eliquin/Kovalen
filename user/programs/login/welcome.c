@@ -1,6 +1,9 @@
 /*
  * welcome.c - the login screen's first stage (owner, 25 December 2026):
- * the desktop picture, a small "Log in" button centred low, and in the
+ * the desktop picture - blurred, with the lock screen's face on it (the
+ * day, the clock, the calendar: face.c; owner, 31 December 2026, which
+ * replaced the sharp picture of 25 December) - a small "Log in" button
+ * centred low, and in the
  * bottom-right corner a row of four items, as Windows 11's sign-in screen
  * has one, drawn with Kovalen's own icons (look/glyphs.c, the panel's):
  *
@@ -451,6 +454,15 @@ static void draw_menu(struct gfx_surface *s, const struct login_welcome *v,
                               v->message_is_error ? p->alarm : p->text_dim);
 }
 
+/* The face for this view (face.c): the system's look - nobody's choices
+ * are known here - in the screen's contrast and text size. */
+void login_welcome_face(const struct login_welcome *v, struct login_face_look *l,
+                        struct login_face *f)
+{
+    login_face_look_default(l, v->high_contrast, v->text_size);
+    login_face_layout(l, v->time_known ? &v->time : NULL, v->width, v->height, f);
+}
+
 void login_draw_welcome(struct gfx_surface *s, const struct login_backdrop *b,
                         const struct login_welcome *v)
 {
@@ -458,7 +470,14 @@ void login_draw_welcome(struct gfx_surface *s, const struct login_backdrop *b,
     struct login_fonts f;
     login_palette_get(&p, v->high_contrast);
     fonts(v, &f);
-    login_draw_ground(s, b, &p, false);
+    /* The blurred picture, as the lock screen's curtain (owner, 31
+     * December 2026: both screens blurred), and the face on it. */
+    login_draw_ground(s, b, &p, true);
+    struct login_face_look look;
+    struct login_face face;
+    login_welcome_face(v, &look, &face);
+    if (v->time_known)
+        login_draw_face(s, &face, &look, &v->time);
     login_draw_button(s, &p, f.bold, login_item_rect(v, LOGIN_ITEM_LOG_IN), LOGIN_BUTTON_TEXT,
                       v->hover == LOGIN_ITEM_LOG_IN,
                       v->ring && v->focus == LOGIN_ITEM_LOG_IN && v->menu == LOGIN_MENU_NONE);
@@ -552,7 +571,10 @@ size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t si
 {
     struct out o = { out, size, 0 };
     int rows = login_menu_rows(v);
-    int elements = 1 + LOGIN_ITEMS;
+    struct login_face_look look;
+    struct login_face face;
+    login_welcome_face(v, &look, &face);
+    int elements = 1 + LOGIN_ITEMS + (v->time_known ? login_face_elements(&face) : 0);
     if (v->menu != LOGIN_MENU_NONE)
         elements += 1 + rows + (v->menu == LOGIN_MENU_NETWORK ? 2 : 0) +
                     (v->message[0] != '\0' ? 1 : 0);
@@ -564,6 +586,11 @@ size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t si
     add_name(&o, "Log in to Kovalen");
     add_at(&o, gfx_rect_make(0, 0, v->width, v->height));
     add(&o, "\n");
+    if (v->time_known) {
+        char lines[1024];
+        if (login_face_meaning(&face, &look, &v->time, "  ", lines, sizeof lines) < sizeof lines)
+            add(&o, lines);
+    }
     char name[160];
     for (int i = 0; i < LOGIN_ITEMS; i++) {
         add(&o, "  button");
@@ -625,4 +652,6 @@ void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t h
     v->net.kind = LOGIN_NET_ONLINE;
     v->net.ipv4 = (10u << 24) | (0u << 16) | (2u << 8) | 15u;
     v->net.speed_mbps = 1000;
+    v->time_known = true;
+    login_face_golden_time(&v->time);
 }

@@ -952,9 +952,24 @@ sees, and a screen only the kernel can call up.**
 - **Two reasons to show it** (`LOGIN_SECURE_INFO` tells it which):
   - *attention* - Ctrl+Alt+Del in a desktop session: **Lock**, **Sign
     out**, **Cancel** (Esc). It says it comes from Kovalen itself.
-  - *locked* - the screen is locked: a curtain with the clock and
-    "Press Ctrl+Alt+Del to unlock", then the person's name and the
-    password field. Only Ctrl+Alt+Del lifts the curtain (the kernel tells
+  - *locked* - the screen is locked: a curtain and "Press Ctrl+Alt+Del
+    to unlock", then the person's name and the password field. The
+    curtain (owner, 31 December 2026; `user/programs/login/face.c`) is the
+    blurred desktop picture with the day of the week in big, widely
+    spaced capitals (Inter Display Medium), the clock under it (Inter
+    Display Light, hours and minutes only - no seconds, owner), the full
+    date beneath, and the month's calendar beside it ("Mo Tu We"
+    initials, today in an accent circle, weekends dimmer). It follows the
+    locked person's week start, date order, 12- or 24-hour clock and high
+    contrast: the desktop gives them to the kernel (`LOGIN_LOCK_LOOK`),
+    which checks and keeps them for the secure screen (`LOGIN_SECURE_LOOK`)
+    - the screen runs as nobody and can't read the person's settings, and
+    it learns nothing else about them. A small screen leaves the calendar
+    out first, then takes the smaller faces. The login screen's first
+    stage shows the same face on the same blurred picture, in the
+    system's defaults (Monday, day first, 24-hour). The curtain is drawn
+    again only when a minute turns (the clock's box alone) or the day or
+    the look changes. Only Ctrl+Alt+Del lifts the curtain (the kernel tells
     the secure screen with `INPUT_EVENT_ATTENTION`, which no other
     program can receive). So the habit is: **always Ctrl+Alt+Del before
     a password.** On a fake lock screen that key brings up the real one,
@@ -1060,6 +1075,8 @@ sees, and a screen only the kernel can call up.**
 | `LOGIN_LOCK` | the session's desktop, the secure screen |
 | `LOGIN_UNLOCK` | the secure screen only (it was the desktop) |
 | `LOGIN_SECURE_INFO` | the secure screen only |
+| `LOGIN_LOCK_LOOK` | the session's desktop only, never an agent: `struct login_lock_look` (version 1; flags 24-hour and high contrast; week start 1, 6 or 7; date order 0-2; reserved 0), anything else `-EINVAL`; forgotten at logout |
+| `LOGIN_SECURE_LOOK` | the secure screen only: the look the desktop gave, or the defaults (24-hour, Monday, day first) |
 | `LOGIN_SECURE_ROOT_INFO`, `LOGIN_SECURE_ROOT_ANSWER` | the secure screen only, and only for the one root request it was started for, by number (K1400); never an agent (also checked by the prompt's own gate) |
 | `LOGIN_LOGOUT` | the person, root - and the secure screen's Sign out |
 | `LOGIN_WAIT` | the login screen, the secure screen (no longer the desktop) |

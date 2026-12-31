@@ -14,8 +14,17 @@
  *   LOGIN_SECURE_ATTENTION   Ctrl+Alt+Del was pressed on the desktop:
  *                            Lock / Sign out / Cancel.
  *   LOGIN_SECURE_LOCKED      the session is locked. THE CURTAIN: the
- *                            wallpaper, a big clock, the date and
- *                            "Press Ctrl+Alt+Del to unlock". Only
+ *                            blurred wallpaper and the face (face.c,
+ *                            owner 31 December 2026: the day in big
+ *                            capitals, the clock - hours and minutes -
+ *                            with the date, the month's calendar) and
+ *                            "Press Ctrl+Alt+Del to unlock", in the
+ *                            locked person's week start, date order,
+ *                            12/24-hour clock and high contrast (K580),
+ *                            which the desktop gave the kernel
+ *                            (LOGIN_LOCK_LOOK) and this program, as
+ *                            nobody, may only read (LOGIN_SECURE_LOOK):
+ *                            nothing else about the person. Only
  *                            Ctrl+Alt+Del (WM_EVENT_ATTENTION, which no
  *                            program can fake) lifts it to THE SIGN-IN:
  *                            the blurred wallpaper, the name and a
@@ -53,9 +62,12 @@
  *
  * After LOGIN_IDLE_MS without a key or a click, or Esc in an empty field,
  * the curtain comes down again and what was typed is forgotten. The
- * curtain's sharp wallpaper and the sign-in's blurred one are made in
- * backdrop.c, which the login screen shares (its first stage and its
- * sign-in look exactly like the curtain's and the sign-in's backdrops). Wrong
+ * blurred wallpaper of the curtain and the sign-in is made once, at the
+ * start, in backdrop.c, which the login screen shares (its first stage
+ * looks exactly like the curtain, its sign-in like the sign-in). The
+ * curtain is drawn again only when a minute turns - the clock's box alone
+ * (face.c's clock_area), clipped and sent alone - or the day, the look or
+ * the stage changes; the kernel's state is still read once a second. Wrong
  * passwords make the next try wait, as at the login screen (the kernel
  * says how long: LOGIN_WAIT).
  */
@@ -73,8 +85,6 @@
 #define FIELD_W         300
 #define FIELD_H         36
 #define AVATAR_R        48.0f
-#define CLOCK_SCALE     3       /* the fallback clock: Sans Bold 28 scaled up */
-#define CLOCK_DISPLAY_MIN 100   /* a clock font this big is drawn as it is  */
 #define MENU_W          260
 #define MENU_H          40
 #define MENU_GAP        10
@@ -94,7 +104,14 @@ static const char *const item_names[ITEMS] = { "Lock", "Sign out", "Cancel" };
 static struct {
     struct wm_window  *window;
     struct login_backdrop backdrop;     /* sharp and blurred (backdrop.c)   */
-    const struct gfx_font *font, *font_hint, *font_large, *font_huge, *font_clock;
+    const struct gfx_font *font, *font_hint, *font_large, *font_huge;
+    /* THE CURTAIN (face.c): the locked person's look, the time shown and
+     * where everything is; `drawn` is the stage last drawn, so a stage
+     * change draws everything. */
+    struct login_curtain curtain;
+    struct login_face  face;
+    enum stage         drawn;
+    bool               drawn_once;
     enum stage         stage;
     int                selected;        /* MENU: the item under the keys    */
     int                hover;           /* MENU: the item under the pointer */
@@ -105,7 +122,6 @@ static struct {
     bool               checking;
     uint64_t           wait_until;      /* uptime: the next try is looked at */
     uint64_t           last_input;
-    uint32_t           minute;
     uint64_t           shake_start;     /* uptime of a wrong password; 0: still */
     bool               caps_lock;       /* as the last key event said         */
     /* ROOT (K1400): the request as the kernel read it, the card's theme,
@@ -180,11 +196,39 @@ static void learn_wait(void)
     sc.wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
 }
 
-static void now(struct date_time *dt)
+/* The curtain's look and time, read again: 0 nothing changed, 1 the
+ * minute, 2 the day, the look or whether the time is known (everything
+ * moves). The look is the locked person's, from the kernel; one it
+ * refuses to give, or doesn't know, is the default one (24-hour, weeks
+ * from Monday, day first) - never a guess about the person. */
+static int curtain_refresh(void)
 {
+    struct login_curtain *c = &sc.curtain;
+    struct login_face_look look;
+    struct login_lock_look given;
+    memset(&given, 0, sizeof given);
+    login_face_look_from_lock(login_secure_look(&given) == 0 ? &given : NULL, &look);
+    struct date_time t;
+    memset(&t, 0, sizeof t);
     int64_t seconds = 0;
-    unix_time(&seconds);
-    time_from_unix(seconds, dt);
+    bool known = unix_time(&seconds) == 0 && seconds > 0;
+    if (known)
+        time_from_unix(seconds, &t);
+    struct gfx_surface *s = surface();
+    int changed = 0;
+    if (memcmp(&look, &c->look, sizeof look) != 0 || known != c->time_known ||
+        s->width != c->width || s->height != c->height ||
+        (known && (t.year != c->time.year || t.month != c->time.month || t.day != c->time.day)))
+        changed = 2;
+    else if (known && (t.hour != c->time.hour || t.minute != c->time.minute))
+        changed = 1;
+    c->look = look;
+    c->time_known = known;
+    c->time = t;
+    c->width = s->width;
+    c->height = s->height;
+    login_face_layout(&c->look, known ? &c->time : NULL, c->width, c->height, &sc.face);
+    return changed;
 }
 
 /* The two backgrounds, blurred at once: the sign-in comes straight after
@@ -237,63 +281,9 @@ static void draw_background(struct gfx_surface *s, bool blurred)
     login_draw_backdrop(s, &sc.backdrop, blurred);
 }
 
-static void draw_shadowed(struct gfx_surface *s, const struct gfx_font *f, struct gfx_rect r,
-                          const char *text, uint32_t color)
-{
-    gfx_draw_text_in(s, f, gfx_rect_make(r.x + 1, r.y + 1, r.w, r.h), text, GFX_ALIGN_CENTER,
-                     gfx_rgba(0, 0, 0, 0x60));
-    gfx_draw_text_in(s, f, r, text, GFX_ALIGN_CENTER, color);
-}
-
 static void draw_curtain(struct gfx_surface *s)
 {
-    draw_background(s, false);
-    struct date_time dt;
-    now(&dt);
-    char text[16];
-    snprintf(text, sizeof text, "%02u:%02u", dt.hour, dt.minute);
-    int32_t top = s->height / 22, h;
-    if (sc.font_clock->size >= CLOCK_DISPLAY_MIN) {
-        /* The clock font (Inter Display Regular, 120 px: the owner's
-         * choice, December 2026), drawn at its own size with a soft
-         * shadow: sharp, unlike the old small font scaled up 3 times. */
-        /* Placed by the digits, not the line: the font's line box has
-         * room for accents above and descenders below that the digits
-         * never use, which would push the date down onto the wallpaper's
-         * logo on a short screen. */
-        const struct gfx_glyph *zero = gfx_font_glyph(sc.font_clock, '0');
-        int32_t above = zero->top, digits = zero->height;
-        draw_shadowed(s, sc.font_clock, gfx_rect_make(0, top - above, s->width,
-                                                      sc.font_clock->line_height),
-                      text, TEXT);
-        h = digits + 8;
-    } else {
-        /* No clock font in the font file: the largest text font, drawn
-         * small, then scaled up smoothly (blurry, but readable). */
-        enum { CW = 160, CH = 36 };
-        static uint32_t pixels[CW * CH];
-        struct gfx_surface c;
-        gfx_surface_init(&c, pixels, CW, CH, CW);
-        gfx_fill_rect(&c, gfx_surface_rect(&c), 0);
-        gfx_draw_text_in(&c, sc.font_clock, gfx_rect_make(0, 1, CW, CH), text,
-                         GFX_ALIGN_CENTER, gfx_rgba(0, 0, 0, 0x50));
-        gfx_draw_text_in(&c, sc.font_clock, gfx_surface_rect(&c), text, GFX_ALIGN_CENTER, TEXT);
-        int32_t w = CW * CLOCK_SCALE;
-        h = CH * CLOCK_SCALE;
-        gfx_blit_scaled(s, gfx_rect_make((s->width - w) / 2, top, w, h), &c,
-                        gfx_surface_rect(&c), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
-    }
-    static const char *const days[] = { "Sunday", "Monday", "Tuesday", "Wednesday",
-                                        "Thursday", "Friday", "Saturday" };
-    static const char *const months[] = { "January", "February", "March", "April", "May",
-                                          "June", "July", "August", "September", "October",
-                                          "November", "December" };
-    char date[48];
-    snprintf(date, sizeof date, "%s, %u %s", days[dt.weekday % 7], dt.day,
-             months[(dt.month + 11) % 12]);
-    draw_shadowed(s, sc.font_large, gfx_rect_make(0, top + h + 4, s->width, 28), date, TEXT);
-    draw_shadowed(s, sc.font_large, gfx_rect_make(0, s->height - 80, s->width, 28),
-                  "Press Ctrl+Alt+Del to unlock", TEXT);
+    login_draw_curtain(s, &sc.backdrop, &sc.curtain, &sc.face);
     login_draw_version(s, s->width - 18, s->height - 14);
 }
 
@@ -495,6 +485,10 @@ static bool root_refresh(void)
 static void draw(void)
 {
     struct gfx_surface *s = surface();
+    if (sc.stage == CURTAIN)
+        curtain_refresh();
+    sc.drawn = sc.stage;
+    sc.drawn_once = true;
     switch (sc.stage) {
     case CURTAIN: draw_curtain(s); break;
     case SIGN_IN: draw_sign_in(s); break;
@@ -949,9 +943,33 @@ static void attention(void)
     }
 }
 
-/* Once a second: the clock, the countdown, the idle curtain - and the
- * kernel's state (the desktop's idle timer may have locked the session
- * while the menu was up). */
+/* The curtain at a tick: nothing drawn if nothing it shows changed; a
+ * new minute redraws the clock's box alone (clipped, and only it sent to
+ * the screen); a new day or look draws everything. */
+static void curtain_tick(void)
+{
+    if (!sc.drawn_once || sc.drawn != CURTAIN) {
+        draw();
+        return;
+    }
+    int changed = curtain_refresh();
+    if (changed == 0)
+        return;
+    struct gfx_surface *s = surface();
+    struct gfx_rect area = gfx_rect_intersect(sc.face.clock_area, gfx_surface_rect(s));
+    if (changed == 2 || !sc.face.shown || area.w <= 0 || area.h <= 0) {
+        draw();
+        return;
+    }
+    gfx_set_clip(s, area);
+    draw_curtain(s);
+    gfx_reset_clip(s);
+    wm_window_present(sc.window, &area, 1);
+}
+
+/* Once a second: the countdown, the idle curtain - and the kernel's state
+ * (the desktop's idle timer may have locked the session while the menu
+ * was up). The curtain itself changes only at a minute (curtain_tick). */
 static void tick(void)
 {
     struct login_info info;
@@ -971,7 +989,27 @@ static void tick(void)
     if (sc.stage == SIGN_IN && !sc.checking &&
         uptime_ms() - sc.last_input >= LOGIN_IDLE_MS)
         go_to(CURTAIN);
-    draw();
+    if (sc.stage == CURTAIN)
+        curtain_tick();
+    else
+        draw();
+}
+
+/* When to tick next: once a second for the kernel's state, sooner on the
+ * curtain when its minute turns first (face.c's tick: within about a
+ * quarter second of the minute). */
+static uint64_t next_tick_at(void)
+{
+    uint64_t ms = TICK_MS;
+    int64_t seconds = 0;
+    if (sc.stage == CURTAIN && unix_time(&seconds) == 0 && seconds > 0) {
+        struct date_time t;
+        time_from_unix(seconds, &t);
+        uint64_t minute = login_face_tick_ms(t.second);
+        if (minute < ms)
+            ms = minute;
+    }
+    return uptime_ms() + ms;
 }
 
 int secure_main(void)
@@ -1013,7 +1051,6 @@ int secure_main(void)
     sc.font_hint = gfx_font_get(GFX_FONT_SANS, 16);    /* the line under the field */
     sc.font_large = gfx_font_get(GFX_FONT_SANS, 20);
     sc.font_huge = gfx_font_get(GFX_FONT_SANS, 28);
-    sc.font_clock = gfx_font_get(GFX_FONT_DISPLAY, 120);
     sc.hover = -1;
     make_backgrounds();
     go_to(mode == LOGIN_SECURE_LOCKED ? CURTAIN : mode == LOGIN_SECURE_ROOT ? ROOT : MENU);
@@ -1027,7 +1064,7 @@ int secure_main(void)
         sc.wait_until = ms > 0 ? uptime_ms() + (uint64_t)ms : 0;
     }
     draw();
-    uint64_t next_tick = uptime_ms() + TICK_MS;
+    uint64_t next_tick = next_tick_at();
     for (;;) {
         uint64_t t = uptime_ms();
         struct wm_event e;
@@ -1044,7 +1081,7 @@ int secure_main(void)
         }
         if (uptime_ms() >= next_tick) {
             tick();
-            next_tick = uptime_ms() + TICK_MS;
+            next_tick = next_tick_at();
         }
         if (r == 0)
             continue;

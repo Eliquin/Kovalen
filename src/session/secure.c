@@ -79,6 +79,11 @@ static uint64_t        fails[FAILS_MAX];/* uptimes of ends while locked     */
 static bool            giving_up;       /* logout asked: hold until it's done */
 static bool            attention_hold;  /* Ctrl+Alt+Del held the input      */
 static uint64_t        session_round;   /* +1 at each logout (K984)         */
+/* LOGIN_LOCK_LOOK (owner, 31 December 2026; K580): the locked person's
+ * choices the curtain follows, as the desktop last gave them; the
+ * defaults until it does, and again after a logout. */
+static struct login_lock_look lock_look;
+static bool            lock_look_given;
 
 static struct semaphore wake = SEMAPHORE_INIT(wake, 0, "secure screen");
 static bool started;
@@ -472,6 +477,71 @@ int64_t session_secure_info(int64_t caller_pid, struct login_info *user_info)
     return why;
 }
 
+/* ---------------------------------------------------- the curtain's look -- */
+
+static void lock_look_default(struct login_lock_look *out)
+{
+    memset(out, 0, sizeof *out);
+    out->version = LOGIN_LOCK_LOOK_VERSION;
+    out->flags = LOGIN_LOCK_LOOK_24H;   /* desktop_prefs.h: format_24h's default */
+    out->week_start = 1;                /* Monday                                */
+    out->date_format = 0;               /* dmy                                   */
+}
+
+bool session_lock_look_valid(const struct login_lock_look *look)
+{
+    return look->version == LOGIN_LOCK_LOOK_VERSION &&
+           (look->flags & ~LOGIN_LOCK_LOOK_ALL) == 0 &&
+           (look->week_start == 1 || look->week_start == 6 || look->week_start == 7) &&
+           look->date_format <= 2 && look->reserved == 0;
+}
+
+int session_lock_look_store(const struct login_lock_look *look)
+{
+    if (!session_lock_look_valid(look))
+        return -EINVAL;
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    lock_look = *look;
+    lock_look_given = true;
+    spin_unlock_irqrestore(&secure_lock, f);
+    return 0;
+}
+
+void session_lock_look_current(struct login_lock_look *out)
+{
+    uint64_t f = spin_lock_irqsave(&secure_lock);
+    if (lock_look_given)
+        *out = lock_look;
+    else
+        lock_look_default(out);
+    spin_unlock_irqrestore(&secure_lock, f);
+}
+
+int session_lock_look_set(int64_t caller_pid, const struct login_lock_look *look_user)
+{
+    if (caller_pid == 0 || caller_pid != session_desktop_pid())
+        return -EPERM;
+    if (!session_user(NULL, 0, NULL))
+        return -ENOENT;
+    struct login_lock_look look;
+    if (copy_from_user(&look, look_user, sizeof look) < 0)
+        return -EFAULT;
+    return session_lock_look_store(&look);
+}
+
+int session_secure_look(int64_t caller_pid, struct login_lock_look *look_user)
+{
+    if (!session_is_secure_screen(caller_pid))
+        return -EPERM;
+    if (!session_user(NULL, 0, NULL))
+        return -ENOENT;
+    struct login_lock_look out;
+    session_lock_look_current(&out);
+    if (copy_to_user(look_user, &out, sizeof out) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 int session_unlock(int64_t caller_pid, const char *password_user)
 {
     if (!session_is_secure_screen(caller_pid))
@@ -529,6 +599,7 @@ void session_secure_logged_out(void)
 {
     uint64_t f = spin_lock_irqsave(&secure_lock);
     session_round++;
+    lock_look_given = false;            /* the next person's own, or the defaults */
     bool was = locked || giving_up;
     locked = false;
     giving_up = false;

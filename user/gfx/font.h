@@ -19,10 +19,14 @@
  *   GFX_FONT_MONO       JetBrains Mono,     14 16 pixels (with box drawing)
  *                       and, with gfx_font_exact only, 12 20 24 (Notepad's zoom)
  *   GFX_FONT_DISPLAY    Inter Display Regular, 120 pixels: the digits, ':'
- *                       and a space only - a clock (the lock screen's), in
- *                       its own file /res/fonts/display.kfp (fontpack.h
- *                       says why). Without it, Sans Bold 28 is given: a
- *                       caller that wants it big checks font->size.
+ *                       and a space only - a clock, in its own file
+ *                       /res/fonts/display.kfp (fontpack.h says why).
+ *                       Without it, Sans Bold 28 is given: a caller that
+ *                       wants it big checks font->size. The same file has
+ *                       the lock and welcome screens' faces, reached only
+ *                       by exact size (gfx_font_find): Inter Display Light
+ *                       180 and 112 (digits and ':'), Inter Display Medium
+ *                       168 and 80 (the capitals A-Z).
  * Both are free fonts: Inter under the SIL Open Font License 1.1, JetBrains
  * Mono under the Apache License 2.0 (see fonts/LICENSE-*.txt).
  *
@@ -53,8 +57,13 @@ struct gfx_glyph {
     uint32_t codepoint;     /* the Unicode character                          */
     uint16_t advance;       /* pen movement after it, in 1/16 pixels          */
     int8_t   left;          /* bitmap's left edge, pixels right of the pen    */
-    int8_t   top;           /* bitmap's top edge, pixels below the line's top */
+    int8_t   top;           /* bitmap's top edge, pixels below the line's top
+                             * (a font with wide_top: gfx_glyph_top)          */
     uint8_t  width, height; /* bitmap size in pixels (0 for a space)          */
+    /* 2 bytes here: 0, or in a font with wide_top the glyph's top as an
+     * int16 (fontpack.h, GFX_FONT_PACK_WIDE_TOP). Not a named field, so
+     * the many { cp, advance, left, top, w, h, offset } tables compiled
+     * into programs stay as they are. */
     uint32_t offset;        /* where its bitmap starts in font->bitmaps       */
 };
 
@@ -71,7 +80,19 @@ struct gfx_font {
     const uint8_t *bitmaps;             /* 4 bits a pixel, high nibble first  */
     size_t bitmaps_size;
     uint16_t fallback;                  /* glyph index of '?'                 */
+    bool wide_top;                      /* tops are int16 (gfx_glyph_top)     */
 };
+
+/* Where a glyph's bitmap starts below the top of the line. A font of very
+ * large type (a glyph whose top doesn't fit `top`'s byte, about 125 pixels
+ * and more) keeps every top as 16 bits in the record's spare bytes. */
+static inline int32_t gfx_glyph_top(const struct gfx_font *font, const struct gfx_glyph *g)
+{
+    if (!font->wide_top)
+        return g->top;
+    const uint8_t *b = (const uint8_t *)g + 10;     /* the record's bytes 10-11 */
+    return (int16_t)(uint16_t)(b[0] | (uint16_t)b[1] << 8);
+}
 
 enum gfx_font_style {
     GFX_FONT_SANS,
@@ -88,6 +109,13 @@ const struct gfx_font *gfx_font_get(enum gfx_font_style style, int32_t size);
 /* That exact size if the font file has it (Mono 12, 20, 24 are only
  * reached this way), else what gfx_font_get gives (never NULL). */
 const struct gfx_font *gfx_font_exact(enum gfx_font_style style, int32_t size);
+
+/* That exact size from the font files, or NULL: no fallback, no nearest
+ * size. For faces that hold only some characters (the Display faces: a
+ * clock's digits, the day's capitals), where a near size could be a face
+ * without the characters asked for; the caller checks gfx_font_has and
+ * chooses its own fallback (owner, 31 December 2026: the lock screen). */
+const struct gfx_font *gfx_font_find(enum gfx_font_style style, int32_t size);
 
 /* The glyph for a character, or the font's '?' if it has none. */
 const struct gfx_glyph *gfx_font_glyph(const struct gfx_font *font, uint32_t codepoint);

@@ -42,6 +42,20 @@ int session_unlock(int64_t caller_pid, const char *password_user);
 /* LOGIN_SECURE_INFO: the secure screen only; LOGIN_SECURE_* or -errno. */
 int64_t session_secure_info(int64_t caller_pid, struct login_info *user_info);
 
+/* LOGIN_LOCK_LOOK: the session's desktop gives the person's choices for
+ * the curtain (0, -EPERM, -ENOENT, -EFAULT, -EINVAL). LOGIN_SECURE_LOOK:
+ * the secure screen reads them (the defaults until given; 0, -EPERM,
+ * -ENOENT, -EFAULT). session_lock_look_valid: the values' rule. */
+int  session_lock_look_set(int64_t caller_pid, const struct login_lock_look *look_user);
+int  session_secure_look(int64_t caller_pid, struct login_lock_look *look_user);
+bool session_lock_look_valid(const struct login_lock_look *look);
+/* Their kernel halves, no caller check (the calls above and the tests):
+ * keep a valid look (-EINVAL for any other), and the look kept now - the
+ * defaults (24-hour, weeks from Monday, day first) until the desktop gave
+ * one, and again after a logout. */
+int  session_lock_look_store(const struct login_lock_look *look);
+void session_lock_look_current(struct login_lock_look *out);
+
 /* The session ended (session.c's logout): no lock, no hold, no screen. */
 void session_secure_logged_out(void);
 

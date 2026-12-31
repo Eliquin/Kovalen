@@ -507,3 +507,146 @@ KTEST(logout_holds_the_secure_screen_it_stops)
     session_secure_test_program(NULL, 0);
     session_test_forget();
 }
+
+/* THE CURTAIN'S LOOK (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK; 31 December
+ * 2026): the desktop gives the locked person's clock form, week start,
+ * date order and high contrast; the kernel keeps only values it checked,
+ * gives them only to the secure screen (which runs as nobody and could
+ * not read the person's settings), and forgets them at logout. */
+static struct process *spin(void)
+{
+    const char *argv[] = { "spin", "sleep" };
+    struct process *p = NULL;
+    struct cred who = { 1000, 1000, 0 };
+    if (process_spawn_as("spin", argv, 2, NULL, "/", SPAWN_HOLD, &who, &p) < 0)
+        return NULL;
+    return p;
+}
+
+static void spin_end(struct process *p)
+{
+    if (p == NULL)
+        return;
+    process_kill(p);
+    int code = 0;
+    process_wait(p, &code, false, timer_deadline_ms(5000));
+    process_release(p);
+    process_put(p);
+}
+
+static bool same_look(const struct login_lock_look *a, const struct login_lock_look *b)
+{
+    return a->version == b->version && a->flags == b->flags && a->week_start == b->week_start &&
+           a->date_format == b->date_format && a->reserved == b->reserved;
+}
+
+KTEST(the_curtains_look_is_checked_and_given_only_to_the_secure_screen)
+{
+    session_secure_logged_out();        /* a clean start: the defaults */
+    struct login_lock_look now, good, bad;
+    session_lock_look_current(&now);
+    KCHECK_EQ(now.version, LOGIN_LOCK_LOOK_VERSION);
+    KCHECK_EQ(now.flags, LOGIN_LOCK_LOOK_24H);
+    KCHECK_EQ(now.week_start, 1);
+    KCHECK_EQ(now.date_format, 0);
+
+    /* A person's choices: a 12-hour clock, weeks from Sunday, month
+     * first, high contrast - kept and given back as they were. */
+    memset(&good, 0, sizeof good);
+    good.version = LOGIN_LOCK_LOOK_VERSION;
+    good.flags = LOGIN_LOCK_LOOK_HIGH_CONTRAST;
+    good.week_start = 7;
+    good.date_format = 1;
+    KCHECK_EQ(session_lock_look_store(&good), 0);
+    session_lock_look_current(&now);
+    KCHECK(same_look(&now, &good));
+    /* Saturday and every flag are allowed too. */
+    struct login_lock_look sat = good;
+    sat.week_start = 6;
+    sat.flags = LOGIN_LOCK_LOOK_ALL;
+    sat.date_format = 2;
+    KCHECK(session_lock_look_valid(&sat));
+
+    /* Anything else is refused and changes nothing. */
+    static const uint32_t versions[] = { 0, 2, 0xFFFFFFFFu };
+    for (size_t i = 0; i < sizeof versions / sizeof versions[0]; i++) {
+        bad = good;
+        bad.version = versions[i];
+        KCHECK_EQ(session_lock_look_store(&bad), -EINVAL);
+    }
+    static const uint32_t flags[] = { 4, 8, 0x80000000u, LOGIN_LOCK_LOOK_ALL + 1 };
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        bad = good;
+        bad.flags = flags[i];
+        KCHECK_EQ(session_lock_look_store(&bad), -EINVAL);
+    }
+    static const uint8_t starts[] = { 0, 2, 3, 4, 5, 8, 255 };
+    for (size_t i = 0; i < sizeof starts / sizeof starts[0]; i++) {
+        bad = good;
+        bad.week_start = starts[i];
+        KCHECK_EQ(session_lock_look_store(&bad), -EINVAL);
+    }
+    bad = good;
+    bad.date_format = 3;
+    KCHECK_EQ(session_lock_look_store(&bad), -EINVAL);
+    bad.date_format = 255;
+    KCHECK_EQ(session_lock_look_store(&bad), -EINVAL);
+    bad = good;
+    bad.reserved = 1;
+    KCHECK_EQ(session_lock_look_store(&bad), -EINVAL);
+    session_lock_look_current(&now);
+    KCHECK(same_look(&now, &good));
+
+    /* Who may: no process, and nothing through the system call from a
+     * kernel thread. */
+    KCHECK_EQ(session_lock_look_set(0, NULL), -EPERM);
+    KCHECK_EQ(session_secure_look(0, NULL), -EPERM);
+    KCHECK_EQ(session_sys_login(LOGIN_LOCK_LOOK, NULL, NULL, (struct login_info *)(void *)&good), -EPERM);
+    KCHECK_EQ(session_sys_login(LOGIN_SECURE_LOOK, NULL, NULL, (struct login_info *)(void *)&now), -EPERM);
+
+    /* With programs: only the desktop gives (its NULL buffer then
+     * faults: the gate let it through), only the secure screen reads;
+     * nobody logged in: nothing to give or read. */
+    struct process *desktop = spin(), *screen = spin(), *other = spin();
+    int64_t d_nobody = 1, d_ok = 1, other_set = 1, screen_set = 1, s_ok = 1, other_read = 1,
+            desktop_read = 1;
+    bool posed = false;
+    if (desktop != NULL && screen != NULL && other != NULL) {
+        int64_t d = process_pid(desktop), sp = process_pid(screen), o = process_pid(other);
+        session_secure_test_pause(true);
+        session_test_desktop_pid(d);
+        d_nobody = session_lock_look_set(d, NULL);
+        session_test_login("ktuser", (struct cred){ 1000, 1000, 0 });
+        d_ok = session_lock_look_set(d, NULL);
+        other_set = session_lock_look_set(o, NULL);
+        posed = session_secure_test_pose(screen, 1);
+        screen_set = session_lock_look_set(sp, NULL);
+        s_ok = session_secure_look(sp, NULL);
+        other_read = session_secure_look(o, NULL);
+        desktop_read = session_secure_look(d, NULL);
+        session_secure_test_pose(NULL, 0);
+        session_test_forget();
+        session_test_desktop_pid(0);
+        session_secure_test_pause(false);
+    }
+    spin_end(desktop);
+    spin_end(screen);
+    spin_end(other);
+    KCHECK(desktop != NULL && screen != NULL && other != NULL);
+    KCHECK(posed);
+    KCHECK_EQ(d_nobody, -ENOENT);
+    KCHECK_EQ(d_ok, -EFAULT);
+    KCHECK_EQ(other_set, -EPERM);
+    KCHECK_EQ(screen_set, -EPERM);
+    KCHECK_EQ(s_ok, -EFAULT);
+    KCHECK_EQ(other_read, -EPERM);
+    KCHECK_EQ(desktop_read, -EPERM);
+
+    /* A logout forgets the person's look: the next one's, or the
+     * defaults. */
+    session_secure_logged_out();
+    session_lock_look_current(&now);
+    KCHECK_EQ(now.flags, LOGIN_LOCK_LOOK_24H);
+    KCHECK_EQ(now.week_start, 1);
+    KCHECK_EQ(now.date_format, 0);
+}

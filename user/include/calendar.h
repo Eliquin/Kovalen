@@ -102,6 +102,8 @@ static inline struct cal_date cal_date_make(int32_t year, int month, int day)
 
 /* Date <-> days since 1970-01-01 (negative before). d must be valid. */
 int64_t cal_day_number(struct cal_date d);
+/* The day number of 31 December CAL_YEAR_MAX: the last day kept. */
+int64_t cal_last_day_number(void);
 struct cal_date cal_from_day_number(int64_t day);
 /* -1, 0 or 1 as a is before, the same as or after b. */
 int     cal_compare(struct cal_date a, struct cal_date b);

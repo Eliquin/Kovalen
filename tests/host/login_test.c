@@ -3,10 +3,10 @@
  * (user/programs/login/backdrop.c): the code the system builds, drawn into
  * pictures in memory and checked by hash.
  *
- *   login_test FONTS.kfp WALLPAPER.png [--out DIR]
+ *   login_test FONTS.kfp DISPLAY.kfp WALLPAPER.png [--out DIR]
  *
- *   - THE FIRST STAGE (owner, 25 December 2026; welcome.c): the Log in
- *     button and the corner row on the gradient backdrop at 800 x 600,
+ *   - THE FIRST STAGE (owner, 25 December 2026; welcome.c): the face, the
+ *     Log in button and the corner row on the gradient backdrop at 800 x 600,
  *     plain, with its focus ring and in high contrast, hash to
  *     LOGIN_GOLDEN_FIRST / _RING / _HC - the same numbers `login
  *     --selftest` checks for the real screen in Kovalen (selftest.c), so
@@ -15,6 +15,23 @@
  *     the row's items right to left under it, each menu inside the screen
  *     above its item, and every item and menu row is found where it is
  *     drawn. The names and the meaning text, with hostile quoting.
+ *   - THE FACE (face.c, 31 December 2026): the day, the clock and the
+ *     calendar both screens show. At 9 screen sizes from 640 x 480 to
+ *     3840 x 2160, 3 text sizes, both clocks and every date order and
+ *     week start, every part is inside the screen, above the curtain's
+ *     hint and the Log in button (the same bottom for both screens),
+ *     apart from the others; the calendar is there in full or not at all
+ *     (the smallest screens leave it out); the large screens get the
+ *     large faces. The day word's spacing and the clock's box don't move
+ *     from day to day; the texts in both clocks and the three orders; the
+ *     week start moves today's cell; no time, a bad time or a tiny screen
+ *     shows no face; the ink stays inside the parts; a new minute changes
+ *     only the clock's box; without the Display faces the fallback fonts.
+ *     The kernel look's mapping (login_face_look_from_lock) and the tick.
+ *   - THE CURTAIN: login_curtain_golden_view at 800 x 600 hashes to
+ *     LOGIN_GOLDEN_CURTAIN, in high contrast _HC, at 150 % text (1920 x
+ *     1080) _150, 12-hour with weeks from Sunday _12H, at 640 x 480
+ *     _SMALL - the numbers `login --selftest` checks; its meaning text.
  *   - THE BLUR: a fixed test picture made sharp and blurred hashes to
  *     LOGIN_GOLDEN_BLUR - the lock screen's sign-in backdrop exactly as
  *     secure.c made it before the blur moved to backdrop.c. The blur is
@@ -33,7 +50,10 @@
  *     job wraps whole; the meaning text names every control.
  *
  * With --out DIR it also writes, as BMPs (tools/golden_png.py makes PNGs),
- * the first stage on the real wallpaper at 1920 x 1080 (the Legion) in
+ * the curtain's golden pictures, the curtain on the real wallpaper
+ * (normal, high contrast, 150 %, 12-hour), and the first stage on the
+ * real wallpaper at 1920 x 1080 (the Legion; also 640 x 480, 1280 x 720,
+ * 1366 x 768 and 3840 x 2160) in
  * the normal look and high contrast at 100 % and 150 % text, its focus
  * ring, each corner menu open (also Wi-Fi and a refused layout switch),
  * and the blurred sign-in backdrop; and the root prompt on the real
@@ -52,6 +72,7 @@
 #include "abi/syscall.h"            /* LOGIN_SECURE_ROOT_WHAT_ROWS ... */
 
 bool kui_host_fonts(const char *path);
+void kui_host_fonts_forget_display(bool forget);
 
 /* What user/gfx/system.c gives a Kovalen program, from malloc here. */
 int gfx_surface_alloc(struct gfx_surface *s, int32_t width, int32_t height)
@@ -234,7 +255,27 @@ static void test_first_stage(void)
     static char tree[4096];
     size_t n = login_welcome_meaning(&v, tree, sizeof tree);
     CHECK(n == strlen(tree));
-    CHECK(strncmp(tree, "kui-meaning 1 elements=6 width=800 height=600 scale=100\n", 56) == 0);
+    /* The six controls and the face's day, time and date (800 x 600 has
+     * no room for the calendar); at 1920 x 1080 the calendar and today
+     * too. */
+    CHECK(strncmp(tree, "kui-meaning 1 elements=9 width=800 height=600 scale=100\n", 56) == 0);
+    CHECK(strstr(tree, "  text name=\"Thursday\" at=") != NULL);
+    CHECK(strstr(tree, "  text name=\"15:42\" at=") != NULL);
+    CHECK(strstr(tree, "  text name=\"Thursday 31 December\" at=") != NULL);
+    CHECK(strstr(tree, "calendar") == NULL);
+    {
+        struct login_welcome big;
+        login_welcome_golden_view(&big, 1920, 1080);
+        login_welcome_meaning(&big, tree, sizeof tree);
+        CHECK(strncmp(tree, "kui-meaning 1 elements=11 width=1920 height=1080 ", 49) == 0);
+        CHECK(strstr(tree, "  calendar name=\"December 2026, weeks from Monday\" at=") != NULL);
+        CHECK(strstr(tree, "    day name=\"31 December 2026, today\" at=") != NULL);
+        /* No clock (it couldn't be read): the controls only. */
+        big.time_known = false;
+        login_welcome_meaning(&big, tree, sizeof tree);
+        CHECK(strncmp(tree, "kui-meaning 1 elements=6 ", 25) == 0 && strstr(tree, "Thursday") == NULL);
+        login_welcome_meaning(&v, tree, sizeof tree);
+    }
     CHECK(strstr(tree, "  button name=\"Log in\" state=focused actions=press,focus at=") != NULL);
     /* A network name with quotes and a control byte, quoted as meaning.c
      * does; a short buffer is cut and still ends. */
@@ -287,6 +328,360 @@ static void test_first_stage(void)
     char small[10];
     CHECK(login_welcome_meaning(&v, small, sizeof small) > sizeof small);
     CHECK(small[9] == '\0');
+}
+
+/* ------------------------------------------------------------ the face -- */
+
+static bool apart(struct gfx_rect a, struct gfx_rect b)
+{
+    return a.w <= 0 || b.w <= 0 || a.x + a.w <= b.x || b.x + b.w <= a.x ||
+           a.y + a.h <= b.y || b.y + b.h <= a.y;
+}
+
+static bool inside(struct gfx_rect r, int32_t w, int32_t bottom)
+{
+    return r.x >= 0 && r.y >= 0 && r.x + r.w <= w && r.y + r.h <= bottom;
+}
+
+/* The face's parts on one screen: inside it, above the hint and the Log
+ * in button (login_face_bottom, the same on both screens), apart from
+ * each other; the clock's tick area holds the clock; the calendar either
+ * fully there or not at all. */
+static void check_face_layout(const struct login_face *f, int32_t w, int32_t h,
+                              uint32_t text_size)
+{
+    int32_t bottom = login_face_bottom(w, h, text_size);
+    struct gfx_rect hint = login_curtain_hint(w, h);
+    struct gfx_rect button = login_welcome_button(w, h, text_size);
+    CHECK(bottom <= hint.y && bottom <= button.y - LOGIN_RING_GAP);
+    CHECK(f->shown);
+    CHECK(inside(f->day, w, bottom) && inside(f->clock, w, bottom) && inside(f->date, w, bottom));
+    CHECK(apart(f->day, f->clock) && apart(f->day, f->date) && apart(f->clock, f->date));
+    CHECK(f->clock.y > f->day.y + f->day.h && f->date.y >= f->clock.y + f->clock.h);
+    CHECK(f->clock_area.x <= f->clock.x && f->clock_area.y <= f->clock.y &&
+          f->clock_area.x + f->clock_area.w >= f->clock.x + f->clock.w &&
+          f->clock_area.y + f->clock_area.h >= f->clock.y + f->clock.h);
+    CHECK(apart(f->clock_area, f->date) && apart(f->clock_area, f->day));
+    if (f->calendar) {
+        CHECK(inside(f->cal, w, bottom));
+        CHECK(apart(f->cal, f->day) && apart(f->cal, f->clock_area) && apart(f->cal, f->date));
+        CHECK(f->cal.w == 7 * f->cell_w);
+        CHECK(f->cell_w == login_px(text_size, 58) && f->cell_h == login_px(text_size, 50));
+    } else {
+        CHECK(f->cal.w == 0 && f->cal.h == 0);
+    }
+}
+
+/* The ink of the face only: a screen drawn with and without it differ
+ * only inside its parts' boxes (the shadows a few pixels out). */
+static bool ink_only_in(const struct gfx_surface *with, const struct gfx_surface *without,
+                        const struct login_face *f)
+{
+    struct gfx_rect parts[4] = { f->day, f->clock_area, f->date, f->cal };
+    for (int32_t y = 0; y < with->height; y++)
+        for (int32_t x = 0; x < with->width; x++) {
+            size_t i = (size_t)y * (size_t)with->stride + (size_t)x;
+            if (with->pixels[i] == without->pixels[i])
+                continue;
+            bool ok = false;
+            for (int p = 0; p < 4 && !ok; p++)
+                ok = parts[p].w > 0 && gfx_rect_contains(gfx_rect_inset(parts[p], 4), x, y);
+            if (!ok) {
+                printf("login host test: the face drew at %d,%d outside its parts\n", (int)x,
+                       (int)y);
+                return false;
+            }
+        }
+    return true;
+}
+
+static void test_face(void)
+{
+    struct login_face_look l;
+    struct login_face f;
+    struct date_time t;
+    login_face_golden_time(&t);
+
+    /* Every screen at every text size, both clocks, every week start and
+     * date order, the longest day (Wednesday) and month (September). */
+    static const int32_t sizes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 },
+                                        { 1280, 720 }, { 1280, 800 }, { 1366, 768 },
+                                        { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 } };
+    static const uint32_t texts[] = { 100, 125, 150 };
+    struct date_time long_day = t;
+    long_day.month = 9;
+    long_day.day = 30;
+    long_day.weekday = 3;               /* Wednesday 30 September 2026 */
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++)
+        for (size_t k = 0; k < 3; k++)
+            for (int h12 = 0; h12 < 2; h12++)
+                for (unsigned fmt = 0; fmt <= 2; fmt++) {
+                    int32_t w = sizes[i][0], h = sizes[i][1];
+                    login_face_look_default(&l, false, texts[k]);
+                    l.clock_24h = h12 == 0;
+                    l.date_format = (uint8_t)fmt;
+                    l.week_start = fmt == 1 ? 7 : fmt == 2 ? 6 : 1;
+                    login_face_layout(&l, &long_day, w, h, &f);
+                    check_face_layout(&f, w, h, texts[k]);
+                    login_face_layout(&l, &t, w, h, &f);
+                    check_face_layout(&f, w, h, texts[k]);
+                    /* The large screens get the large faces and the
+                     * calendar; the smallest drops the calendar. */
+                    if (w >= 1920 && h >= 1080 && texts[k] == 100)
+                        CHECK(f.faces == LOGIN_FACES_LARGE && f.calendar);
+                    if (w == 640)
+                        CHECK(!f.calendar);
+                    /* From 1280 x 720 at 100 % (at 125 % and 150 %
+                     * the larger calendar's six rows need about 800
+                     * and 900 pixels' height). */
+                    if (w >= 1280 && h >= 720 && texts[k] == 100)
+                        CHECK(f.calendar);
+                    if (w >= 1920 && h >= 1080)
+                        CHECK(f.calendar);
+                }
+
+    /* The day word's place and spacing are the same every day of the
+     * week (chosen from the widest name), and centred. */
+    login_face_look_default(&l, false, 100);
+    login_face_layout(&l, &t, 1920, 1080, &f);
+    int32_t track = f.track, top = f.day.y;
+    struct gfx_rect clock = f.clock;
+    CHECK(track == 168 * 34 / 100);     /* the owner's spacing fits here */
+    for (int d = 0; d < 7; d++) {
+        struct date_time other = t;
+        other.day = (uint8_t)(27 + d);  /* 27-31 December, 1-2 January */
+        if (other.day > 31) {
+            other.year = 2027;
+            other.month = 1;
+            other.day = (uint8_t)(other.day - 31);
+        }
+        login_face_layout(&l, &other, 1920, 1080, &f);
+        CHECK(f.shown && f.track == track && f.day.y == top);
+        CHECK(f.day.x + f.day.w / 2 >= 959 && f.day.x + f.day.w / 2 <= 961);
+        CHECK(f.clock.w == clock.w && f.clock.h == clock.h);
+    }
+    /* The texts: capitals, the clock in both forms, the date's orders. */
+    login_face_layout(&l, &t, 1920, 1080, &f);
+    CHECK(strcmp(f.day_text, "THURSDAY") == 0 && strcmp(f.clock_text, "15:42") == 0 &&
+          f.ampm_text[0] == '\0' && strcmp(f.date_text, "Thursday 31 December") == 0 &&
+          strcmp(f.month_text, "December 2026") == 0);
+    l.clock_24h = false;
+    l.date_format = 1;
+    login_face_layout(&l, &t, 1920, 1080, &f);
+    CHECK(strcmp(f.clock_text, "3:42") == 0 && strcmp(f.ampm_text, "PM") == 0);
+    CHECK(strcmp(f.date_text, "Thursday, December 31") == 0);
+    struct date_time midnight = t;
+    midnight.hour = 0;
+    midnight.minute = 5;
+    login_face_layout(&l, &midnight, 1920, 1080, &f);
+    CHECK(strcmp(f.clock_text, "12:05") == 0 && strcmp(f.ampm_text, "AM") == 0);
+    l.date_format = 2;
+    login_face_layout(&l, &t, 1920, 1080, &f);
+    CHECK(strstr(f.date_text, "2026") == NULL);         /* no year: the calendar has it */
+
+    /* The week start moves the calendar: today's cell (Thursday 31
+     * December) is in column 3 from Monday, 4 from Sunday, 5 from
+     * Saturday - read back from the meaning tree's day element. */
+    static const struct { uint8_t start; int column; const char *from; } starts[] = {
+        { 1, 3, "Monday" }, { 7, 4, "Sunday" }, { 6, 5, "Saturday" } };
+    for (size_t i = 0; i < 3; i++) {
+        login_face_look_default(&l, false, 100);
+        l.week_start = starts[i].start;
+        login_face_layout(&l, &t, 1920, 1080, &f);
+        char tree[1024], want[96];
+        login_face_meaning(&f, &l, &t, "", tree, sizeof tree);
+        snprintf(want, sizeof want, "calendar name=\"December 2026, weeks from %s\"",
+                 starts[i].from);
+        CHECK(strstr(tree, want) != NULL);
+        snprintf(want, sizeof want, "  day name=\"31 December 2026, today\" at=%d,",
+                 (int)(f.cal.x + starts[i].column * f.cell_w));
+        CHECK(strstr(tree, want) != NULL);
+    }
+    /* A week start that isn't one: Monday. */
+    l.week_start = 3;
+    login_face_layout(&l, &t, 1920, 1080, &f);
+    {
+        char tree[1024];
+        login_face_meaning(&f, &l, &t, "", tree, sizeof tree);
+        CHECK(strstr(tree, "weeks from Monday") != NULL);
+    }
+
+    /* The curtain's look from the kernel's: the person's clock, week
+     * start, order and contrast; anything not valid is the default. */
+    {
+        struct login_lock_look given = { LOGIN_LOCK_LOOK_VERSION, LOGIN_LOCK_LOOK_HIGH_CONTRAST,
+                                         7, 1, 0 };
+        CHECK(login_face_look_from_lock(&given, &l));
+        CHECK(!l.clock_24h && l.high_contrast && l.week_start == 7 && l.date_format == 1 &&
+              l.text_size == 100);
+        given.flags = LOGIN_LOCK_LOOK_24H;
+        given.week_start = 6;
+        given.date_format = 2;
+        CHECK(login_face_look_from_lock(&given, &l));
+        CHECK(l.clock_24h && !l.high_contrast && l.week_start == 6 && l.date_format == 2);
+        static const struct login_lock_look refused[] = {
+            { 0, 0, 1, 0, 0 }, { 2, 0, 1, 0, 0 }, { 1, 4, 1, 0, 0 }, { 1, 0, 2, 0, 0 },
+            { 1, 0, 0, 0, 0 }, { 1, 0, 1, 3, 0 } };
+        for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+            CHECK(!login_face_look_from_lock(&refused[i], &l));
+            CHECK(l.clock_24h && !l.high_contrast && l.week_start == 1 && l.date_format == 0);
+        }
+        CHECK(!login_face_look_from_lock(NULL, &l) && l.clock_24h && l.week_start == 1);
+    }
+    /* The tick: just past the next minute, never more than a second's
+     * wait past it, looking again each quarter second at :59. */
+    CHECK(login_face_tick_ms(0) == 59250 && login_face_tick_ms(30) == 29250);
+    CHECK(login_face_tick_ms(58) == 1250 && login_face_tick_ms(59) == 250);
+    CHECK(login_face_tick_ms(60) == 250);   /* a leap second's reading */
+
+    /* No time, or a time that isn't one: no face, nothing drawn, nothing
+     * in the meaning tree. */
+    struct date_time bad = t;
+    bad.month = 13;
+    login_face_layout(&l, &bad, 1920, 1080, &f);
+    CHECK(!f.shown && login_face_elements(&f) == 0);
+    bad = t;
+    bad.day = 32;
+    login_face_layout(&l, &bad, 1920, 1080, &f);
+    CHECK(!f.shown);
+    bad = t;
+    bad.hour = 24;
+    login_face_layout(&l, &bad, 1920, 1080, &f);
+    CHECK(!f.shown);
+    login_face_layout(&l, NULL, 1920, 1080, &f);
+    CHECK(!f.shown);
+    {
+        char tree[64];
+        CHECK(login_face_meaning(&f, &l, &t, "", tree, sizeof tree) == 0 && tree[0] == '\0');
+    }
+    /* A screen too small for anything: no face rather than overlap. */
+    login_face_layout(&l, &t, 200, 150, &f);
+    CHECK(!f.shown);
+
+    /* What is drawn stays in the parts' boxes, in both looks. */
+    struct gfx_surface a, b;
+    struct login_backdrop back = { 0 };
+    CHECK(gfx_surface_alloc(&a, 1280, 720) == 0 && gfx_surface_alloc(&b, 1280, 720) == 0);
+    CHECK(login_backdrop_set(&back, NULL, 1280, 720));
+    for (int hc = 0; hc < 2; hc++) {
+        login_face_look_default(&l, hc != 0, 100);
+        l.clock_24h = false;
+        login_face_layout(&l, &t, 1280, 720, &f);
+        struct login_palette p;
+        login_palette_get(&p, hc != 0);
+        login_draw_ground(&a, &back, &p, true);
+        login_draw_ground(&b, &back, &p, true);
+        login_draw_face(&a, &f, &l, &t);
+        CHECK(hash_surface(&a) != hash_surface(&b));
+        CHECK(ink_only_in(&a, &b, &f));
+    }
+    /* A minute's redraw: the next minute differs only in the tick area. */
+    login_face_look_default(&l, false, 100);
+    login_face_layout(&l, &t, 1280, 720, &f);
+    struct login_face next_f;
+    struct date_time next = t;
+    next.minute = 43;
+    login_face_layout(&l, &next, 1280, 720, &next_f);
+    CHECK(memcmp(&next_f.clock_area, &f.clock_area, sizeof f.clock_area) == 0);
+    {
+        struct login_palette p;
+        login_palette_get(&p, false);
+        login_draw_ground(&a, &back, &p, true);
+        login_draw_face(&a, &f, &l, &t);
+        login_draw_ground(&b, &back, &p, true);
+        login_draw_face(&b, &next_f, &l, &next);
+        bool only_clock = true;
+        for (int32_t y = 0; y < a.height && only_clock; y++)
+            for (int32_t x = 0; x < a.width; x++) {
+                size_t i = (size_t)y * (size_t)a.stride + (size_t)x;
+                if (a.pixels[i] != b.pixels[i] && !gfx_rect_contains(f.clock_area, x, y)) {
+                    only_clock = false;
+                    break;
+                }
+            }
+        CHECK(only_clock);
+        CHECK(hash_surface(&a) != hash_surface(&b));
+    }
+
+    /* Without the Display faces (a damaged /res): the fallback fonts,
+     * no calendar, still whole and above everything. */
+    kui_host_fonts_forget_display(true);
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        login_face_look_default(&l, false, 100);
+        login_face_layout(&l, &t, sizes[i][0], sizes[i][1], &f);
+        check_face_layout(&f, sizes[i][0], sizes[i][1], 100);
+        CHECK(f.faces == LOGIN_FACES_FALLBACK && !f.calendar);
+    }
+    login_draw_face(&a, &f, &l, &t);
+    kui_host_fonts_forget_display(false);
+    login_backdrop_free(&back);
+    gfx_surface_free(&a);
+    gfx_surface_free(&b);
+}
+
+/* ---------------------------------------------------------- the curtain -- */
+
+static void test_curtain(void)
+{
+    static const struct { int32_t w, h; bool hc; uint32_t text; bool h12; uint64_t golden;
+                          const char *what; } goldens[] = {
+        { 800, 600, false, 100, false, LOGIN_GOLDEN_CURTAIN, "the curtain" },
+        { 800, 600, true, 100, false, LOGIN_GOLDEN_CURTAIN_HC, "the curtain in high contrast" },
+        { 1920, 1080, false, 150, false, LOGIN_GOLDEN_CURTAIN_150, "the curtain at 150 %" },
+        { 800, 600, false, 100, true, LOGIN_GOLDEN_CURTAIN_12H, "the curtain, 12-hour" },
+        { 640, 480, false, 100, false, LOGIN_GOLDEN_CURTAIN_SMALL, "the curtain at 640 x 480" },
+    };
+    for (size_t i = 0; i < sizeof goldens / sizeof goldens[0]; i++) {
+        struct gfx_surface s;
+        struct login_backdrop b = { 0 };
+        CHECK(gfx_surface_alloc(&s, goldens[i].w, goldens[i].h) == 0);
+        CHECK(login_backdrop_set(&b, NULL, goldens[i].w, goldens[i].h));
+        struct login_curtain v;
+        login_curtain_golden_view(&v, goldens[i].w, goldens[i].h);
+        v.look.high_contrast = goldens[i].hc;
+        v.look.text_size = goldens[i].text;
+        if (goldens[i].h12) {
+            v.look.clock_24h = false;
+            v.look.week_start = 7;
+            v.look.date_format = 1;
+        }
+        struct login_face f;
+        login_face_layout(&v.look, &v.time, v.width, v.height, &f);
+        login_draw_curtain(&s, &b, &v, &f);
+        check_hash(&s, goldens[i].golden, goldens[i].what);
+        char name[64];
+        snprintf(name, sizeof name, "login-curtain-golden-%zu", i);
+        save(&s, name);
+        login_backdrop_free(&b);
+        gfx_surface_free(&s);
+    }
+
+    /* The meaning text: the face and the hint, nothing about the person
+     * but what the screen shows. */
+    struct login_curtain v;
+    struct login_face f;
+    login_curtain_golden_view(&v, 1920, 1080);
+    login_face_layout(&v.look, &v.time, v.width, v.height, &f);
+    static char tree[2048];
+    size_t n = login_curtain_meaning(&v, &f, tree, sizeof tree);
+    CHECK(n == strlen(tree));
+    CHECK(strncmp(tree, "kui-meaning 1 elements=7 width=1920 height=1080 scale=100\n", 58) == 0);
+    CHECK(strstr(tree, "group name=\"Locked\" at=0,0,1920,1080\n") != NULL);
+    CHECK(strstr(tree, "  text name=\"Thursday\" at=") != NULL);
+    CHECK(strstr(tree, "  text name=\"15:42\" at=") != NULL);
+    CHECK(strstr(tree, "  text name=\"Press Ctrl+Alt+Del to unlock\" at=0,1000,1920,28\n") != NULL);
+    v.look.high_contrast = true;
+    login_curtain_meaning(&v, &f, tree, sizeof tree);
+    CHECK(strstr(tree, " contrast=high\n") != NULL);
+    /* No clock: only the hint. */
+    v.time_known = false;
+    login_curtain_meaning(&v, &f, tree, sizeof tree);
+    CHECK(strncmp(tree, "kui-meaning 1 elements=2 ", 25) == 0 && strstr(tree, "15:42") == NULL);
+    /* A short buffer is cut and still ends. */
+    v.time_known = true;
+    char small[12];
+    CHECK(login_curtain_meaning(&v, &f, small, sizeof small) > sizeof small);
+    CHECK(small[11] == '\0');
 }
 
 /* -------------------------------------------------------------- blur -- */
@@ -375,6 +770,7 @@ static void shots(const struct gfx_surface *wallpaper, int32_t w, int32_t h)
     struct gfx_surface s;
     CHECK(gfx_surface_alloc(&s, w, h) == 0);
     CHECK(login_backdrop_set(&b, wallpaper, w, h));
+    CHECK(login_backdrop_blur(&b));             /* as main.c does at its start */
     char name[96];
     struct login_welcome v;
     static const uint32_t texts[] = { 100, 150 };
@@ -426,7 +822,25 @@ static void shots(const struct gfx_surface *wallpaper, int32_t w, int32_t h)
     snprintf(name, sizeof name, "login-menu-keyboard-refused-normal-100-%dx%d", (int)w, (int)h);
     shot(&b, &s, &v, name);
 
-    CHECK(login_backdrop_blur(&b));
+    /* The curtain: normal, high contrast, 150 % text, a 12-hour clock
+     * with weeks from Sunday and the month first. */
+    for (int c = 0; c < 4; c++) {
+        struct login_curtain cv;
+        struct login_face f;
+        login_curtain_golden_view(&cv, w, h);
+        cv.look.high_contrast = c == 1;
+        cv.look.text_size = c == 2 ? 150 : 100;
+        if (c == 3) {
+            cv.look.clock_24h = false;
+            cv.look.week_start = 7;
+            cv.look.date_format = 1;
+        }
+        login_face_layout(&cv.look, &cv.time, w, h, &f);
+        login_draw_curtain(&s, &b, &cv, &f);
+        static const char *const kinds[] = { "normal-100", "hc-100", "normal-150", "12h-100" };
+        snprintf(name, sizeof name, "login-curtain-%s-%dx%d", kinds[c], (int)w, (int)h);
+        save(&s, name);
+    }
     login_draw_backdrop(&s, &b, true);
     snprintf(name, sizeof name, "login-sign-in-backdrop-%dx%d", (int)w, (int)h);
     save(&s, name);
@@ -841,23 +1255,32 @@ static void test_wallpaper(const char *path)
         login_backdrop_free(&b);
     }
     shots(&wallpaper, 1920, 1080);
+    /* Other screens, for the eye (--out): the small and the largest. */
+    if (out_dir != NULL) {
+        static const int32_t more[][2] = { { 640, 480 }, { 1280, 720 }, { 1366, 768 },
+                                           { 3840, 2160 } };
+        for (size_t i = 0; i < sizeof more / sizeof more[0]; i++)
+            shots(&wallpaper, more[i][0], more[i][1]);
+    }
     root_shots(&wallpaper, 1920, 1080);
     gfx_surface_free(&wallpaper);
 }
 
 int main(int argc, char **argv)
 {
-    if (!(argc == 3 || (argc == 5 && strcmp(argv[3], "--out") == 0))) {
-        fprintf(stderr, "usage: login_test FONTS.kfp WALLPAPER.png [--out DIR]\n");
+    if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "--out") == 0))) {
+        fprintf(stderr, "usage: login_test FONTS.kfp DISPLAY.kfp WALLPAPER.png [--out DIR]\n");
         return 2;
     }
-    if (!kui_host_fonts(argv[1]))
+    if (!kui_host_fonts(argv[1]) || !kui_host_fonts(argv[2]))
         return 2;
-    out_dir = argc == 5 ? argv[4] : NULL;
+    out_dir = argc == 6 ? argv[5] : NULL;
     test_first_stage();
+    test_face();
+    test_curtain();
     test_blur();
     test_root_prompt();
-    test_wallpaper(argv[2]);
+    test_wallpaper(argv[3]);
     printf("login host test: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;
 }

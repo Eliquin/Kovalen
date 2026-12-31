@@ -1651,6 +1651,7 @@ static bool load_wallpaper(void)
     desktop.system = settings_open(SYSTEM_PREFS_DOMAIN);
     desk_settings_init();               /* a short lock wait (saving.c) */
     system_choices_refresh(true);       /* serial 1: differs from all-zero */
+    lock_look_send();                   /* the curtain follows the person (K580) */
     desktop.wallpaper_shown[0] = '\x01';  /* matches no file: paint now */
     update_wallpaper();
     /* The first frame normally shows the picture; a slow or hostile file
@@ -1933,6 +1934,7 @@ int main(int argc, char **argv)
                 notify_settings_changed();  /* pop-ups, their place ([notifications]) */
             }
             system_choices_refresh(settings_refresh(desktop.system));
+            lock_look_send();               /* the curtain's look, if it changed */
             next_settings = desk_beat_after(SETTINGS_MS);
         }
         if (next_settings - desktop.now < timeout)

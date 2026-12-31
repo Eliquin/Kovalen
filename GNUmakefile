@@ -1622,21 +1622,25 @@ image-limits-host-test: build/host/image_limits_test
 host-tests: image-limits-host-test
 
 # The login and lock screens' shared drawing (tests/host/login_test.c;
-# user/programs/login/backdrop.c): the first stage's golden images (the
-# same numbers `login --selftest` checks in Kovalen) and the lock screen's
-# blur. `make login-shots` also writes the first stage on the real
+# user/programs/login/backdrop.c, face.c): the first stage's and the
+# curtain's golden images (the same numbers `login --selftest` checks in
+# Kovalen), the face's layout at every screen and text size, and the lock
+# screen's blur. The Display faces come from res/fonts/display.kfp. `make
+# login-shots` also writes the first stage and the curtain on the real
 # wallpaper as PNGs (build/golden): normal and high contrast, 100 % and
-# 150 % text, each corner menu open.
+# 150 % text, 12-hour, each corner menu open, several screen sizes.
 LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/programs/login/backdrop.c user/programs/login/welcome.c \
-                      user/programs/login/rootprompt.c \
+                      user/programs/login/rootprompt.c user/programs/login/face.c \
+                      user/lib/caldate.c src/lib/time.c src/lib/format.c \
                       user/look/glyphs.c user/kui/theme.c \
                       user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
                       user/gfx/font.c user/gfx/fontpack.c user/gfx/bmp.c user/gfx/image.c \
                       user/gfx/png.c user/gfx/inflate.c user/gfx/jpeg.c user/gfx/gif.c \
                       user/gfx/exif.c
 build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/look/glyphs.h \
-                       user/include/keyboard_layouts.h GNUmakefile
+                       user/include/keyboard_layouts.h user/include/calendar.h \
+                       user/include/system_prefs.h user/include/desktop_prefs.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
 	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
@@ -1644,10 +1648,10 @@ build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/lo
 	    $(LOGIN_HOST_SOURCES) -lm -o $@
 .PHONY: login-host-test login-shots
 login-host-test: build/host/login_test $(FONTS)
-	@printf '==> host check: '; build/host/login_test res/fonts/fonts.kfp res/wallpaper.png
+	@printf '==> host check: '; build/host/login_test res/fonts/fonts.kfp res/fonts/display.kfp res/wallpaper.png
 login-shots: build/host/login_test $(FONTS)
 	@mkdir -p build/golden
-	@build/host/login_test res/fonts/fonts.kfp res/wallpaper.png --out build/golden
+	@build/host/login_test res/fonts/fonts.kfp res/fonts/display.kfp res/wallpaper.png --out build/golden
 	@python3 tools/golden_png.py build/golden >/dev/null
 	@echo "login-shots: build/golden/login-*.png"
 host-tests: login-host-test
