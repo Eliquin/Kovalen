@@ -430,3 +430,81 @@ KTEST(netdev_names_follow_the_pci_address_not_the_start_order)
     }
     KCHECK(eth0);
 }
+
+/* ------------------------------------------ a send that waits (K1070) -- */
+
+/* A card whose send ring stays full (-EAGAIN) until `full_for` answers
+ * have been given; 0 for ever. */
+static volatile uint64_t full_answers, full_for;
+
+static int full_transmit(struct netdev *dev, const void *frame, size_t length)
+{
+    (void)dev; (void)frame; (void)length;
+    if (full_for == 0 || full_answers < full_for) {
+        full_answers++;
+        return -EAGAIN;
+    }
+    return 0;
+}
+
+struct waiting_send {
+    struct netdev *dev;
+    volatile int result;
+    volatile bool done;
+    uint64_t busy;
+};
+
+static int waiting_send_main(void *argument)
+{
+    struct waiting_send *w = argument;
+    static uint8_t frame[64];
+    w->result = netdev_transmit_waiting(w->dev, frame, sizeof frame, 300, &w->busy);
+    __atomic_store_n(&w->done, true, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/*
+ * K1070: the network benchmark's send waited for room in the ring with no
+ * limit - a card that hung or was given up while the benchmark ran held
+ * it (and `make bench`) for ever. netdev_transmit_waiting gives up after
+ * its time limit with -ETIMEDOUT, and sends once room comes. The send
+ * runs in a thread watched for 3 s, so a wait without a limit fails the
+ * check instead of hanging the run.
+ */
+KTEST(netdev_send_waiting_for_room_gives_up_at_its_limit)
+{
+    static const struct netdev_ops ops = { full_transmit, fake_poll };
+    static struct netdev dev;
+    memset(&dev, 0, sizeof dev);
+    dev.ops = &ops;
+    strlcpy(dev.ifname, "full0", sizeof dev.ifname);
+
+    /* Full for ever: -ETIMEDOUT after about 300 ms. */
+    full_answers = 0;
+    full_for = 0;
+    static struct waiting_send w;
+    memset(&w, 0, sizeof w);
+    w.dev = &dev;
+    uint64_t start = timer_uptime_ms();
+    struct thread *t = thread_create("waiting send", waiting_send_main, &w);
+    KCHECK(t != NULL);
+    if (t == NULL)
+        return;
+    while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE) && timer_uptime_ms() - start < 3000)
+        thread_sleep_ms(10);
+    bool ended = __atomic_load_n(&w.done, __ATOMIC_ACQUIRE);
+    full_for = 1;                       /* (a wait without a limit ends now) */
+    thread_join(t);
+    KCHECK(ended);
+    KCHECK_EQ(w.result, -ETIMEDOUT);
+    KCHECK(w.busy > 0);
+    KCHECK(timer_uptime_ms() - start >= 290);
+
+    /* Room after 5000 answers: sent. */
+    full_answers = 0;
+    full_for = 5000;
+    static uint8_t frame[64];
+    uint64_t busy = 0;
+    KCHECK_EQ(netdev_transmit_waiting(&dev, frame, sizeof frame, 2000, &busy), 0);
+    KCHECK_EQ(busy, 5000u);
+}

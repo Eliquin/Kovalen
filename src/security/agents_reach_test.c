@@ -178,15 +178,24 @@ KTEST(agent_incoming_needs_a_grant_covering_the_peer)
     KCHECK_EQ(sock_bind(l, INET_LOOPBACK, 0), 0);
     KCHECK_EQ(sock_listen(l, 4), 0);
     KCHECK_EQ(sock_create(SOCKET_STREAM, &c1), 0);
-    if (c1 != NULL)
-        KCHECK_EQ(sock_connect(c1, INET_LOOPBACK, l->local_port), 0);
-    /* 127.0.0.1 is no peer its grants name: never handed to it, reset. */
+    uint64_t syn_refused = tcp_stats.agent_syn_refused;
+    if (c1 != NULL) {
+        sock_setopt(c1, SOCKET_OPT_NONBLOCK, 1);
+        KCHECK_EQ(sock_connect(c1, INET_LOOPBACK, l->local_port), -EINPROGRESS);
+    }
+    /* 127.0.0.1 is no peer its grants name: its SYN gets no answer at all
+     * (K1071: before, the handshake completed and accept reset it), and
+     * the refusal is recorded by the agent's accept. */
     child = accept_as(&as, l, 500);
     KCHECK(child == NULL);
     KCHECK(l->agent_refused >= 1);
+    KCHECK(tcp_stats.agent_syn_refused > syn_refused);
     KCHECK(rule_count(id, AGENT_RULE_NET_INCOMING) >= 1);
-    if (c1 != NULL)
-        KCHECK(WAIT_UNTIL(c1->tcp.state == SOCKET_STATE_CLOSED, 2000));
+    if (c1 != NULL) {
+        KCHECK_EQ(c1->tcp.state, SOCKET_STATE_SYN_SENT);   /* never answered */
+        sock_close(c1);
+        c1 = NULL;
+    }
     if (child != NULL) {
         sock_close(child);
         child = NULL;

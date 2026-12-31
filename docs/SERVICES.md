@@ -594,7 +594,11 @@ received (UDP 67 -> 68 for that adapter), a handshake begun (the PMK, the
 two addresses, both RSN elements, a handshake number), an EAPOL frame
 for it, a handshake ended. Every handshake has a number; frames and
 answers for an older one are dropped, so a slow `netk` can't install
-keys into a newer connection.
+keys into a newer connection. The frames wait in a queue of 16; DHCP
+messages fill at most 12 of it, so a flood of DHCP broadcasts from
+anyone on the network can't push a handshake's EAPOL frames out, and a
+full queue gives up its oldest DHCP message first (K1071; the event's
+`dropped` counts what went).
 
 **When `netk` isn't running.** Addresses already given keep working:
 the kernel drops one itself when its lease ends or the link goes down.

@@ -428,19 +428,20 @@ struct net_case {
     uint8_t frame[ETH_FRAME_MIN];
     size_t length;
     uint64_t busy;                      /* -EAGAIN answers: the ring was full */
+    int error;                          /* the first failed send, or 0    */
 };
+
+/* The ring full for this long: the card stopped sending (K1070: the loop
+ * used to spin for ever, and `make bench` hung with it). */
+#define NET_STUCK_MS 2000
 
 static void bench_send(void *arg, uint64_t n)
 {
     struct net_case *c = arg;
-    for (uint64_t i = 0; i < n; i++) {
-        int err;
-        while ((err = netdev_transmit(c->dev, c->frame, c->length)) == -EAGAIN) {
-            c->busy++;
-            cpu_relax();
-        }
+    for (uint64_t i = 0; i < n && c->error == 0; i++) {
+        int err = netdev_transmit_waiting(c->dev, c->frame, c->length, NET_STUCK_MS, &c->busy);
         if (err < 0)
-            return;
+            c->error = err;
     }
 }
 
@@ -482,6 +483,11 @@ KBENCH(drivers_net)
     }
     c->length = make_arp_request(c->dev, c->frame);
     kbench_time(kb, "e1000_send_arp", bench_send, c);
+    if (c->error != 0) {
+        kbench_fail(kb, "the e1000 stopped sending (%s)",
+                    c->error == -ETIMEDOUT ? "its ring stayed full for 2 s" : "a send failed");
+        goto done;
+    }
 
     /* A second of sending as fast as the ring allows: frames out, the
      * gateway's answers in, and the interrupts they cost. */
@@ -490,8 +496,13 @@ KBENCH(drivers_net)
     uint64_t rx0 = __atomic_load_n(&dev->rx_packets, __ATOMIC_RELAXED);
     uint64_t irq0 = __atomic_load_n(&dev->interrupts, __ATOMIC_RELAXED);
     uint64_t start = timer_uptime_ms();
-    while (timer_uptime_ms() - start < NET_RUN_MS)
+    while (timer_uptime_ms() - start < NET_RUN_MS && c->error == 0)
         bench_send(c, 64);
+    if (c->error != 0) {
+        kbench_fail(kb, "the e1000 stopped sending (%s)",
+                    c->error == -ETIMEDOUT ? "its ring stayed full for 2 s" : "a send failed");
+        goto done;
+    }
     thread_sleep_ms(50);                /* the last answers */
     uint64_t ms = timer_uptime_ms() - start;
     uint64_t tx = __atomic_load_n(&dev->tx_packets, __ATOMIC_RELAXED) - tx0;

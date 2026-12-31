@@ -139,7 +139,11 @@ uint8_t *ip_reassemble_on(const uint8_t *ip, size_t length, uint32_t adapter, ui
 uint64_t ip_reassembly_expire(uint64_t now_ms);   /* the next expiry, or UINT64_MAX */
 size_t   ip_reassembly_pending(void);
 void     ip_reassembly_flush(void);
-#define IP_REASSEMBLY_SLOTS     4
+#define IP_REASSEMBLY_SLOTS     8       /* datagrams being put together at once */
+#define IP_REASSEMBLY_PER_SOURCE 2      /* ...of them from one sender (K1071): its
+                                         * next one replaces its own oldest, so
+                                         * one sender's flood of first pieces
+                                         * can't push everyone else's out   */
 #define IP_REASSEMBLY_TIMEOUT   30000   /* ms, RFC 791 suggests 15 s or more */
 
 /* A test link (ip.c): while set, packets to 192.0.2.0/24 and
@@ -166,6 +170,7 @@ struct ip_stats {
     uint64_t zero_source;               /* from 0.0.0.0, not a DHCP answer  */
     uint64_t reassembly_options;        /* first pieces with options refused */
     uint64_t reassembly_refused_pieces; /* later pieces of those, dropped at once (K405) */
+    uint64_t reassembly_source_limited; /* a sender's own oldest given way (K1071) */
 };
 void ip_get_stats(struct ip_stats *out);
 
@@ -314,6 +319,19 @@ struct sock {
      * because no grant of its covers the peer (security/agents.c,
      * INCOMING). inet_lock. */
     uint32_t agent_refused;
+    /* K1071 (audit 11): the agent whose program made the socket (0: none).
+     * A listener of an agent's program judges each SYN by its grants
+     * before any answer goes out - a peer they don't cover no longer
+     * completes a handshake (and learns the port is open) only to be reset
+     * at accept. The accept still judges by the accepting program's agent
+     * (a socket can be handed on). The record of a SYN refusal is written
+     * by the next accept, in the agent's own thread (syn_note). */
+    uint32_t agent;
+    struct {
+        bool     due;
+        uint32_t peer, count;
+        uint16_t peer_port;
+    } syn_note;
     /* K420: a TCP connection this machine started (sock_connect), and for
      * whom the outgoing check decided: SOCK_OUT_PROGRAM (a system program
      * or an app: its app's list) or SOCK_OUT_AGENT (an agent's program:
@@ -384,6 +402,9 @@ struct sock *sock_lookup_tcp(uint32_t local, uint16_t local_port, uint32_t remot
                              uint16_t remote_port);
 struct sock *sock_lookup_tcp_listener(uint32_t local, uint16_t local_port);  /* NULL: none */
 struct sock *sock_new_child(struct sock *listener);    /* NULL: no memory */
+/* K1071, inet_lock held: may a SYN (or a returning cookie) from `peer`
+ * start a connection on listener `l`? (Its agent's grants; socket.c.) */
+bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16_t peer_port);
 uint16_t sock_ephemeral_port(uint32_t type);           /* 0: none free  */
 /* Buffers for a connection, counted against the system's socket memory:
  * the socket's sizes, or (a child nobody accepted yet) `send` and
@@ -589,22 +610,27 @@ extern uint32_t tcp_keepalive_idle_ms;
                                          * program holds may send, then it
                                          * is given up                       */
 
-/* The counters are bumped with atomics where inet_lock may not be held. */
+/* The counters. Every one is _Atomic (K1071, audit 11 net-correctness 8):
+ * they are bumped both under inet_lock and outside it (a segment's first
+ * checks, resets to unknown peers), and a plain ++ beside an atomic add
+ * lost counts - honest machine-readable state must not. With the type,
+ * every ++ is an atomic add; a plain one can't be written by mistake. */
 struct tcp_stats {
-    uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
+    _Atomic uint64_t segments_in, segments_out, retransmits, fast_retransmits, timeouts,
              resets_in, resets_out, challenge_acks, bad_checksum, dropped,
              syn_dropped, active_opens, passive_opens, ooo_segments,
              resets_limited, acks_limited, orphans_given_up, cookies_sent,
              cookies_accepted, cookies_refused, remote_limited, unaccepted_timeouts,
              random_not_ready, cookies_unready,
              paws_dropped, ts_missing_dropped;  /* K401: RFC 7323 5.3 R1, 3.2 */
-    uint64_t time_wait_records,         /* K1059: sockets turned into records  */
+    _Atomic uint64_t time_wait_records,         /* K1059: sockets turned into records  */
              time_wait_evicted,         /* ... the oldest given way, table full */
              time_wait_reopened;        /* K1060: ended by a newer SYN          */
-    uint64_t address_gone,              /* K1071: ended, their address went     */
+    _Atomic uint64_t address_gone,              /* K1071: ended, their address went     */
              pmtu_lowered,              /* ... path MTU lowered by an ICMP      */
              pmtu_floored,              /* ... of those, held at the floor      */
              pmtu_raised;               /* ... raised again after the quiet time */
+    _Atomic uint64_t agent_syn_refused;         /* K1071: SYNs an agent's grants refused */
 };
 void tcp_get_stats(struct tcp_stats *out);
 extern struct tcp_stats tcp_stats;

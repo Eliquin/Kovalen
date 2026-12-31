@@ -226,6 +226,7 @@ void process_count_io(unsigned kind, int64_t bytes) { (void)kind; (void)bytes; }
 bool user_range_ok(uintptr_t address, size_t size) { (void)address; (void)size; return true; }
 int copy_from_user(void *to, const void *from, size_t size) { memcpy(to, from, size); return 0; }
 int copy_to_user(void *to, const void *from, size_t size) { memcpy(to, from, size); return 0; }
+int user_fault_in_writable(void *to, size_t size) { (void)to; (void)size; return 0; }
 
 /* ---------------------------------------------------------------- files -- */
 

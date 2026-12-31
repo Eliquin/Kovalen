@@ -1657,6 +1657,8 @@ static bool setup_hid(struct xhci *x, struct usb_device *d, struct hid_endpoint 
 
 /* ------------------------------------------------------ USB disks -- */
 
+static uint64_t stale_bulk_events;      /* passed over by bulk (atomic, K1070) */
+
 /*
  * One bulk transfer of `length` bytes, in pages (a TRB each, chained into
  * one "TD"). Returns the completion code (a short transfer counts as
@@ -1686,20 +1688,43 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
     }
     doorbell(x, d->slot, e->dci);
 
+    /* The event must name one of this transfer's TRBs (K1070, audit 10
+     * drivers: an earlier transfer's late event - one that came after the
+     * 5 ms drain of a time-out's recovery, or a hostile device's - was
+     * taken for this one's completion, its length too). A success or
+     * short packet naming another TRB is stale: counted and passed over,
+     * within the same 20 s. An error naming another TRB (a TRB Error may
+     * name none) still ends the transfer, with nothing counted as moved:
+     * the endpoint stopped, and waiting on would only run out the time. */
     struct trb ev;
-    if (!wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 20000)) {
-        if (recover_endpoint(x, d, e->dci, &e->ring))
-            while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
-                ;
-        return CC_TIMEOUT;
+    uint32_t code, residual, index;
+    bool ours;
+    uint64_t deadline = timer_deadline_ms(20000);
+    for (;;) {
+        uint64_t now = timer_ticks();
+        uint32_t left = now >= deadline ? 0 : (uint32_t)timer_ticks_to_ms(deadline - now);
+        if (left == 0 ||
+            !wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, left)) {
+            if (recover_endpoint(x, d, e->dci, &e->ring))
+                while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 5))
+                    ;
+            return CC_TIMEOUT;
+        }
+        code = ev.status >> 24;
+        residual = ev.status & 0xFFFFFF;
+        index = count - 1;
+        ours = false;
+        for (uint32_t i = 0; i < count; i++)
+            if (at[i] == ev.param) {
+                index = i;
+                ours = true;
+            }
+        if (ours || (code != CC_SUCCESS && code != CC_SHORT))
+            break;
+        __atomic_add_fetch(&stale_bulk_events, 1, __ATOMIC_RELAXED);
     }
-    uint32_t code = ev.status >> 24, residual = ev.status & 0xFFFFFF;
-    uint32_t index = count - 1;
-    for (uint32_t i = 0; i < count; i++)
-        if (at[i] == ev.param)
-            index = i;
     uint32_t piece = length - index * PAGE_SIZE < PAGE_SIZE ? length - index * PAGE_SIZE : PAGE_SIZE;
-    *actual = index * PAGE_SIZE + (residual <= piece ? piece - residual : 0);
+    *actual = !ours ? 0 : index * PAGE_SIZE + (residual <= piece ? piece - residual : 0);
     if (code == CC_SHORT && index + 1 != count) {
         /* Stopped early: the last TRB may still report. */
         while (wait_event(x, TRB_EV_TRANSFER, d->slot, e->dci, 0, &ev, 2))
@@ -3887,6 +3912,25 @@ int xhci_test_fake_storage_command(struct xhci *x, const uint8_t *cdb, uint8_t c
     if (s == NULL)
         return -ENODEV;
     return storage_command(s, cdb, cdb_length, in, data, length, actual);
+}
+
+uint32_t xhci_test_fake_bulk_in(struct xhci *x, uint32_t length, uint32_t *actual)
+{
+    *actual = 0;
+    if (length == 0 || length > PAGE_SIZE)
+        return CC_TIMEOUT;
+    mutex_lock(&x->lock);
+    struct usb_device *d = &x->devices[0];
+    uint32_t code = CC_BROKEN;
+    if (d->used && d->msc && d->pages_phys[0] != PHYS_NULL)
+        code = bulk(x, d, &d->bulk_in, d->pages_phys, length, actual);
+    mutex_unlock(&x->lock);
+    return code;
+}
+
+uint64_t xhci_test_stale_bulk_events(void)
+{
+    return __atomic_load_n(&stale_bulk_events, __ATOMIC_RELAXED);
 }
 
 void xhci_test_fake_rings(struct xhci *x, uint64_t phys[32])

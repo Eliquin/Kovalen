@@ -66,6 +66,15 @@ void net_service_process_ended(struct process *p);
  * it is. end stops what begin started, so the next test finds no process
  * left over. net_service_process: the attached one, held (process_put
  * it), or NULL. */
+/* K1071, the frame queue's shares: with no netk attached, queue one
+ * frame of `type` (NET_SVC_EVENT_DHCP or _EAPOL) whose one byte is
+ * `mark` (-EBUSY while a netk is attached); then read what is queued,
+ * oldest first (type and mark, at most `capacity`), and the drop count,
+ * emptying the queue. */
+int    net_service_test_queue(uint32_t type, uint32_t number, uint8_t mark);
+size_t net_service_test_queued(uint32_t *types, uint8_t *marks, size_t capacity,
+                               uint64_t *dropped_out);
+
 int  net_service_test_begin(void);
 void net_service_test_end(void);
 struct process *net_service_process(void);

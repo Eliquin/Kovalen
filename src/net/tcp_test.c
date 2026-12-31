@@ -3890,3 +3890,45 @@ KTEST(tcp_root_reserve_holds_when_a_listener_accepts)
     tap_clear();
     harness_stop();
 }
+
+/* ------------------------------------------ counters lose nothing (K1071) -- */
+
+#define COUNTER_THREADS 4
+#define COUNTER_BUMPS   200000
+
+static int bump_main(void *argument)
+{
+    (void)argument;
+    for (int i = 0; i < COUNTER_BUMPS; i++)
+        tcp_stats.time_wait_evicted++;
+    return 0;
+}
+
+/*
+ * K1071 (audit 11, net-correctness 8): the TCP counters were bumped with a
+ * plain ++ under inet_lock in some places and an atomic add without it in
+ * others, so concurrent bumps were lost. They are _Atomic now: four
+ * threads (on four CPUs with TEST_SMP=4) bumping one counter at once lose
+ * nothing. (time_wait_evicted: a counter no other path bumps while this
+ * runs - the TIME_WAIT table is not full.)
+ */
+KTEST(tcp_counters_lose_no_bumps_between_processors)
+{
+    _Static_assert(__builtin_types_compatible_p(__typeof__(tcp_stats.segments_out),
+                                                _Atomic uint64_t),
+                   "the TCP counters must stay atomic");
+    uint64_t before = tcp_stats.time_wait_evicted;
+    struct thread *t[COUNTER_THREADS];
+    for (int i = 0; i < COUNTER_THREADS; i++)
+        t[i] = thread_create("counter bumps", bump_main, NULL);
+    for (int i = 0; i < COUNTER_THREADS; i++) {
+        KCHECK(t[i] != NULL);
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    }
+    uint64_t made = 0;
+    for (int i = 0; i < COUNTER_THREADS; i++)
+        made += t[i] != NULL ? COUNTER_BUMPS : 0;
+    KCHECK_EQ(tcp_stats.time_wait_evicted - before, made);
+    tcp_stats.time_wait_evicted = before;           /* as it was, for `net` */
+}
