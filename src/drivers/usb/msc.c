@@ -225,6 +225,13 @@ struct msc_disk {
                                            thread that waited sees it    */
     bool     alone;                     /* msc_test_flush's: no thread runs
                                            its life, nothing waits        */
+    /* The thread that runs this disk's life (msc_run's; the new
+     * transport's after a reattach). Its own reads - the partition scan
+     * of register_new - never wait for the disk to move on: only this
+     * thread moves it, so it would wait for itself (17 s for a stick
+     * pulled during its first scan, K937). Written with __atomic, read
+     * only to compare with thread_current(). */
+    struct thread *runner;
     struct list_node node;              /* msc_disks, then msc_gone
                                            (msc_lock)                      */
     uint64_t gone_until;                /* on msc_gone: dropped then (ticks) */
@@ -415,8 +422,16 @@ static void state_changed_locked(struct msc_disk *d)
  * a mistake there could not hold a reader for ever. Without `wait`, NULL
  * at once unless the transport works now.
  */
+static bool own_thread(struct msc_disk *d)
+{
+    return __atomic_load_n(&d->runner, __ATOMIC_RELAXED) == thread_current();
+}
+
 static const struct msc_transport *transport_get(struct msc_disk *d, bool wait)
 {
+    /* Its own thread: nobody else moves the disk on - never wait. */
+    if (wait && own_thread(d))
+        wait = false;
     uint64_t limit = timer_deadline_ms((uint64_t)__atomic_load_n(&reattach_ms, __ATOMIC_RELAXED) +
                                        GONE_WAIT_MS + CANDIDATE_WAIT_MS);
     const struct msc_transport *t = NULL;
@@ -462,8 +477,8 @@ static void transport_put(struct msc_disk *d)
  * that did not happen within GONE_WAIT_MS - then the command fails. */
 static bool wait_off(struct msc_disk *d, const struct msc_transport *t)
 {
-    if (d->alone)
-        return false;
+    if (d->alone || own_thread(d))
+        return false;                   /* (nothing would move it on) */
     block_will_wait();                  /* the flusher hands its rounds on (K1142) */
     uint64_t limit = timer_deadline_ms(GONE_WAIT_MS);
     uint64_t flags = state_lock(d);
@@ -1447,6 +1462,7 @@ void msc_run(const struct msc_transport *t)
     if (d == NULL)
         return;
     d->t = t;
+    __atomic_store_n(&d->runner, thread_current(), __ATOMIC_RELAXED);
     if (!probe_identity(d, what)) {
         disk_free(d);
         driver_fail(DRIVER_USB_STORAGE, what, "did not answer as a disk (the kernel log says why)");
@@ -1456,6 +1472,8 @@ void msc_run(const struct msc_transport *t)
     if (back != NULL) {
         disk_free(d);
         d = back;
+        /* (the thread that ran it before has returned: this one runs it) */
+        __atomic_store_n(&d->runner, thread_current(), __ATOMIC_RELAXED);
     } else {
         if (!register_new(d, what)) {
             disk_free(d);
