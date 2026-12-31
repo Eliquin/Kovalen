@@ -652,10 +652,11 @@ KTEST(apps_install_window_takes_any_file_name)
     KCHECK_RUN(RUN(CRED_USER, "kondensar", "apps"), 0);
     KCHECK(said("2.0"));
 
-    /* Refused by the installer (its CRC is checked as root, in the
-     * shell): the reason comes back to the window. */
+    /* A damaged program (its CRC): refused when the package is judged,
+     * before it is handed to the installer (audit 14 L13; it used to
+     * come back from the installer as "The package was refused"). */
     KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", crc, "--no-window"), 5);
-    KCHECK(said("The package was refused"));
+    KCHECK(said("the package is damaged"));
     /* Refused by the window itself: never handed over. */
     KCHECK_RUN(RUN(CRED_ROOT, "settings", "--install-app", noconf, "--no-window"), 5);
     KCHECK(said("can't be installed") && said("app.conf"));

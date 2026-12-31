@@ -139,6 +139,7 @@ void wifi_hw_scan_done(struct wifi_hw *hw, bool aborted) { (void)hw; (void)abort
 void wifi_hw_lost(struct wifi_hw *hw) { (void)hw; }
 void wifi_hw_set_mac(struct wifi_hw *hw, const uint8_t mac[6]) { (void)hw; (void)mac; }
 void wifi_hw_kick(struct wifi_hw *hw) { (void)hw; }
+void wifi_hw_radio_switch(struct wifi_hw *hw, bool off) { (void)hw; (void)off; }
 void wifi_hw_status(struct wifi_hw *hw, bool problem, bool firmware_missing,
                     const char *format, ...)
 {
