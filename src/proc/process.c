@@ -1028,7 +1028,7 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
     else if ((flags_in & SPAWN_INIT) && init_process != NULL)
         err = -EBUSY;                   /* there is one process 1 */
     else if (spawns_closed)
-        err = -EBUSY;                   /* the shutdown's save has begun (audit 13) */
+        err = -ESHUTTINGDOWN;           /* the shutdown's save has begun (audit 13, K1106) */
     else if (total_processes >= PROCESS_MAX_TOTAL || total_threads >= THREADS_MAX_TOTAL ||
              (parent != NULL && parent->child_count >= PROCESS_MAX_CHILDREN))
         err = -EAGAIN;

@@ -12,12 +12,14 @@
 #include "mm/kheap.h"
 #include "mm/leakcheck.h"
 #include "sched/thread.h"
+#include "drivers/timer.h"
 #include "sched/rgroup.h"
 #include "proc/process.h"
 #include "proc/cred.h"
 #include "lib/klog.h"
 #include "lib/kprintf.h"
 #include "fs/diskman.h"
+#include "fs/storage.h"
 
 /* A RAM disk registered under `name`, or NULL. */
 static struct block_device *make_disk(const char *name, uint64_t sectors)
@@ -562,6 +564,99 @@ KTEST(block_unregister_waits_for_the_last_reference)
     KCHECK_EQ(after.heap_allocations, before.heap_allocations);
 }
 
+/* K1174: a disk whose driver can be told later (ops->release). */
+static const struct block_ops *orphan_ram_ops;
+static struct block_ops orphan_ops;
+static uint32_t orphan_releases;        /* __atomic */
+
+static void orphan_release(struct block_device *dev)
+{
+    (void)dev;
+    __atomic_add_fetch(&orphan_releases, 1, __ATOMIC_RELEASE);
+}
+
+static int leaky_holder(void *argument)
+{
+    /* Takes a reference and ends without giving it back: a leak. */
+    struct block_device **out = argument;
+    *out = block_get("ktorph0p1");
+    return 0;
+}
+
+/*
+ * K1174: a reference that is never given back doesn't hang the unplug.
+ * block_unregister stops waiting at its bound and names the holder in the
+ * log; the disk is off the list; its memory stays (the driver isn't told
+ * yet) until the last reference comes back - then its cached blocks go
+ * and the driver's release is called, once.
+ */
+KTEST(block_unregister_is_bounded_and_names_the_holder_that_leaked)
+{
+    struct mem_snapshot before, after;
+    mem_snapshot_now(&before);
+    struct block_device *disk = ramdisk_create("ktorph0", 80 * 2048);
+    KCHECK(disk != NULL);
+    if (disk == NULL)
+        return;
+    orphan_ram_ops = disk->ops;
+    orphan_ops = *disk->ops;
+    orphan_ops.release = orphan_release;
+    disk->ops = &orphan_ops;
+    __atomic_store_n(&orphan_releases, 0, __ATOMIC_RELEASE);
+    KCHECK_EQ(block_register(disk), 0);
+    KCHECK_EQ(block_create_single_partition(disk), 0);
+    uint8_t sector[SECTOR_SIZE];
+    memset(sector, 0x5A, sizeof sector);
+    struct block_device *part = block_get("ktorph0p1");
+    KCHECK(part != NULL);
+    if (part != NULL)
+        KCHECK_EQ(block_write(part, 7, 1, sector), 0);
+    block_put(part);
+
+    struct block_device *leaked = NULL;
+    struct thread *t = thread_create("kt leaky holder", leaky_holder, &leaked);
+    KCHECK(t != NULL);
+    if (t != NULL)
+        thread_join(t);
+    KCHECK(leaked != NULL);
+
+    block_test_unregister_wait(300);
+    uint64_t position = klog_stream_position();
+    uint64_t start = timer_uptime_ms();
+    int result = block_unregister(disk);
+    uint64_t took = timer_uptime_ms() - start;
+    block_test_unregister_wait(0);
+    bool listed = block_exists("ktorph0") || block_exists("ktorph0p1");
+    thread_sleep_ms(100);
+    uint32_t released_early = __atomic_load_n(&orphan_releases, __ATOMIC_ACQUIRE);
+    bool live = leaked != NULL && kheap_check(leaked) == KHEAP_OK &&
+                strcmp(leaked->name, "ktorph0p1") == 0 && leaked->unregistered;
+    static char text[4096];
+    size_t n = klog_stream_read(&position, text, sizeof text - 1, NULL);
+    text[n] = '\0';
+    /* The last reference comes back (from another thread than took it). */
+    block_put(leaked);
+    for (int i = 0; i < 400 && __atomic_load_n(&orphan_releases, __ATOMIC_ACQUIRE) == 0; i++)
+        thread_sleep_ms(5);
+    thread_sleep_ms(50);
+    uint32_t released = __atomic_load_n(&orphan_releases, __ATOMIC_ACQUIRE);
+    disk->ops = orphan_ram_ops;
+    if (released == 1)
+        ramdisk_destroy(disk);
+
+    KCHECK_EQ(result, BLOCK_UNREGISTER_LATER);
+    KCHECK(took >= 300 && took < 3000);
+    KCHECK(!listed);
+    KCHECK_EQ(released_early, 0);
+    KCHECK(live);
+    KCHECK(strstr(text, "ktorph0: removed, but 1 reference(s)") != NULL);
+    KCHECK(strstr(text, "held by kt leaky holder x1") != NULL);
+    KCHECK_EQ(released, 1);
+    /* The partition, the disk's cached blocks and the RAM disk: all gone. */
+    mem_settle_like(&before, 2000, &after);
+    KCHECK_EQ(after.heap_allocations, before.heap_allocations);
+}
+
 /* A partition removed by a rescan while referenced is freed by the last
  * block_put, not by the rescan. */
 KTEST(block_rescan_defers_freeing_a_referenced_partition)
@@ -836,6 +931,52 @@ static void eviction_body(struct ktest_context *ktest_ctx, struct block_device *
  * whose writes fail is tried MAX_WRITE_FAILURES times, then quarantined
  * (off the LRU list) and never chosen again; its data stays readable.
  */
+/*
+ * K1104: the shutdown's last check of the disks says when a write failed
+ * and names the disk - kept failed writes, then lost ones - instead of
+ * the shutdown saying "data written" regardless. Clean again once the
+ * disk is gone.
+ */
+KTEST(the_shutdown_check_names_a_disk_whose_writes_failed)
+{
+    struct storage_shutdown_report clean, failed, lost, gone;
+    memset(&clean, 0, sizeof clean);
+    memset(&failed, 0, sizeof failed);
+    memset(&lost, 0, sizeof lost);
+    storage_shutdown_check_disks(&clean);
+    struct block_device *dev = make_flaky("ktshut0", 4096);
+    KCHECK(dev != NULL);
+    uint8_t *buffer = kmalloc(8 * SECTOR_SIZE);
+    KCHECK(buffer != NULL);
+    char cut[6];
+    size_t count = 0;
+    int64_t discarded = 0;
+    if (dev != NULL && buffer != NULL) {
+        fill(buffer, 8, 0x42);
+        KCHECK_EQ(block_write(dev, 0, 8, buffer), 0);
+        __atomic_store_n(&flaky_fail, true, __ATOMIC_RELEASE);
+        storage_shutdown_check_disks(&failed);
+        count = block_unwritten_disks(cut, sizeof cut);
+        discarded = block_discard_failed(dev);
+        storage_shutdown_check_disks(&lost);
+    }
+    kfree(buffer);
+    drop_flaky(dev);
+    memset(&gone, 0, sizeof gone);
+    storage_shutdown_check_disks(&gone);
+
+    KCHECK(!clean.unwritten);
+    KCHECK(failed.unwritten);
+    KCHECK(strstr(failed.disks, "ktshut0") != NULL);
+    KCHECK_EQ(count, 1);
+    KCHECK_STR_EQ(cut, "...");                  /* the name doesn't fit whole */
+    KCHECK_EQ(discarded, 8);
+    KCHECK(lost.unwritten);                     /* lost: still not written */
+    KCHECK(strstr(lost.disks, "ktshut0") != NULL);
+    KCHECK(!gone.unwritten);
+    KCHECK_EQ(gone.disks[0], '\0');
+}
+
 KTEST(block_eviction_skips_failed_blocks_and_does_not_spin)
 {
     struct block_device *dev = make_flaky("ktkeep1", 2048);

@@ -32,7 +32,7 @@ fresh() {
 # set_start_minors N: both start files' minor notes say N.
 set_start_minors() {
     sed -i "s/^    dd [0-9]*\( *; KOVALEN_NOTE_ABI_MINOR\)/    dd $1\1/" "$WORK/user/lib/crt0.asm"
-    sed -i "s/^\"\t\.long [0-9]* \\\\n\"\( *\/\* KOVALEN_NOTE_ABI_MINOR\)/\"\t.long $1 \\\\n\"\1/" \
+    sed -i "s/\.long ${minor} \(.*KOVALEN_NOTE_ABI_MINOR\)/.long $((minor + 1)) \1/" \
         "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h"
     grep -q "dd $1 .*KOVALEN_NOTE_ABI_MINOR" "$WORK/user/lib/crt0.asm" ||
         fail "test setup: crt0.asm's minor note not found"
@@ -107,6 +107,13 @@ minor=$(sed -n 's/^#define KOVALEN_NOTE_ABI_MINOR  \([0-9]*\)u.*/\1/p' "$WORK/sr
 if ls "$WORK/src/abi/interface/" | grep -q "^v1\.$((minor + 1))\.lock\$"; then
     sed -i "s/^#define KOVALEN_NOTE_ABI_MINOR  ${minor}u/#define KOVALEN_NOTE_ABI_MINOR  $((minor + 1))u/" \
         "$WORK/src/abi/program.h"
+    # The program notes carry the minor too (K889): a real freeze sets
+    # them with it, so the copy does (a tree with additions not yet
+    # frozen - a work branch's - failed here before).
+    sed -i "s/^    dd ${minor}\( *; KOVALEN_NOTE_ABI_MINOR\)/    dd $((minor + 1))\1/" \
+        "$WORK/user/lib/crt0.asm"
+    sed -i "s/\.long ${minor} \(.*KOVALEN_NOTE_ABI_MINOR\)/.long $((minor + 1)) \1/" \
+        "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h"
 fi
 expect pass "everything frozen"
 saved="$WORK/disk.h.saved"

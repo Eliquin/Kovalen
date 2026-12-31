@@ -27,6 +27,10 @@
  *              form (stray, overlong, surrogate, past U+10FFFF, cut short)
  *              one \ufffd per byte; random bytes always give valid UTF-8
  *              and never a raw control character
+ *   shutdown   lib/shutdown_record.h (K1105): a record round-trips; every
+ *              changed bit, every other size and every field a writer
+ *              never makes is refused; texts are cut and cleaned on the
+ *              way in, so whatever the kernel hands in parses back
  *   crc32      the constant tables (K442) rebuilt from their polynomials,
  *              entry by entry; the standard check values of CRC-32 and
  *              CRC-32C; pieces give the same result as the whole
@@ -49,6 +53,7 @@
 #include "lib/errno.h"
 #include "lib/entropy_health.h"
 #include "lib/random_seed_file.h"
+#include "lib/shutdown_record.h"
 #include "lib/crc32.h"
 #include "lib/safe_name.h"
 #include "../../user/include/json_text.h"
@@ -757,6 +762,110 @@ static void test_entropy_health(void)
     CHECK(entropy_verdict_name((enum entropy_verdict)99)[0] == '?');
 }
 
+/* ------------------------------------------------- the shutdown record -- */
+
+static void test_shutdown_record(void)
+{
+    struct shutdown_record r, back;
+    memset(&r, 0, sizeof r);
+    r.state = SHUTDOWN_RECORD_DONE;
+    r.action = 2;
+    r.phase = 5;
+    r.flags = SHUTDOWN_RECORD_FLAG_UNWRITTEN | SHUTDOWN_RECORD_FLAG_IN_USE;
+    r.busy = 3;
+    r.uptime_ms = 0x0102030405060708ull;
+    r.save_ms = 1234;
+    strcpy(r.asked_by, "initk");
+    strcpy(r.waiting_for, "the disk manager's job");
+    strcpy(r.unwritten, "usb0 sata1");
+    uint8_t file[SHUTDOWN_RECORD_SIZE], copy[SHUTDOWN_RECORD_SIZE + 8];
+    shutdown_record_encode(&r, file);
+    CHECK(memcmp(file, "KVSHUTR", 8) == 0);
+    CHECK(file[32] == 0x08 && file[39] == 0x01);           /* little-endian */
+    CHECK(shutdown_record_parse(file, sizeof file, &back) == SHUTDOWN_RECORD_PARSED);
+    CHECK(memcmp(&back, &r, sizeof r) == 0);
+    for (size_t i = 0; i < sizeof file; i++) {
+        for (int bit = 0; bit < 8; bit++) {
+            memcpy(copy, file, sizeof file);
+            copy[i] ^= (uint8_t)(1u << bit);
+            CHECK(shutdown_record_parse(copy, sizeof file, &back) != SHUTDOWN_RECORD_PARSED);
+        }
+    }
+    for (size_t n = 0; n <= sizeof copy; n++) {
+        memset(copy, 0, sizeof copy);
+        memcpy(copy, file, n < sizeof file ? n : sizeof file);
+        enum shutdown_record_parse p = shutdown_record_parse(copy, n, &back);
+        CHECK((p == SHUTDOWN_RECORD_PARSED) == (n == sizeof file));
+    }
+    CHECK(shutdown_record_parse(NULL, sizeof file, &back) == SHUTDOWN_RECORD_BAD_SIZE);
+    /* Fields a writer never makes: refused even with a good check. */
+    struct shutdown_record bad;
+    uint32_t bad_states[] = { 0, 5, 0xFFFFFFFFu };
+    for (size_t i = 0; i < sizeof bad_states / sizeof bad_states[0]; i++) {
+        bad = r;
+        bad.state = bad_states[i];
+        shutdown_record_encode(&bad, copy);
+        CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    }
+    bad = r;
+    bad.phase = SHUTDOWN_RECORD_PHASES;
+    shutdown_record_encode(&bad, copy);
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    bad = r;
+    bad.flags = 8;
+    shutdown_record_encode(&bad, copy);
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    bad = r;
+    bad.action = 0;                                        /* a shutdown has one */
+    shutdown_record_encode(&bad, copy);
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    /* RUNNING is no shutdown: anything of one is refused. */
+    struct shutdown_record run;
+    memset(&run, 0, sizeof run);
+    run.state = SHUTDOWN_RECORD_RUNNING;
+    run.uptime_ms = 99;
+    shutdown_record_encode(&run, copy);
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_PARSED &&
+          back.state == SHUTDOWN_RECORD_RUNNING && back.uptime_ms == 99);
+    run.action = 1;
+    shutdown_record_encode(&run, copy);
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    /* Texts: too long is cut (ending in a 0 byte), a control byte becomes
+     * '?', and the result parses. A text with bytes after its end, or
+     * none, is refused (made by hand, check fixed up). */
+    struct shutdown_record odd = r;
+    memset(odd.asked_by, 'A', sizeof odd.asked_by);        /* no 0 byte at all */
+    odd.waiting_for[0] = '\n';
+    shutdown_record_encode(&odd, copy);
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_PARSED);
+    CHECK(strlen(back.asked_by) == SHUTDOWN_RECORD_TEXT - 1 && back.waiting_for[0] == '?');
+    memcpy(copy, file, sizeof file);
+    copy[48 + 10] = 'x';                                   /* after "initk"'s 0 */
+    uint32_t crc = crc32(0, copy, SHUTDOWN_RECORD_SIZE - 4);
+    for (int i = 0; i < 4; i++)
+        copy[SHUTDOWN_RECORD_SIZE - 4 + i] = (uint8_t)(crc >> (8 * i));
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    memcpy(copy, file, sizeof file);
+    copy[50] = 0x7F;                                       /* not printable */
+    crc = crc32(0, copy, SHUTDOWN_RECORD_SIZE - 4);
+    for (int i = 0; i < 4; i++)
+        copy[SHUTDOWN_RECORD_SIZE - 4 + i] = (uint8_t)(crc >> (8 * i));
+    CHECK(shutdown_record_parse(copy, sizeof file, &back) == SHUTDOWN_RECORD_BAD_FIELD);
+    CHECK(shutdown_record_parse_name(SHUTDOWN_RECORD_BAD_CHECK)[0] == 'd');
+    CHECK(shutdown_record_parse_name((enum shutdown_record_parse)99)[0] == '?');
+    /* Random records always round-trip; random bytes never parse to
+     * anything a writer could not have made. */
+    for (int round = 0; round < 2000; round++) {
+        uint8_t junk[SHUTDOWN_RECORD_SIZE];
+        for (size_t i = 0; i < sizeof junk; i++)
+            junk[i] = (uint8_t)rnd();
+        if (shutdown_record_parse(junk, sizeof junk, &back) == SHUTDOWN_RECORD_PARSED) {
+            shutdown_record_encode(&back, copy);
+            CHECK(memcmp(copy, junk, sizeof junk) == 0);
+        }
+    }
+}
+
 /* --------------------------------------------------- the saved seed -- */
 
 /* lib/random_seed_file.h: a file round-trips; every single changed byte,
@@ -1071,6 +1180,7 @@ int main(void)
     test_errno();
     test_entropy_health();
     test_random_seed();
+    test_shutdown_record();
     test_crc32();
     test_json_text();
     test_safe_name();
@@ -1080,6 +1190,6 @@ int main(void)
         return 1;
     }
     printf("lib_test: unicode, format, time, dns, log_chain, errno, entropy health, the "
-           "saved seed, crc32, json_text and safe_name passed\n");
+           "saved seed, shutdown record, crc32, json_text and safe_name passed\n");
     return 0;
 }

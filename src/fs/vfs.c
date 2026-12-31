@@ -1035,7 +1035,8 @@ static int unmount_all(const char *keep)
                 break;
         }
     }
-    vfs_sync_all();
+    /* K1104: the result counts - "its data is written" only if it was. */
+    bool synced = vfs_sync_all() == 0;
     /* What stays mounted. A read-only volume in use is no loss - it has
      * nothing to write - and is normal: the programs still running (at
      * least process 1, at shutdown) are mapped from their files on the
@@ -1046,8 +1047,8 @@ static int unmount_all(const char *keep)
         if (keep != NULL && strcmp(mounts[i].path, keep) == 0)
             continue;
         if (!mounts[i].fs->read_only) {
-            kprintf("vfs: %s is still in use; its data is written, it stays mounted\n",
-                    mounts[i].path);
+            kprintf("vfs: %s is still in use; %s, it stays mounted\n", mounts[i].path,
+                    synced ? "its data is written" : "writing the volumes' data failed");
             busy++;
         }
     }

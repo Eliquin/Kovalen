@@ -217,7 +217,7 @@ static void repair(const char *name, const char *path, bool mounted)
      * never cut off by the disks being switched off under it. */
     int hold = power_hold("fsck repair");
     if (hold < 0) {
-        kprintf("fsck: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing was "
+        kprintf("fsck: %s\n", hold == -ESHUTTINGDOWN ? "the computer is shutting down; nothing was "
                 "repaired" : "too much disk work at once; try again later");
         return;
     }

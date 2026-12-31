@@ -50,7 +50,11 @@
  * big partition, checking one) happens in the background while the
  * program keeps drawing. DISK_JOB tells how far it is (phase, progress
  * 0-1000) and, at the end, the result in numbers and words. Only one job
- * runs at a time (-EBUSY while one does). DISK_START checks only the form
+ * runs at a time (-EBUSY while one does; -ESHUTTINGDOWN once the computer
+ * is shutting down, K1106 - not "busy": it won't pass in this boot). A job
+ * the worker picks up after the shutdown began ends cancelled, nothing
+ * done; a repair running when it begins stops at a safe point (K1212:
+ * DISK_JOB_CANCELLED, what it fixed so far written). DISK_START checks only the form
  * of the request (and the rights); EVERYTHING else is checked by the
  * worker before it writes a single sector, against the disk as it is at
  * that moment - a refusal is then the job's result, with the reason in

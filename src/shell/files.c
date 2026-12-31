@@ -1559,7 +1559,7 @@ void cmd_fsck(const char *args)
     /* A repair writes: the shutdown waits for it (shell/power.h). */
     int hold = -1;
     if (err == 0 && request.repair && (hold = power_hold("fsck repair")) < 0) {
-        kprintf("fsck: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing was "
+        kprintf("fsck: %s\n", hold == -ESHUTTINGDOWN ? "the computer is shutting down; nothing was "
                 "repaired" : "too much disk work at once; try again later");
         return;
     }

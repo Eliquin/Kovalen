@@ -18,11 +18,20 @@
  *     HPET NMI watchdog stopped (review r1) - after a normal save and
  *     after the deadline;
  *   - an urgent switch-off turns a restart on its way into a switch-off,
- *     also when initk asks for the restart afterwards (review r1).
+ *     also when initk asks for the restart afterwards (review r1);
+ *   - the record of each shutdown (K1105), the phase for programs (K1101)
+ *     and a failed final write said everywhere (K1104).
  */
 #include "test/ktest.h"
 #include "shell/power.h"
+#include "shell/power_record.h"
 #include "shell/jobs.h"
+#include "fs/vfs.h"
+#include "fs/storage.h"
+#include "proc/syscall_hwinfo.h"
+#include "mm/kheap.h"
+#include "lib/klog.h"
+#include "lib/shutdown_record.h"
 #include "shell/shell.h"
 #include "fs/diskman.h"
 #include "proc/process.h"
@@ -267,8 +276,8 @@ KTEST(a_console_shutdown_during_a_running_one_joins_it)
     KCHECK(strstr(refused, "The computer is shutting down (now: stopping programs): no "
                            "commands are taken any more.") != NULL);
     KCHECK(strstr(refused, "hello") == NULL);
-    KCHECK_EQ(hold, -EBUSY);
-    KCHECK_EQ(disk, -EBUSY);
+    KCHECK_EQ(hold, -ESHUTTINGDOWN);    /* K1106: not an ordinary "busy" */
+    KCHECK_EQ(disk, -ESHUTTINGDOWN);
     KCHECK_STR_EQ(disk_reply, "The computer is shutting down: no disk changes now.");
     KCHECK_EQ(st.phase, POWER_PHASE_PROGRAMS);
     KCHECK_EQ(st.action, POWER_OFF);
@@ -464,7 +473,7 @@ KTEST(no_program_starts_once_the_shutdown_save_has_begun)
         process_wait(p, NULL, false, WAIT_FOREVER);
         process_release(p);
     }
-    KCHECK_EQ(closed, -EBUSY);
+    KCHECK_EQ(closed, -ESHUTTINGDOWN);  /* K1106 */
     KCHECK_EQ(open, 0);
     KCHECK(!process_spawns_closed());
 }
@@ -687,4 +696,272 @@ KTEST(an_urgent_switch_off_turns_a_restart_into_a_switch_off)
     KCHECK_EQ(plain, -EBUSY);
     KCHECK(ended3);
     KCHECK_EQ(how3, POWER_RESTART);
+}
+
+/* ---- the record of the last shutdown (K1105) ------------------------------------- */
+
+#define REC_DIR  "/tmp/ktpwrrec"
+#define REC_FILE REC_DIR "/" SHUTDOWN_RECORD_NAME
+
+static bool read_record(struct shutdown_record *r)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vfs_read_whole(REC_FILE, SHUTDOWN_RECORD_SIZE + 1, &data, &size) < 0)
+        return false;
+    bool ok = shutdown_record_parse(data, size, r) == SHUTDOWN_RECORD_PARSED;
+    kfree(data);
+    return ok;
+}
+
+/* The record on the disk reads `state` in `phase` (within `ms`). */
+static bool wait_record(uint32_t state, uint32_t phase, uint64_t ms)
+{
+    uint64_t until = timer_uptime_ms() + ms;
+    struct shutdown_record r;
+    for (;;) {
+        if (read_record(&r) && r.state == state && r.phase == phase)
+            return true;
+        if (timer_uptime_ms() >= until)
+            return false;
+        thread_sleep_ms(5);
+    }
+}
+
+static uint32_t last_seen(struct hwinfo_shutdown *s)
+{
+    power_record_boot_at(REC_DIR);
+    power_shutdown_report(s);
+    return s->last;
+}
+
+static void record_dir_clean(void)
+{
+    vfs_unlink(REC_FILE);
+    vfs_unlink(REC_FILE ".new");
+    vfs_rmdir(REC_DIR);
+}
+
+/*
+ * A start writes RUNNING; the next start reads it as "no shutdown". A save
+ * writes SAVING as it goes and DONE at its end; one cut by its deadline
+ * writes CUT with the phase and what it waited for; a damaged record is
+ * said as damaged - and each is what the next start reports (HWINFO's
+ * last_*), through the real files (vfs_save_atomic, the parser).
+ */
+KTEST(the_shutdown_record_says_how_each_shutdown_ended)
+{
+    record_dir_clean();
+    KCHECK_EQ(vfs_mkdir(REC_DIR), 0);
+    power_record_test_reset();
+    struct hwinfo_shutdown s;
+    power_shutdown_report(&s);
+    uint32_t before_any = s.last;
+    uint32_t none = last_seen(&s);              /* no file yet; RUNNING written */
+    struct shutdown_record running;
+    bool wrote_running = read_record(&running) && running.state == SHUTDOWN_RECORD_RUNNING;
+    uint32_t stopped = last_seen(&s);           /* RUNNING found: no shutdown */
+    uint64_t stopped_uptime = s.last_uptime_ms;
+
+    /* A clean restart: SAVING while PROGRAMS runs, DONE at the end. */
+    struct power_test_hooks h = fake();
+    h.record_folder = REC_DIR;
+    KCHECK(start(&h));
+    block_programs = true;
+    int asked = power_request(POWER_RESTART);
+    bool in_programs = wait_programs(1, 2000);
+    bool saving_written = wait_record(SHUTDOWN_RECORD_SAVING, POWER_PHASE_PROGRAMS, 2000);
+    block_programs = false;
+    bool ended = wait_offs(1, 5000);
+    KCHECK(power_test_install(NULL));           /* waits for the record's writer */
+    struct shutdown_record done;
+    bool read_done = read_record(&done);
+    uint32_t clean = last_seen(&s);
+    uint32_t clean_action = s.last_action, clean_flags = s.last_flags;
+
+    /* Cut by its deadline in WORK, waiting for disk work. */
+    h = fake();
+    h.record_folder = REC_DIR;
+    h.phase[POWER_PHASE_WORK] = NULL;           /* the real one */
+    h.work_ms = 60000;
+    h.save_limit_ms = 700;
+    KCHECK(start(&h));
+    int hold = power_hold("ktest stuck work");
+    int cut_asked = power_request(POWER_OFF);
+    bool cut_ended = wait_offs(1, 5000);
+    uint32_t cut_by_deadline = offs_by_deadline;
+    struct shutdown_record cut;
+    bool read_cut = wait_record(SHUTDOWN_RECORD_CUT, POWER_PHASE_WORK, 2000) && read_record(&cut);
+    power_release(hold);
+    KCHECK(power_test_install(NULL));
+    uint32_t cut_seen = last_seen(&s);
+    uint32_t cut_phase = s.last_phase;
+    char cut_waiting[48];
+    strlcpy(cut_waiting, s.last_waiting_for, sizeof cut_waiting);
+
+    /* Damaged: said, not half used. */
+    struct vfs_file *f;
+    if (vfs_open(REC_FILE, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f) == 0) {
+        vfs_write(f, "KVSHUTR\0not a record", 20);
+        vfs_close(f);
+    }
+    uint32_t damaged = last_seen(&s);
+    power_record_test_reset();
+    record_dir_clean();
+
+    KCHECK_EQ(before_any, HWINFO_LAST_SHUTDOWN_NOT_READ);
+    KCHECK_EQ(none, HWINFO_LAST_SHUTDOWN_NONE);
+    KCHECK(wrote_running);
+    KCHECK_EQ(stopped, HWINFO_LAST_SHUTDOWN_STOPPED);
+    KCHECK(stopped_uptime > 0);
+    KCHECK_EQ(asked, 0);
+    KCHECK(in_programs);
+    KCHECK(saving_written);
+    KCHECK(ended);
+    KCHECK(read_done);
+    KCHECK_EQ(done.state, SHUTDOWN_RECORD_DONE);
+    KCHECK_EQ(done.action, POWER_RESTART);
+    KCHECK_EQ(done.phase, POWER_PHASE_STORAGE);
+    KCHECK_STR_EQ(done.asked_by, "the program in front");
+    KCHECK_EQ(clean, HWINFO_LAST_SHUTDOWN_DONE);
+    KCHECK_EQ(clean_action, POWER_RESTART);
+    KCHECK_EQ(clean_flags, 0);
+    KCHECK(hold >= 0);
+    KCHECK_EQ(cut_asked, 0);
+    KCHECK(cut_ended);
+    KCHECK_EQ(cut_by_deadline, 1);
+    KCHECK(read_cut);
+    KCHECK_STR_EQ(cut.waiting_for, "ktest stuck work");
+    KCHECK_EQ(cut.action, POWER_OFF);
+    KCHECK_EQ(cut_seen, HWINFO_LAST_SHUTDOWN_CUT);
+    KCHECK_EQ(cut_phase, POWER_PHASE_WORK);
+    KCHECK_STR_EQ(cut_waiting, "ktest stuck work");
+    KCHECK_EQ(damaged, HWINFO_LAST_SHUTDOWN_DAMAGED);
+}
+
+/* ---- the phase, for programs (K1101) ---------------------------------------------- */
+
+/*
+ * What a shutdown on its way is doing reads the same through HWINFO_POWER
+ * (version 4's `shutdown`) as the state machine has it: the phase, the
+ * action, who asked, since when, and what WORK waits for - and nothing
+ * once it is over.
+ */
+KTEST(the_shutdown_phase_is_visible_to_programs)
+{
+    struct hwinfo_power *p = kzalloc(sizeof *p);
+    KCHECK(p != NULL);
+    if (p == NULL)
+        return;
+    struct power_test_hooks h = fake();
+    h.phase[POWER_PHASE_WORK] = NULL;
+    h.work_ms = 5000;
+    KCHECK(start(&h));
+    int hold = power_hold("ktest disk work");
+    block_programs = true;
+    int asked = power_request(POWER_OFF);
+    bool in_programs = wait_programs(1, 2000);
+    int filled = hwinfo_fill(HWINFO_POWER, 0, false, p);
+    struct hwinfo_shutdown a = p->shutdown;
+    uint32_t version = p->h.version, size = p->h.size;
+    block_programs = false;
+    struct hwinfo_shutdown b;
+    memset(&b, 0, sizeof b);
+    uint64_t until = timer_uptime_ms() + 2000;
+    do {
+        power_shutdown_report(&b);
+        if (b.phase == HWINFO_SHUTDOWN_PHASE_WORK && b.waiting_for[0] != '\0')
+            break;
+        thread_sleep_ms(5);
+    } while (timer_uptime_ms() < until);
+    power_release(hold);
+    bool ended = wait_offs(1, 5000);
+    KCHECK(power_test_install(NULL));
+    struct hwinfo_shutdown after;
+    power_shutdown_report(&after);
+    kfree(p);
+
+    KCHECK(hold >= 0);
+    KCHECK_EQ(asked, 0);
+    KCHECK(in_programs);
+    KCHECK_EQ(filled, 0);
+    KCHECK_EQ(version, 4u);
+    KCHECK_EQ(size, sizeof(struct hwinfo_power));
+    KCHECK_EQ(a.phase, HWINFO_SHUTDOWN_PHASE_PROGRAMS);
+    KCHECK_EQ(a.action, POWER_OFF);
+    KCHECK_STR_EQ(a.asked_by, "the program in front");
+    KCHECK(a.save_since_ms != 0 && a.phase_since_ms >= a.save_since_ms);
+    KCHECK_EQ(a.flags, 0);
+    KCHECK_EQ(b.phase, HWINFO_SHUTDOWN_PHASE_WORK);
+    KCHECK_STR_EQ(b.waiting_for, "ktest disk work");
+    KCHECK(ended);
+    KCHECK_EQ(after.phase, HWINFO_SHUTDOWN_PHASE_NONE);
+    KCHECK_EQ(after.action, 0);
+    KCHECK_EQ(after.asked_by[0], '\0');
+    KCHECK_EQ(after.save_since_ms, 0);
+}
+
+/* ---- a failed final write, said (K1104) ------------------------------------------- */
+
+static int fake_storage_unwritten(struct storage_shutdown_report *r)
+{
+    memset(r, 0, sizeof *r);
+    r->busy = 1;
+    r->unwritten = true;
+    strlcpy(r->disks, "ktfail0", sizeof r->disks);
+    return 1;
+}
+
+static int fake_storage_end(struct storage_shutdown_report *r)
+{
+    return r->busy;                     /* nothing more found */
+}
+
+/*
+ * The STORAGE phase that finds a write failed says so - in the log (never
+ * "their data was written"), on the shutdown screen's second line, and in
+ * the record (UNWRITTEN, IN_USE, the disk named) the next start reads.
+ */
+KTEST(a_failed_final_write_is_said_on_the_screen_in_the_log_and_the_record)
+{
+    record_dir_clean();
+    KCHECK_EQ(vfs_mkdir(REC_DIR), 0);
+    power_record_test_reset();
+    struct power_test_hooks h = fake();
+    h.record_folder = REC_DIR;
+    h.phase[POWER_PHASE_STORAGE] = NULL;        /* the real phase ... */
+    h.storage_begin = fake_storage_unwritten;   /* ... over a failing disk */
+    h.storage_end = fake_storage_end;
+    KCHECK(start(&h));
+    uint64_t position = klog_stream_position();
+    int asked = power_request(POWER_OFF);
+    bool ended = wait_offs(1, 5000);
+    char note[96];
+    strlcpy(note, power_test_screen_note(), sizeof note);
+    KCHECK(power_test_install(NULL));
+    static char text[8192];
+    size_t n = klog_stream_read(&position, text, sizeof text - 1, NULL);
+    text[n] = '\0';
+    struct shutdown_record r;
+    bool read = read_record(&r);
+    struct hwinfo_shutdown s;
+    uint32_t seen = last_seen(&s);
+    power_record_test_reset();
+    record_dir_clean();
+
+    KCHECK_EQ(asked, 0);
+    KCHECK(ended);
+    KCHECK_STR_EQ(note, "Not everything could be written to the disks (ktfail0).");
+    KCHECK(strstr(text, "not everything could be written to the disks (ktfail0)") != NULL);
+    KCHECK(strstr(text, "not all of their data could be written") != NULL);
+    KCHECK(strstr(text, "their data was written") == NULL);
+    KCHECK(read);
+    KCHECK_EQ(r.state, SHUTDOWN_RECORD_DONE);
+    KCHECK_EQ(r.flags & (SHUTDOWN_RECORD_FLAG_UNWRITTEN | SHUTDOWN_RECORD_FLAG_IN_USE),
+              SHUTDOWN_RECORD_FLAG_UNWRITTEN | SHUTDOWN_RECORD_FLAG_IN_USE);
+    KCHECK_EQ(r.busy, 1);
+    KCHECK_STR_EQ(r.unwritten, "ktfail0");
+    KCHECK_EQ(seen, HWINFO_LAST_SHUTDOWN_DONE);
+    KCHECK_EQ(s.last_flags & HWINFO_SHUTDOWN_UNWRITTEN, HWINFO_SHUTDOWN_UNWRITTEN);
+    KCHECK_STR_EQ(s.last_unwritten, "ktfail0");
 }

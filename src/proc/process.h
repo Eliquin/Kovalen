@@ -976,7 +976,8 @@ struct process *process_init_get(void);
 bool process_unstoppable(const struct process *p);
 /* The shutdown (shell/power.h, its PROGRAMS phase): from here on no
  * program starts - every spawn, the kernel's own too, is refused with
- * -EBUSY - so the programs it stops are all there are (audit 13).
+ * -ESHUTTINGDOWN (K1106; -EBUSY before) - so the programs it stops are
+ * all there are (audit 13).
  * false opens the door again (the tests only: a real shutdown ends in
  * the power going). */
 void process_spawns_close(bool closed);

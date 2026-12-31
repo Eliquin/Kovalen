@@ -22,6 +22,11 @@
  *            parsers, then the judge on what parsed. A file that parses
  *            must be exactly what the encoder makes of what was read - no
  *            two byte strings mean the same seed.
+ *   3 shutrec  the input is the record of the last shutdown (lib/
+ *            shutdown_record.h, K1105), read at every start from the
+ *            system disk: the parser, then the same promise (what parses
+ *            is exactly what the encoder makes of it), every field in its
+ *            range and every text printable and ended in its field.
  *
  * Besides the sanitizers (any read past the input, any overflow the
  * compiler can see), each target checks the functions' promises and traps
@@ -37,6 +42,7 @@
 #include "boot/boot_info.h"
 #include "boot/boot_policy.h"
 #include "lib/random_seed_file.h"
+#include "lib/shutdown_record.h"
 
 #ifndef FUZZ_KIND
 #define FUZZ_KIND 0
@@ -289,14 +295,54 @@ static void fuzz_seed(const uint8_t *data, size_t size)
     }
 }
 
+static bool text_ok(const char *text, size_t size)
+{
+    size_t n = strnlen(text, size);
+    if (n == size)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)text[i] < 0x20 || (unsigned char)text[i] >= 0x7F)
+            return false;
+    return true;
+}
+
+static void fuzz_shutrec(const uint8_t *data, size_t size)
+{
+    char *copy = exact_copy(data, size);
+    struct shutdown_record r;
+    memset(&r, 0xEE, sizeof r);
+    enum shutdown_record_parse p = shutdown_record_parse(copy, size, &r);
+    if (p > SHUTDOWN_RECORD_BAD_FIELD)
+        __builtin_trap();
+    if (p == SHUTDOWN_RECORD_PARSED) {
+        uint8_t again[SHUTDOWN_RECORD_SIZE];
+        shutdown_record_encode(&r, again);
+        if (size != sizeof again || memcmp(again, data, size) != 0)
+            __builtin_trap();
+        if (r.state < SHUTDOWN_RECORD_RUNNING || r.state > SHUTDOWN_RECORD_DONE ||
+            r.phase >= SHUTDOWN_RECORD_PHASES || (r.flags & ~SHUTDOWN_RECORD_FLAGS) != 0 ||
+            (r.state == SHUTDOWN_RECORD_RUNNING ? r.action != 0 : r.action < 1 || r.action > 2))
+            __builtin_trap();
+        if (!text_ok(r.asked_by, sizeof r.asked_by) ||
+            !text_ok(r.waiting_for, sizeof r.waiting_for) ||
+            !text_ok(r.unwritten, sizeof r.unwritten))
+            __builtin_trap();
+    } else if (shutdown_record_parse_name(p)[0] == '?') {
+        __builtin_trap();
+    }
+    free(copy);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
 #if FUZZ_KIND == 0
     fuzz_list(data, size);
 #elif FUZZ_KIND == 1
     fuzz_path(data, size);
-#else
+#elif FUZZ_KIND == 2
     fuzz_seed(data, size);
+#else
+    fuzz_shutrec(data, size);
 #endif
     return 0;
 }

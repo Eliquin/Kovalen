@@ -76,8 +76,11 @@ int    diskman_run(const struct disk_request *req, struct disk_job *out);
 /* The shutdown (shell/power.h, its WORK phase; audit 13): no new job from
  * now on (diskman_start says the computer is shutting down), a queued job
  * or one that can stop safely (a check without repair) is cancelled, and
- * nothing is mounted after a job. A job that writes runs to its end: it
- * holds a power hold (power_hold), which the shutdown waits for. */
+ * nothing is mounted after a job. A repair (DISK_OP_CHECK with
+ * DISK_REQ_REPAIR, FAT or exFAT) stops at its next safe point, what it
+ * fixed written, and ends cancelled with a message saying so (K1212).
+ * Any other job that writes runs to its end: it holds a power hold
+ * (power_hold), which the shutdown waits for. */
 void   diskman_shutdown(void);
 /* Tests only: take diskman_shutdown back. */
 void   diskman_test_reopen(void);

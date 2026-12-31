@@ -3,6 +3,7 @@
  */
 #include "fs/logkeep.h"
 #include "fs/vfs.h"
+#include "shell/power_record.h"
 #include "abi/file.h"
 #include "proc/cred.h"
 #include "sched/thread.h"
@@ -88,6 +89,10 @@ static void flush_locked(void)
         fresh = false;
         move_along();
         strlcpy(moved_path, mount_path, sizeof moved_path);
+        /* How the last shutdown ended, read now that its volume is here
+         * (and said in this start's log), and RUNNING written for the
+         * next start (K1105, shell/power_record.h). Once per start. */
+        power_record_boot(mount_path);
     }
     if (full || failed)
         return;

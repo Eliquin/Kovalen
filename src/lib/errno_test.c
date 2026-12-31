@@ -32,4 +32,6 @@ KTEST(errno_every_code_is_named_and_explained)
     KCHECK(strstr(error_explain(-EACCES), "grants") != NULL);   /* agents are told */
     KCHECK(strstr(error_explain(EUNTRUSTED), "security allow") != NULL);
     KCHECK(strstr(error_explain(ENOTREADY), "random generator") != NULL);   /* K470 */
+    KCHECK(strstr(error_explain(ESHUTTINGDOWN), "shutting down") != NULL);  /* K1106 */
+    KCHECK_STR_EQ(error_name(-ESHUTTINGDOWN), "the computer is shutting down");
 }

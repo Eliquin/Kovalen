@@ -40,6 +40,7 @@
 #include "security/random_seed.h"
 #include "arch/x86_64/cpu_info.h"
 #include "boot/verified_boot.h"
+#include "shell/power.h"
 
 /* The full size of each answer (HWINFO_LOG: text, not listed). */
 static size_t answer_size(uint64_t op)
@@ -80,7 +81,8 @@ uint32_t hwinfo_answer_version(uint64_t op, size_t written)
     if (op == HWINFO_ACPI)
         return written >= sizeof(struct hwinfo_acpi) ? 2 : 1;
     if (op == HWINFO_POWER)
-        return written >= sizeof(struct hwinfo_power) ? 3
+        return written >= sizeof(struct hwinfo_power) ? 4
+             : written >= HWINFO_POWER_V3_SIZE        ? 3
              : written >= HWINFO_POWER_V2_SIZE        ? 2 : 1;
     if (op == HWINFO_SYSTEM)
         return written >= sizeof(struct hwinfo_system) ? 5
@@ -549,6 +551,8 @@ int hwinfo_fill(uint64_t op, uint64_t index, bool root, void *answer)
         p->cpu_idle_sampled_us = timer_uptime_ns() / 1000;
         if (!root)
             power_keep_idle(p);
+        /* Version 4: the shutdown, for anyone (K1101, K1105). */
+        power_shutdown_report(&p->shutdown);
         break;
     }
     /* Both kept answers (no AML here) and the same for everyone:

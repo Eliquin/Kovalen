@@ -14,6 +14,7 @@ import hashlib
 import os
 import struct
 import sys
+import zlib
 
 
 def b2(data: bytes) -> str:
@@ -117,12 +118,43 @@ def seeds(out: str) -> None:
     write(d, "empty", b"")
 
 
+def shutdown_record(state: int, action: int, phase: int, flags: int, busy: int,
+                    asked: bytes, waiting: bytes, unwritten: bytes) -> bytes:
+    """The shutdown record as src/lib/shutdown_record.c writes it (K1105)."""
+    body = b"KVSHUTR\0" + struct.pack("<IIIIIIQQ", 1, state, action, phase, flags, busy,
+                                      123456, 789)
+    body += asked.ljust(48, b"\0")[:48] + waiting.ljust(48, b"\0")[:48]
+    body += unwritten.ljust(44, b"\0")[:44]
+    return body + struct.pack("<I", zlib.crc32(body))
+
+
+def shutrecs(out: str) -> None:
+    d = os.path.join(out, "shutrec")
+    done = shutdown_record(4, 1, 5, 0, 0, b"initk", b"", b"")
+    write(d, "done", done)
+    write(d, "running", shutdown_record(1, 0, 0, 0, 0, b"", b"", b""))
+    write(d, "saving", shutdown_record(2, 2, 3, 1, 0, b"the power policy",
+                                       b"the disk manager's job", b""))
+    write(d, "cut", shutdown_record(3, 1, 3, 0, 0, b"initk", b"fsck repair", b""))
+    write(d, "unwritten", shutdown_record(4, 1, 5, 6, 2, b"initk", b"", b"usb0 sata1"))
+    write(d, "torn", done[:100])
+    write(d, "longer", done + b"\0")
+    flipped = bytearray(done)
+    flipped[60] ^= 1
+    write(d, "flipped", bytes(flipped))
+    write(d, "bad-state", shutdown_record(9, 1, 5, 0, 0, b"initk", b"", b""))
+    write(d, "bad-phase", shutdown_record(4, 1, 9, 0, 0, b"initk", b"", b""))
+    write(d, "running-with-action", shutdown_record(1, 1, 0, 0, 0, b"", b"", b""))
+    write(d, "empty", b"")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         sys.exit("usage: make_seeds.py OUT_DIR")
     lists(sys.argv[1])
     paths(sys.argv[1])
     seeds(sys.argv[1])
+    shutrecs(sys.argv[1])
 
 
 if __name__ == "__main__":

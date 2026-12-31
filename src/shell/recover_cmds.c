@@ -1568,7 +1568,7 @@ static void run(const char *typed_from, const char *typed_into, bool partial)
      * before the staging folder is made, so a refusal leaves nothing. */
     hold = power_hold("recover");
     if (hold < 0) {
-        kprintf("recover: %s\n", hold == -EBUSY ? "the computer is shutting down; nothing "
+        kprintf("recover: %s\n", hold == -ESHUTTINGDOWN ? "the computer is shutting down; nothing "
                 "was copied" : "too much disk work at once; try again later");
         goto out;
     }

@@ -38,6 +38,7 @@
 #define KV_CLOCK_OP_GET        0
 #define KV_EUNTRUSTED          140      /* Kovalen's own error (abi/errno.h) */
 #define KV_ENOTREADY           141      /* Kovalen's own error (abi/errno.h) */
+#define KV_ESHUTTINGDOWN       142      /* Kovalen's own error (abi/errno.h) */
 
 #ifdef KOVALEN_HOST_FUZZ
 /* Built on the build machine for the host fuzzer (tools/fuzz/musl/): the
@@ -71,12 +72,16 @@ static __inline long __kv_raw3(long n, long a1, long a2, long a3)
 #endif
 
 /* Kovalen's error numbers are Linux's, but for its own EUNTRUSTED
- * (a program in a place not trusted to hold programs): EACCES there; and
- * ENOTREADY (the random generator not ready yet, K470): EAGAIN. */
+ * (a program in a place not trusted to hold programs): EACCES there;
+ * ENOTREADY (the random generator not ready yet, K470): EAGAIN; and
+ * ESHUTTINGDOWN (the computer is shutting down, K1106): EBUSY, what such
+ * a refusal said before. */
 static __inline long __kv_err(long r)
 {
 	if (r == -KV_ENOTREADY)
 		return -11;                     /* EAGAIN */
+	if (r == -KV_ESHUTTINGDOWN)
+		return -16;                     /* EBUSY */
 	return r == -KV_EUNTRUSTED ? -13 /* EACCES */ : r;
 }
 

@@ -47,6 +47,7 @@
  * the holds taken before (bounded).
  */
 #include "shell/power.h"
+#include "shell/power_record.h"
 #include "shell/jobs.h"
 #include "fs/storage.h"
 #include "fs/diskman.h"
@@ -69,11 +70,28 @@
 #include "abi/syscall.h"
 #include "abi/init.h"
 #include "lib/kprintf.h"
+#include "lib/format.h"
+#include "lib/shutdown_record.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
 #include "lib/string.h"
 
 /* ---- the state ------------------------------------------------------------------ */
+
+/* The phases are the ABI's (HWINFO_POWER's `shutdown`, K1101). */
+_Static_assert(POWER_PHASE_NONE == HWINFO_SHUTDOWN_PHASE_NONE &&
+               POWER_PHASE_ASKED == HWINFO_SHUTDOWN_PHASE_ASKED &&
+               POWER_PHASE_PROGRAMS == HWINFO_SHUTDOWN_PHASE_PROGRAMS &&
+               POWER_PHASE_WORK == HWINFO_SHUTDOWN_PHASE_WORK &&
+               POWER_PHASE_NETWORK == HWINFO_SHUTDOWN_PHASE_NETWORK &&
+               POWER_PHASE_STORAGE == HWINFO_SHUTDOWN_PHASE_STORAGE &&
+               POWER_PHASE_DISKS == HWINFO_SHUTDOWN_PHASE_DISKS &&
+               POWER_PHASE_HOLD == HWINFO_SHUTDOWN_PHASE_HOLD &&
+               POWER_PHASE_OFF == HWINFO_SHUTDOWN_PHASE_OFF &&
+               POWER_PHASE_COUNT == 9, "the phases are the ABI's");
+_Static_assert(sizeof(((struct power_state *)0)->asked_by) == HWINFO_SHUTDOWN_TEXT &&
+               sizeof(((struct power_state *)0)->waiting_for) == HWINFO_SHUTDOWN_TEXT,
+               "the texts are the ABI's");
 
 static struct spinlock state_lock = SPINLOCK_INIT("power state");
 static struct wait_queue changed = WAIT_QUEUE_INIT(changed, "power state");
@@ -95,6 +113,10 @@ static uint32_t         threads;                 /* power threads still running 
 static uint32_t         saves;                   /* the save began (tests) */
 static bool             hooked;
 static struct power_test_hooks hook;
+/* What the STORAGE phase found (K1104), for the record and the screen. */
+static struct storage_shutdown_report storage_report;
+static bool             storage_reported;
+static uint64_t         unwritten_shown_ms;     /* the screen said it; 0 */
 
 static uint64_t lock_state(void)
 {
@@ -159,9 +181,25 @@ void power_state_get(struct power_state *out)
     out->action = requested || saving ? action : 0;
     out->urgent = urgent;
     out->since_ms = phase_since_ms;
+    out->save_since_ms = saving && saves > 0 ? save_started_ms : 0;
     strlcpy(out->asked_by, asked_by, sizeof out->asked_by);
     strlcpy(out->waiting_for, waiting_for, sizeof out->waiting_for);
     unlock_state(flags);
+}
+
+void power_shutdown_report(struct hwinfo_shutdown *out)
+{
+    memset(out, 0, sizeof *out);
+    struct power_state st;
+    power_state_get(&st);
+    out->phase = st.phase;
+    out->action = st.action;
+    out->flags = st.urgent && st.phase != POWER_PHASE_NONE ? HWINFO_SHUTDOWN_URGENT : 0;
+    out->phase_since_ms = st.phase != POWER_PHASE_NONE ? st.since_ms : 0;
+    out->save_since_ms = st.save_since_ms;
+    strlcpy(out->asked_by, st.phase != POWER_PHASE_NONE ? st.asked_by : "", sizeof out->asked_by);
+    strlcpy(out->waiting_for, st.waiting_for, sizeof out->waiting_for);
+    power_record_last(out);
 }
 
 bool power_shutting_down(void)
@@ -195,7 +233,7 @@ static void stand_still(void)
 int power_hold(const char *what)
 {
     uint64_t flags = lock_state();
-    int hold = -EBUSY;
+    int hold = -ESHUTTINGDOWN;          /* K1106: not an ordinary "busy" */
     if (!requested && !saving) {
         hold = -EAGAIN;
         for (int i = 0; i < POWER_HOLDS_MAX && hold < 0; i++) {
@@ -226,9 +264,15 @@ void power_release(int hold)
  * serial log still gets every message. If a program has the screen,
  * this goes to the console's back buffer and appears when the screen
  * comes back. */
+struct power_screen {
+    const char *text;                   /* "Shutting down..."               */
+    char        note[96];               /* K1104: what failed; "" none      */
+};
+static struct power_screen power_screen;  /* drawn by console_draw          */
+
 static void draw_power_screen(void *context)
 {
-    const char *text = context;
+    const struct power_screen *s = context;
     if (screen_width() == 0)
         return;
     screen_use_whole_screen();
@@ -236,10 +280,16 @@ static void draw_power_screen(void *context)
     screen_set_color(0xB0B0B0);
     screen_reset();
     const struct screen_text_style style = { .scale = 2, .color = 0xB0B0B0 };
-    int64_t w = (int64_t)screen_text_width(text, 2);
-    screen_draw_text(((int64_t)screen_width() - w) / 2,
-                     ((int64_t)screen_height() - (int64_t)screen_cell_height() * 2) / 2,
-                     text, &style);
+    int64_t line = (int64_t)screen_cell_height() * 2;
+    int64_t top = ((int64_t)screen_height() - line * (s->note[0] ? 3 : 1)) / 2;
+    int64_t w = (int64_t)screen_text_width(s->text, 2);
+    screen_draw_text(((int64_t)screen_width() - w) / 2, top, s->text, &style);
+    /* A failed final write is said where the person looks (K1104), in
+     * the same words and colour, a line below. */
+    if (s->note[0] != '\0') {
+        w = (int64_t)screen_text_width(s->note, 2);
+        screen_draw_text(((int64_t)screen_width() - w) / 2, top + line * 2, s->note, &style);
+    }
     screen_set_quiet(true);
 }
 
@@ -257,6 +307,35 @@ static bool is_urgent(void)
     return __atomic_load_n(&urgent, __ATOMIC_ACQUIRE);
 }
 
+/* The shutdown record (K1105, shell/power_record.h): `state` in phase
+ * `p`, with what is known now - posted to the record's writer, never
+ * waited for here. `final`: DONE or CUT, the last of this save. */
+static void post_record(uint32_t state, enum power_phase p, bool final)
+{
+    struct shutdown_record r;
+    memset(&r, 0, sizeof r);
+    uint64_t now = timer_uptime_ms();
+    uint64_t flags = lock_state();
+    r.state = state;
+    r.action = action;
+    r.phase = p;
+    r.flags = urgent ? SHUTDOWN_RECORD_FLAG_URGENT : 0;
+    if (storage_reported) {
+        if (storage_report.unwritten)
+            r.flags |= SHUTDOWN_RECORD_FLAG_UNWRITTEN;
+        if (storage_report.busy > 0)
+            r.flags |= SHUTDOWN_RECORD_FLAG_IN_USE;
+        r.busy = storage_report.busy > 0 ? (uint32_t)storage_report.busy : 0;
+        strlcpy(r.unwritten, storage_report.disks, sizeof r.unwritten);
+    }
+    r.uptime_ms = now;
+    r.save_ms = now - save_started_ms;
+    strlcpy(r.asked_by, asked_by, sizeof r.asked_by);
+    strlcpy(r.waiting_for, waiting_for, sizeof r.waiting_for);
+    unlock_state(flags);
+    power_record_post(&r, final);
+}
+
 /* PROGRAMS: no new program from here on, then every program asked to
  * stop (SIGTERM; they may save) and the stubborn killed. */
 static void phase_programs(unsigned a)
@@ -267,7 +346,9 @@ static void phase_programs(unsigned a)
     const char *text = action == POWER_RESTART ? "Restarting..."
                      : screen_text != NULL ? screen_text : "Shutting down...";
     unlock_state(flags);
-    console_draw(draw_power_screen, (void *)text);
+    power_screen.text = text;
+    power_screen.note[0] = '\0';
+    console_draw(draw_power_screen, &power_screen);
     process_spawns_close(true);
     kprintf("Stopping programs...\n");
     jobs_stop_all(is_urgent() ? POWER_URGENT_PROGRAM_MS : POWER_PROGRAM_MS);
@@ -284,6 +365,7 @@ static void phase_work(unsigned a)
     (void)a;
     diskman_shutdown();
     uint64_t started = timer_uptime_ms();
+    const char *recorded = NULL;
     uint64_t flags = lock_state();
     for (;;) {
         const char *what = NULL;
@@ -292,6 +374,15 @@ static void phase_work(unsigned a)
         if (what == NULL)
             break;
         strlcpy(waiting_for, what, sizeof waiting_for);
+        if (what != recorded) {
+            /* The record names what WORK waits for (K1105): a cut or a
+             * power loss now is then explained at the next start. */
+            recorded = what;
+            unlock_state(flags);
+            post_record(SHUTDOWN_RECORD_SAVING, POWER_PHASE_WORK, false);
+            flags = lock_state();
+            continue;
+        }
         uint64_t limit = budget(hook.work_ms, hook.urgent_work_ms, POWER_WORK_MS,
                                 POWER_URGENT_WORK_MS, urgent);
         uint64_t now = timer_uptime_ms();
@@ -335,17 +426,68 @@ static void phase_network(unsigned a)
 
 /* STORAGE: every volume written and unmounted - the kept log's last, so
  * what the unmount found is in it (fs/storage.h). */
+static void keep_storage_report(const struct storage_shutdown_report *r)
+{
+    uint64_t flags = lock_state();
+    storage_report = *r;
+    storage_reported = true;
+    unlock_state(flags);
+}
+
+/* K1104: a failed final write on the shutdown screen too, not only in the
+ * log - the person is told before the power goes (and HOLD keeps it up
+ * POWER_SCREEN_MS from now, unless urgent). */
+static void show_unwritten(const struct storage_shutdown_report *r)
+{
+    if (power_screen.text == NULL)
+        power_screen.text = "Shutting down...";
+    ksnprintf(power_screen.note, sizeof power_screen.note,
+              "Not everything could be written to the disks%s%s%s.",
+              r->disks[0] ? " (" : "", r->disks, r->disks[0] ? ")" : "");
+    if (!hooked)                        /* the tests' screen is the test log */
+        console_draw(draw_power_screen, &power_screen);
+    __atomic_store_n(&unwritten_shown_ms, timer_uptime_ms(), __ATOMIC_RELEASE);
+}
+
+/* STORAGE: every volume written and unmounted - the kept log's last, so
+ * what the unmount found is in it (fs/storage.h). What failed is said
+ * honestly (K1104), and the record of this shutdown written while its
+ * volume is still there (K1105). */
 static void phase_storage(unsigned a)
 {
     (void)a;
     kprintf("Writing data to the disks...\n");
-    int busy = storage_shutdown_begin();
+    struct storage_shutdown_report r;
+    int busy = hooked && hook.storage_begin != NULL ? hook.storage_begin(&r)
+                                                    : storage_shutdown_begin(&r);
+    keep_storage_report(&r);
     if (busy > 0)
         klog_warn("Power: %d volume(s) still in use (programs that did not end hold files "
-                  "there); their data was written, they stay mounted", busy);
-    int left = storage_shutdown_end();
-    if (left > busy)                    /* the serial line only, from here */
-        klog_warn("Power: the kept log's volume stayed in use; its data was written");
+                  "there); %s, they stay mounted", busy,
+                  r.unwritten ? "not all of their data could be written" : "their data was written");
+    if (r.unwritten) {
+        klog_fail("Power: not everything could be written to the disks%s%s%s; what was not is "
+                  "lost, and the volumes may need a check at the next start",
+                  r.disks[0] ? " (" : "", r.disks, r.disks[0] ? ")" : "");
+        show_unwritten(&r);
+    }
+    post_record(SHUTDOWN_RECORD_DONE, POWER_PHASE_STORAGE, true);
+    if (!power_record_wait(is_urgent() ? POWER_RECORD_URGENT_MS : POWER_RECORD_MS))
+        klog_warn("Power: the shutdown record was not written in time; the next start may read "
+                  "an older one");
+    bool was_unwritten = r.unwritten;
+    int left = hooked && hook.storage_end != NULL ? hook.storage_end(&r)
+                                                  : storage_shutdown_end(&r);
+    keep_storage_report(&r);
+    /* The serial line only, from here: the log's volume is gone. */
+    if (left > busy)
+        klog_warn("Power: the kept log's volume stayed in use; %s",
+                  r.unwritten ? "not all of its data could be written" : "its data was written");
+    if (r.unwritten && !was_unwritten) {
+        klog_fail("Power: the last data could not all be written%s%s%s", r.disks[0] ? " (" : "",
+                  r.disks, r.disks[0] ? ")" : "");
+        show_unwritten(&r);
+    }
 }
 
 static void phase_disks(unsigned a)
@@ -364,6 +506,11 @@ static void phase_hold(unsigned a)
 {
     (void)a;
     uint64_t until = save_started_ms + power_screen_hold_for(false);
+    /* A failed write said on the screen (K1104) stays up the same least
+     * time from when it appeared, so it can be read. */
+    uint64_t shown = __atomic_load_n(&unwritten_shown_ms, __ATOMIC_ACQUIRE);
+    if (shown != 0 && shown + POWER_SCREEN_MS > until)
+        until = shown + POWER_SCREEN_MS;
     while (!is_urgent() && timer_uptime_ms() < until)
         thread_sleep_ms(10);
 }
@@ -477,6 +624,9 @@ static void finish(void)
         stand_still();                  /* the deadline is switching off */
         return;
     }
+    /* The record's last word, if STORAGE did not give it (the tests'
+     * replaced phases): a post after the final one is dropped. */
+    post_record(SHUTDOWN_RECORD_DONE, POWER_PHASE_STORAGE, true);
     switch_off(a, false);
 }
 
@@ -538,6 +688,27 @@ static int deadline_main(void *argument)
                       "it", action_word(a), (unsigned long)(limit / 1000),
                       power_phase_name(stuck), what[0] ? ": " : "", what,
                       a == POWER_RESTART ? "restarting" : "switching off");
+            /* The record says it was cut, and where (K1105) - if its disk
+             * still takes a write within POWER_RECORD_CUT_MS; if not, the
+             * SAVING record of that phase stays, which says as much. A
+             * cut after DONE (DISKS, HOLD) changes nothing: dropped. */
+            {
+                struct shutdown_record r;
+                memset(&r, 0, sizeof r);
+                uint64_t now2 = timer_uptime_ms();
+                uint64_t f2 = lock_state();
+                r.state = SHUTDOWN_RECORD_CUT;
+                r.action = a;
+                r.phase = stuck;
+                r.flags = urgent ? SHUTDOWN_RECORD_FLAG_URGENT : 0;
+                r.uptime_ms = now2;
+                r.save_ms = now2 - save_started_ms;
+                strlcpy(r.asked_by, asked_by, sizeof r.asked_by);
+                strlcpy(r.waiting_for, what, sizeof r.waiting_for);
+                unlock_state(f2);
+                power_record_post(&r, true);
+                power_record_wait(POWER_RECORD_CUT_MS);
+            }
             struct thread *off = thread_create("power off", off_main, (void *)(uintptr_t)a);
             if (off == NULL) {
                 /* No memory for it: switched off here, unwatched. */
@@ -578,6 +749,12 @@ static void run_save(void)
               budget(hook.save_limit_ms, hook.urgent_save_limit_ms, POWER_SAVE_LIMIT_MS,
                      POWER_URGENT_SAVE_LIMIT_MS, was_urgent) / 1000);
 
+    /* The shutdown record's writer (K1105): the kept log's volume, or
+     * the tests' own folder (none: no record). */
+    if (!hooked || hook.record_folder != NULL)
+        power_record_start(hooked ? hook.record_folder : NULL);
+    post_record(SHUTDOWN_RECORD_SAVING, POWER_PHASE_PROGRAMS, false);
+
     struct thread *deadline = thread_create("power deadline", deadline_main, NULL);
     if (deadline != NULL) {
         thread_detach(deadline);
@@ -598,6 +775,10 @@ static void run_save(void)
             enter_locked(p);
         void (*fn)(unsigned) = hooked && hook.phase[p] != NULL ? hook.phase[p] : real_phase[p];
         unlock_state(flags);
+        /* Each phase up to STORAGE in the record: a power loss or a cut
+         * in it is explained at the next start (K1105). */
+        if (p != POWER_PHASE_PROGRAMS && p <= POWER_PHASE_STORAGE)
+            post_record(SHUTDOWN_RECORD_SAVING, p, false);
         uint64_t start = timer_uptime_ms();
         fn(a);
         /* Timed, for the baseline (and a post-mortem): every phase up to
@@ -894,7 +1075,7 @@ bool power_test_install(const struct power_test_hooks *hooks)
     uint64_t deadline = timer_uptime_ms() + 10000;
     for (;;) {
         uint64_t flags = lock_state();
-        bool idle = threads == 0;
+        bool idle = threads == 0 && power_record_idle();
         for (int i = 0; i < POWER_HOLDS_MAX; i++)
             idle = idle && holds[i] == NULL;
         if (idle) {
@@ -910,6 +1091,10 @@ bool power_test_install(const struct power_test_hooks *hooks)
             asked_by[0] = '\0';
             screen_text = NULL;
             saves = 0;
+            memset(&storage_report, 0, sizeof storage_report);
+            storage_reported = false;
+            unwritten_shown_ms = 0;
+            save_started_ms = 0;
             hooked = hooks != NULL;
             if (hooks != NULL)
                 hook = *hooks;
@@ -927,6 +1112,11 @@ bool power_test_install(const struct power_test_hooks *hooks)
     process_spawns_close(false);
     diskman_test_reopen();
     return true;
+}
+
+const char *power_test_screen_note(void)
+{
+    return power_screen.note;
 }
 
 uint32_t power_test_saves(void)

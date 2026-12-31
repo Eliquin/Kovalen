@@ -6,6 +6,9 @@
  *   power                             everything (anyone)
  *   power saver|balanced|performance  the profile
  *   power battery-saver on|off        Power saver while on the battery
+ *   power state                       a shutdown on its way (its phase and
+ *                                     what it waits for) and how the last
+ *                                     one ended (K1101, K1105)
  *
  * What it reads: HWINFO_POWER's processor part (the profile, HWP, the
  * idle states; for anyone but root their counts are a copy up to a
@@ -39,8 +42,8 @@
 
 static struct command c = {
     .name = "power",
-    .usage = "power [saver|balanced|performance | battery-saver on|off | report [SECONDS] "
-             "[FILE]]",
+    .usage = "power [saver|balanced|performance | battery-saver on|off | state | "
+             "report [SECONDS] [FILE]]",
     .about = "Prints the processor's power management, or sets the profile.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,
 };
@@ -370,6 +373,146 @@ static int show(void)
     return 0;
 }
 
+/* ------------------------------------------------------- the shutdown -- */
+
+/* HWINFO_POWER version 4's `shutdown` (abi/hwinfo.h): the phase's words
+ * are shell/power.c's power_phase_name. */
+static const char *phase_name(uint32_t p)
+{
+    static const char *const names[] = {
+        "nothing", "initk is stopping the services", "stopping programs",
+        "waiting for disk work to end", "saying goodbye to the network",
+        "writing and unmounting the volumes", "telling the disks",
+        "showing the shutdown screen", "switching off or restarting",
+    };
+    return p < sizeof names / sizeof names[0] ? names[p] : "?";
+}
+
+static const char *phase_word(uint32_t p)
+{
+    static const char *const words[] = {
+        "none", "asked", "programs", "work", "network", "storage", "disks", "hold", "off",
+    };
+    return p < sizeof words / sizeof words[0] ? words[p] : "?";
+}
+
+static const char *action_name(uint32_t a)
+{
+    return a == POWER_RESTART ? "restart" : a == POWER_OFF ? "switch-off" : "none";
+}
+
+static const char *last_word(uint32_t last)
+{
+    switch (last) {
+    case HWINFO_LAST_SHUTDOWN_NOT_READ: return "not_read";
+    case HWINFO_LAST_SHUTDOWN_NONE:     return "none";
+    case HWINFO_LAST_SHUTDOWN_STOPPED:  return "stopped";
+    case HWINFO_LAST_SHUTDOWN_SAVING:   return "saving";
+    case HWINFO_LAST_SHUTDOWN_CUT:      return "cut";
+    case HWINFO_LAST_SHUTDOWN_DONE:     return "done";
+    case HWINFO_LAST_SHUTDOWN_DAMAGED:  return "damaged";
+    default:                            return "?";
+    }
+}
+
+static void print_last(const struct hwinfo_shutdown *s)
+{
+    const char *by = s->last_asked_by[0] ? s->last_asked_by : "?";
+    switch (s->last) {
+    case HWINFO_LAST_SHUTDOWN_NOT_READ:
+        command_print(&c, "Last shutdown: not read yet (no system disk this start)\n");
+        break;
+    case HWINFO_LAST_SHUTDOWN_NONE:
+        command_print(&c, "Last shutdown: no record (the first start that keeps one, or a "
+                          "read-only system disk)\n");
+        break;
+    case HWINFO_LAST_SHUTDOWN_DAMAGED:
+        command_print(&c, "Last shutdown: its record could not be read (see the boot log)\n");
+        break;
+    case HWINFO_LAST_SHUTDOWN_STOPPED:
+        command_print(&c, "Last start: ended without a shutdown after %lu s (the power went, a "
+                          "crash, a reset or the power button held)\n",
+                      (unsigned long)(s->last_uptime_ms / 1000));
+        break;
+    case HWINFO_LAST_SHUTDOWN_SAVING:
+        command_print(&c, "Last shutdown: the %s asked for by %s did not finish: it stopped "
+                          "while %s%s%s (the power went, a reset, or its deadline)\n",
+                      action_name(s->last_action), by, phase_name(s->last_phase),
+                      s->last_waiting_for[0] ? ": " : "", s->last_waiting_for);
+        break;
+    case HWINFO_LAST_SHUTDOWN_CUT:
+        command_print(&c, "Last shutdown: the %s asked for by %s was cut by its deadline after "
+                          "%lu s, stuck %s%s%s\n", action_name(s->last_action), by,
+                      (unsigned long)(s->last_save_ms / 1000), phase_name(s->last_phase),
+                      s->last_waiting_for[0] ? ": " : "", s->last_waiting_for);
+        break;
+    case HWINFO_LAST_SHUTDOWN_DONE:
+        if (s->last_flags & HWINFO_SHUTDOWN_UNWRITTEN)
+            command_print(&c, "Last shutdown: the %s asked for by %s finished, but not "
+                              "everything could be written (%s)\n", action_name(s->last_action),
+                          by, s->last_unwritten[0] ? s->last_unwritten : "a disk refused");
+        else
+            command_print(&c, "Last shutdown: clean (the %s%s asked for by %s, saved in %lu ms%s)"
+                              "\n", (s->last_flags & HWINFO_SHUTDOWN_URGENT) ? "urgent " : "",
+                          action_name(s->last_action), by, (unsigned long)s->last_save_ms,
+                          (s->last_flags & HWINFO_SHUTDOWN_IN_USE)
+                              ? "; a volume stayed in use, written anyway" : "");
+        break;
+    default:
+        command_print(&c, "Last shutdown: ? (%u)\n", s->last);
+        break;
+    }
+}
+
+static int show_state(void)
+{
+    static struct hwinfo_power p;
+    int err = power_status(&p);
+    if (err < 0) {
+        command_error(&c, err, "can't read the power state");
+        return 1;
+    }
+    if (p.h.size < sizeof p) {
+        command_error(&c, -EINVAL, "this kernel does not report the shutdown's state");
+        return 1;
+    }
+    const struct hwinfo_shutdown *s = &p.shutdown;
+    if (c.json) {
+        json_object(&c, "now");
+        json_string(&c, "phase", phase_word(s->phase));
+        json_string(&c, "action", action_name(s->action));
+        json_bool(&c, "urgent", (s->flags & HWINFO_SHUTDOWN_URGENT) != 0);
+        json_uint(&c, "phase_since_ms", s->phase_since_ms);
+        json_uint(&c, "save_since_ms", s->save_since_ms);
+        json_string(&c, "asked_by", s->asked_by);
+        json_string(&c, "waiting_for", s->waiting_for);
+        json_end_object(&c);
+        json_object(&c, "last");
+        json_string(&c, "ended", last_word(s->last));
+        json_string(&c, "action", action_name(s->last_action));
+        json_string(&c, "phase", phase_word(s->last_phase));
+        json_bool(&c, "urgent", (s->last_flags & HWINFO_SHUTDOWN_URGENT) != 0);
+        json_bool(&c, "unwritten", (s->last_flags & HWINFO_SHUTDOWN_UNWRITTEN) != 0);
+        json_uint(&c, "volumes_in_use", s->last_busy);
+        json_uint(&c, "uptime_ms", s->last_uptime_ms);
+        json_uint(&c, "save_ms", s->last_save_ms);
+        json_string(&c, "asked_by", s->last_asked_by);
+        json_string(&c, "waiting_for", s->last_waiting_for);
+        json_string(&c, "disks_unwritten", s->last_unwritten);
+        json_end_object(&c);
+        return 0;
+    }
+    if (s->phase == HWINFO_SHUTDOWN_PHASE_NONE)
+        command_print(&c, "Shutdown: none on its way\n");
+    else
+        command_print(&c, "Shutdown: a%s %s asked for by %s; now %s%s%s\n",
+                      (s->flags & HWINFO_SHUTDOWN_URGENT) ? "n urgent" : "",
+                      action_name(s->action), s->asked_by, phase_name(s->phase),
+                      s->waiting_for[0] ? ": waiting for " : "", s->waiting_for);
+    print_last(s);
+    return 0;
+}
+
 /* ---------------------------------------------------------- setting -- */
 
 static int set(uint32_t op, uint32_t value, const char *what)
@@ -475,6 +618,19 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(preview, 3, out, sizeof out) == 0 &&
                             command_contains(out, "Would set the profile to Performance"),
                   "--preview");
+    /* K1101, K1105: the shutdown's state, in words and as JSON. */
+    const char *state[] = { "power", "state" };
+    COMMAND_CHECK(failures, command_run_capture(state, 2, out, sizeof out) == 0 &&
+                            command_contains(out, "Shutdown: none on its way") &&
+                            (command_contains(out, "Last shutdown: ") ||
+                             command_contains(out, "Last start: ")),
+                  "state");
+    const char *state_json[] = { "power", "--json", "state" };
+    COMMAND_CHECK(failures, command_run_capture(state_json, 3, out, sizeof out) == 0 &&
+                            command_contains(out, "\"now\":{\"phase\":\"none\"") &&
+                            command_contains(out, "\"last\":{\"ended\":\"") &&
+                            command_contains(out, "\"ok\":true"),
+                  "state --json");
     const char *bad[] = { "power", "turbo" };
     COMMAND_CHECK(failures, command_run_capture(bad, 2, out, sizeof out) == 2, "usage");
     /* power report: two seconds into a scratch folder, read back. */
@@ -522,6 +678,12 @@ int main(int argc, char **argv)
         if (c.preview)
             return command_usage(&c, "--preview needs a change");
         show();
+        return command_end(&c);
+    }
+    if (argc == 2 && strcmp(argv[1], "state") == 0) {
+        if (c.preview)
+            return command_usage(&c, "'power state' changes nothing");
+        show_state();
         return command_end(&c);
     }
     if (strcmp(argv[1], "report") == 0) {
