@@ -109,6 +109,10 @@ struct sci_table {
     const char *why;                    /* why there is no table, or why it
                                            stopped early; NULL: all rows     */
     char why_text[160];
+    long steps;                         /* the evaluator's steps the table
+                                           used: one calculation's budget
+                                           (KC_STEPS_MAX), a step or so more
+                                           where it ran out                  */
     uint32_t generation;
 };
 
@@ -147,6 +151,9 @@ struct sci {
     enum sci_fit stat_fit;              /* the regression chosen              */
     kc_num stat_value[STAT_COUNT];
     uint32_t stat_have;                 /* bit per enum sci_stat: in stat_value */
+    const char *stat_value_why[STAT_COUNT]; /* why one isn't there (a sum
+                                           beyond the range, sx of one value);
+                                           NULL when it is, or doesn't apply */
     const char *stat_why;               /* why the regression can't be made   */
     uint32_t stat_generation;           /* a new one after every change       */
 
@@ -193,6 +200,10 @@ void sci_history_push(struct sci *s);
 void sci_history_add_basic(struct sci *s, const char *expression, double value,
                            const char *result);
 void sci_recall(struct sci *s, int index);
+/* A line as the meaning tree names it: "2*3 = 6" ("5 + 3 = 8" for a
+ * Basic line), the expression with its result (audit 14: only the
+ * result). */
+void sci_history_entry_name(const struct sci_history_entry *e, char *out, size_t cap);
 void sci_clear_history(struct sci *s);
 /* The history's file (K946; app.c keeps it in the person's own settings
  * folder while "Keep history after closing" is on). To text: comments, the
@@ -219,8 +230,30 @@ const char *sci_history_basic_refusal(const struct sci_history_entry *e, double 
  * and the plain text (agents, the clipboard). */
 size_t sci_expression(const struct sci *s, bool plain, char *out, size_t cap, size_t *caret);
 /* Paste: plain or shown text into the editor at the cursor. False (and
- * nothing changes) if it isn't understood. */
+ * nothing changes but s->message, which says why) if it isn't understood
+ * or doesn't fit: all or nothing. */
 bool sci_paste(struct sci *s, const char *text, size_t length);
+
+/* Home (end false) and End: the cursor to the expression's start or end;
+ * after a result or an error, back to editing it as ◀ ▶ do. */
+void sci_cursor_to(struct sci *s, bool end);
+
+/* The line under the expression: a refusal (s->message), the error's
+ * reason, or why the chosen way of showing can't be used; NULL for none. */
+const char *sci_note(const struct sci *s);
+
+/* What the display shows, in plain words for the meaning tree (docs/AI.md
+ * 3.1: an agent reads the state the person sees). Describe: the
+ * expression with the caret (‸) where the next key goes in while
+ * editing, "expression = result" (~ for an estimate), or "expression:
+ * error title. reason". Modes: "Modes: degrees, complex results, SHIFT
+ * on, hyperbolic on, fixed 4 decimals, shown in binary, word size 32-bit,
+ * memory M = 42, STAT 3 values." - the chips the person sees, in words.
+ * The note is sci_note(). Both: the bytes written (always terminated, cut
+ * at cap). The view gives each its own element, as the meaning tree
+ * shows at most 200 bytes of a name. */
+size_t sci_describe(const struct sci *s, char *out, size_t cap);
+size_t sci_modes_text(const struct sci *s, char *out, size_t cap);
 
 /* A variable's value shown ('X', 'Y', 'M', 'A' for Ans). */
 void sci_variable_text(const struct sci *s, char which, char *out, size_t cap);
@@ -239,6 +272,10 @@ void sci_stat_remove(struct sci *s, int index);
 void sci_stat_clear(struct sci *s);
 void sci_stat_set_fit(struct sci *s, enum sci_fit fit);
 const kc_num *sci_stat_value(const struct sci *s, enum sci_stat which);
+/* Why a statistic of the list is missing (NULL when it is there, when the
+ * list is empty, or when it doesn't apply: y's for x values, and the
+ * regression's a b c r R², whose reason is stat_why). */
+const char *sci_stat_why(const struct sci *s, enum sci_stat which);
 const char *sci_stat_name(enum sci_stat which);
 /* "Quadratic" and "y = a + bx + cx²". */
 const char *sci_fit_name(enum sci_fit fit);

@@ -27,13 +27,26 @@
 #include <string.h>
 
 /* Put a line at the top (the oldest falls off the end). A line the same as
- * the newest ("=" again) is not added twice. */
+ * the newest ("=" again) is not added twice: the same expression with the
+ * same value - not the same shown text, which a new number format or word
+ * size changes (audit 14: "=" again after FIX added a second line of the
+ * same calculation). True/False have no value: their shown result
+ * decides. */
 static void push(struct sci *s, const struct sci_history_entry *entry)
 {
-    if (s->history_count > 0 && s->history[0].basic == entry->basic &&
-        strcmp(s->history[0].expression, entry->expression) == 0 &&
-        strcmp(s->history[0].result, entry->result) == 0)
+    struct sci_history_entry *top = &s->history[0];
+    if (s->history_count > 0 && top->basic == entry->basic &&
+        strcmp(top->expression, entry->expression) == 0 &&
+        (entry->value[0] != '\0' ? strcmp(top->value, entry->value) == 0
+                                 : strcmp(top->result, entry->result) == 0)) {
+        /* the same line: it keeps the way it is shown now (a new number
+         * format, word size), as sci_set_show does */
+        if (strcmp(top->result, entry->result) != 0) {
+            memcpy(top->result, entry->result, sizeof top->result);
+            s->history_generation++;
+        }
         return;
+    }
     int keep = s->history_count < SCI_HISTORY_MAX ? s->history_count : SCI_HISTORY_MAX - 1;
     memmove(&s->history[1], &s->history[0], (size_t)keep * sizeof s->history[0]);
     s->history[0] = *entry;
@@ -58,6 +71,16 @@ void sci_history_push(struct sci *s)
     entry.approximate = s->approximate;
     entry.basic = false;
     push(s, &entry);
+}
+
+void sci_history_entry_name(const struct sci_history_entry *e, char *out, size_t cap)
+{
+    if (cap == 0)
+        return;
+    if (e->basic)
+        snprintf(out, cap, "%s %s", e->shown, e->result);     /* "5 + 3 =" has its = */
+    else
+        snprintf(out, cap, "%s %s %s", e->expression, e->approximate ? "~" : "=", e->result);
 }
 
 void sci_history_add_basic(struct sci *s, const char *expression, double value,

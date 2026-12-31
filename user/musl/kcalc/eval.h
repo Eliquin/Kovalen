@@ -48,6 +48,10 @@ struct kc_env {
     struct kc_math m;
     kc_num ans, x, y, mem;
     uint64_t rng[4];                    /* xoshiro256** state for Ran#      */
+    /* the step budget of the next evaluation: 0 means KC_STEPS_MAX; a
+     * caller that shares one budget among several evaluations (TABLE) sets
+     * what is left, so the whole stays within one calculation's time */
+    long steps_max;
     /* filled by an evaluation */
     long steps;
     const kc_num *bound_x;              /* X inside ∫ Σ Π d/dx lim SOLVE    */

@@ -292,8 +292,8 @@ static void paint_pick(void *user, struct gfx_surface *s, struct gfx_rect r,
     }
 }
 
-static void pick(kui_ui *ui, uint64_t key, const char *left, const char *middle,
-                 const char *right, uint32_t msg, const char *name)
+static void pick_with(kui_ui *ui, uint64_t key, const char *left, const char *middle,
+                      const char *right, uint32_t msg, const char *name, const char *tip)
 {
     if (pick_used >= PICK_ROWS)
         return;                         /* asserted by the selftest: never */
@@ -302,7 +302,14 @@ static void pick(kui_ui *ui, uint64_t key, const char *left, const char *middle,
     struct kui_painter painter = { .paint_state = paint_pick, .user = row,
                                    .version = kc_hash(kc_hash(kc_hash(0, left), middle), right) };
     kui_custom(ui, .key = key, .width = KUI_GROW, .height = KUI_FIXED(32), .painter = &painter,
-               .msg = msg, .flags = KUI_FOCUSABLE, .name = name);
+               .msg = msg, .flags = msg != 0 ? KUI_FOCUSABLE : KUI_DISABLED, .name = name,
+               .tooltip = tip);
+}
+
+static void pick(kui_ui *ui, uint64_t key, const char *left, const char *middle,
+                 const char *right, uint32_t msg, const char *name)
+{
+    pick_with(ui, key, left, middle, right, msg, name, NULL);
 }
 
 static void dialog_foot(kui_ui *ui, const char *close_label)
@@ -550,6 +557,12 @@ static struct {
     bool valid;
     char data[SCI_STAT_MAX][2 * 64 + 8];
     char values[STAT_COUNT][64];
+    /* the meaning tree's names (docs/AI.md 3.1; audit 14: the rows were
+     * all "Remove this value" and the statistics had no numbers): a row's
+     * value with what pressing it does, a statistic with its value, or a
+     * missing one with the reason */
+    char data_names[SCI_STAT_MAX][2 * 64 + 32];
+    char value_names[STAT_COUNT][64 + 200];
 } stat_texts;
 
 static void stat_format(const struct sci *s, const kc_num *v, char *out, size_t cap)
@@ -581,14 +594,28 @@ static void stat_texts_make(const struct sci *s)
         if (s->stat_has_y) {
             stat_format(s, &s->stat_y[i], y, sizeof y);
             snprintf(stat_texts.data[i], sizeof stat_texts.data[i], "%s,  %s", x, y);
+            snprintf(stat_texts.data_names[i], sizeof stat_texts.data_names[i],
+                     "Remove x = %s, y = %s", x, y);
         } else {
             snprintf(stat_texts.data[i], sizeof stat_texts.data[i], "%s", x);
+            snprintf(stat_texts.data_names[i], sizeof stat_texts.data_names[i], "Remove %s", x);
         }
     }
     for (int i = 0; i < STAT_COUNT; i++) {
         const kc_num *v = sci_stat_value(s, (enum sci_stat)i);
-        if (v != NULL)
-            stat_format(s, v, stat_texts.values[i], sizeof stat_texts.values[i]);
+        const char *why = sci_stat_why(s, (enum sci_stat)i);
+        stat_texts.values[i][0] = stat_texts.value_names[i][0] = '\0';
+        if (v != NULL) {
+            char value[sizeof stat_texts.values[i]];
+            stat_format(s, v, value, sizeof value);
+            memcpy(stat_texts.values[i], value, sizeof value);
+            snprintf(stat_texts.value_names[i], sizeof stat_texts.value_names[i], "%s = %s",
+                     sci_stat_name((enum sci_stat)i), value);
+        } else if (why != NULL) {
+            snprintf(stat_texts.values[i], sizeof stat_texts.values[i], "\xE2\x80\x94");
+            snprintf(stat_texts.value_names[i], sizeof stat_texts.value_names[i],
+                     "%s: none. %s", sci_stat_name((enum sci_stat)i), why);
+        }
     }
     stat_texts.generation = s->stat_generation;
     stat_texts.format = s->format;
@@ -636,7 +663,7 @@ static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h
             kui_scroll(ui, KUI_KEY("data-list"), .width = KUI_GROW, .height = KUI_GROW, .gap = 1) {
                 for (int i = 0; i < s->stat_count; i++)
                     pick(ui, kui_key_n("datum", (uint64_t)i), stat_texts.data[i], NULL, "\xC3\x97",
-                         MSG_STAT_REMOVE + (uint32_t)i, "Remove this value");
+                         MSG_STAT_REMOVE + (uint32_t)i, stat_texts.data_names[i]);
             }
         }
         kui_column(ui, KUI_KEY("results"), .width = KUI_GROW, .height = KUI_GROW) {
@@ -656,10 +683,15 @@ static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h
                        .gap = 1) {
                 for (int k = 0; k < STAT_COUNT; k++) {
                     enum sci_stat i = s->stat_has_y ? stat_order_pairs[k] : (enum sci_stat)k;
-                    if (sci_stat_value(s, i) == NULL)
-                        continue;
-                    pick(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name(i), NULL,
-                         stat_texts.values[i], MSG_STAT_INSERT + (uint32_t)i, sci_stat_name(i));
+                    const char *why = sci_stat_why(s, i);
+                    if (sci_stat_value(s, i) != NULL)
+                        pick(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name(i), NULL,
+                             stat_texts.values[i], MSG_STAT_INSERT + (uint32_t)i,
+                             stat_texts.value_names[i]);
+                    else if (why != NULL)
+                        /* left out with its reason, not silently (audit 14) */
+                        pick_with(ui, kui_key_n("stat", (uint64_t)i), sci_stat_name(i), NULL,
+                                  stat_texts.values[i], 0, stat_texts.value_names[i], why);
                 }
             }
         }
@@ -958,8 +990,8 @@ static void paste(struct kc_app *a)
     if (a->view == KC_VIEW_BASIC) {
         if (length <= CALC_PARSE_MAX)
             calc_paste(&a->basic.calc, text, length);
-    } else if (length > KC_TEXT_MAX || !sci_paste(&a->sci, text, length)) {
-        a->sci.message = "The clipboard doesn't hold an expression KCalculator reads.";
+    } else {
+        sci_paste(&a->sci, text, length);   /* all or nothing; says why it can't */
     }
     free(text);
 }
@@ -1039,7 +1071,6 @@ static const struct typed typed_keys[] = {
     { '0', SK_0, false }, { '1', SK_1, false }, { '2', SK_2, false }, { '3', SK_3, false },
     { '4', SK_4, false }, { '5', SK_5, false }, { '6', SK_6, false }, { '7', SK_7, false },
     { '8', SK_8, false }, { '9', SK_9, false }, { '.', SK_POINT, false },
-    { ',', SK_POINT, false },
     { '+', SK_ADD, false }, { '-', SK_SUB, false }, { '*', SK_MUL, false },
     { '/', SK_DIV, false }, { '^', SK_POW, false }, { '(', SK_OPEN, false },
     { ')', SK_CLOSE, false }, { '%', SK_OPEN, true }, { '!', SK_4, true },
@@ -1061,6 +1092,35 @@ static int sci_key_for_char(char ch, bool *shift)
     return -1;
 }
 
+/* Characters beyond ASCII that name a key: what the person sees on the
+ * keys, typed or from an input method (audit 14: everything longer than
+ * one byte was dropped without a word). */
+struct typed_utf8 { const char *text; uint8_t key; bool shift; };
+static const struct typed_utf8 typed_utf8_keys[] = {
+    { "\xC3\x97", SK_MUL, false },           /* × */
+    { "\xC3\xB7", SK_DIV, false },           /* ÷ */
+    { "\xE2\x88\x92", SK_SUB, false },       /* − */
+    { "\xCF\x80", SK_PI, false },            /* π */
+    { "\xE2\x88\x9A", SK_SQRT, false },      /* √ */
+    { "\xC2\xB2", SK_SQUARE, false },        /* ² */
+    { "\xC2\xB3", SK_SQUARE, true },         /* ³ */
+};
+
+static int sci_key_for_utf8(const char *text, size_t len, bool *shift)
+{
+    for (size_t i = 0; i < sizeof typed_utf8_keys / sizeof typed_utf8_keys[0]; i++)
+        if (strlen(typed_utf8_keys[i].text) == len &&
+            memcmp(typed_utf8_keys[i].text, text, len) == 0) {
+            *shift = typed_utf8_keys[i].shift;
+            return typed_utf8_keys[i].key;
+        }
+    return -1;
+}
+
+/* Keys that aren't a key of the face: Home, End and the angle unit (F3
+ * degrees, F4 radians, F5 gradians, as Windows' Calculator). */
+enum { TYPED_HOME = -2, TYPED_END = -3, TYPED_DEG = -4, TYPED_RAD = -5, TYPED_GRAD = -6 };
+
 static int sci_key_for_key(int64_t key, int64_t mods)
 {
     if (mods != 0)
@@ -1072,10 +1132,31 @@ static int sci_key_for_key(int64_t key, int64_t mods)
     case KUI_KEY_BACKSPACE: return SK_BACK;
     case KUI_KEY_LEFT:      return SK_LEFT;
     case KUI_KEY_RIGHT:     return SK_RIGHT;
+    case KUI_KEY_HOME:      return TYPED_HOME;
+    case KUI_KEY_END:       return TYPED_END;
     case KUI_KEY_F2:        return SK_SHIFT;
+    case KUI_KEY_F3:        return TYPED_DEG;
+    case KUI_KEY_F4:        return TYPED_RAD;
+    case KUI_KEY_F5:        return TYPED_GRAD;
     case KUI_KEY_F9:        return SK_NEG;
     default:                return -1;
     }
+}
+
+/* Typed text no key takes: said, not dropped (a space is let pass). */
+static void no_key_for(struct kc_app *a, const char *text, size_t len)
+{
+    if (len == 1 && text[0] == ' ')
+        return;
+    char shown[32];
+    size_t n = len < sizeof shown - 1 ? len : sizeof shown - 1;
+    /* only printable text goes on screen (control bytes as ?) */
+    for (size_t i = 0; i < n; i++)
+        shown[i] = (unsigned char)text[i] < 0x20 || text[i] == 0x7F ? '?' : text[i];
+    shown[n] = '\0';
+    snprintf(a->typed_note, sizeof a->typed_note,
+             "KCalculator has no key for \xE2\x80\x9C%s\xE2\x80\x9D.", shown);
+    a->sci.message = a->typed_note;
 }
 
 static void typed(kui_app *app, struct kc_app *a, const struct kui_msg *m)
@@ -1094,14 +1175,68 @@ static void typed(kui_app *app, struct kc_app *a, const struct kui_msg *m)
     }
     int key = -1;
     bool shift = false;
-    if (m->what == KUI_WHAT_KEY)
+    if (m->what == KUI_WHAT_KEY) {
         key = sci_key_for_key(m->value, m->last);
-    else if (m->what == KUI_WHAT_TEXT && m->text_len == 1)
-        key = sci_key_for_char(m->text[0], &shift);
-    if (key < 0)
+        switch (key) {
+        case TYPED_HOME: case TYPED_END:
+            sci_cursor_to(&a->sci, key == TYPED_END);
+            return;
+        case TYPED_DEG: case TYPED_RAD: case TYPED_GRAD:
+            sci_set_angle(&a->sci, key == TYPED_DEG ? KC_DEG : key == TYPED_RAD ? KC_RAD
+                                                                                : KC_GRAD);
+            kc_prefs_save(a);
+            return;
+        default:
+            break;
+        }
+        if (key < 0)
+            return;
+        if (key == SK_SHIFT) {
+            /* the keyboard's SHIFT: for the next typed key */
+            sci_key(a, SK_SHIFT, kui_child_id(0, kui_key("kui-root")));
+            a->shift_typed = a->sci.shift;
+            flash(app, a, MSG_SCI_TYPED + key);
+            return;
+        }
+        a->sci.shift = a->sci.shift && a->shift_typed;     /* as for characters */
+        a->shift_typed = false;
+    } else if (m->what == KUI_WHAT_TEXT && m->text != NULL && m->text_len > 0) {
+        /* one character at a time: an input method can give several at
+         * once. A character no key takes stops there and is said. */
+        size_t at = 0;
+        while (at < m->text_len) {
+            unsigned char lead = (unsigned char)m->text[at];
+            size_t n = lead < 0x80 ? 1 : lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+            if (n > m->text_len - at)
+                n = m->text_len - at;
+            const char *ch = m->text + at;
+            at += n;
+            if (n == 1 && ch[0] == ',') {
+                /* the argument separator of log(b, x), gcd, nCr, Σ - as
+                 * Paste reads ',' (audit 14: it typed a decimal point) */
+                struct kc_token comma = { T_COMMA, 0 };
+                a->sci.shift = a->shift_typed = false;
+                sci_insert(&a->sci, &comma, 1);
+                continue;
+            }
+            key = n == 1 ? sci_key_for_char(ch[0], &shift) : sci_key_for_utf8(ch, n, &shift);
+            if (key < 0) {
+                no_key_for(a, ch, n);
+                return;
+            }
+            /* a typed character means itself (or its own second meaning,
+             * '%' '!' 'y'); SHIFT lit on the screen doesn't change it
+             * (audit 14: "7" toggled CPLX) - only the keyboard's SHIFT
+             * (F2) does */
+            a->sci.shift = shift || (a->sci.shift && a->shift_typed);
+            a->shift_typed = false;
+            sci_key(a, (enum sci_key)key, kui_child_id(0, kui_key("kui-root")));
+            flash(app, a, MSG_SCI_TYPED + key);
+        }
         return;
-    if (shift)
-        a->sci.shift = true;
+    } else {
+        return;
+    }
     sci_key(a, (enum sci_key)key, kui_child_id(0, kui_key("kui-root")));
     flash(app, a, MSG_SCI_TYPED + key);
 }
@@ -1225,6 +1360,7 @@ static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m)
         return;
     }
     if (msg >= MSG_SCI_KEY && msg < MSG_SCI_KEY + SK_COUNT) {
+        a->shift_typed = false;         /* a SHIFT pressed on the face */
         sci_key(a, (enum sci_key)(msg - MSG_SCI_KEY), m->element);
         if (msg - MSG_SCI_KEY == SK_MR || msg - MSG_SCI_KEY == SK_STO)
             kc_prefs_save(a);           /* M changed */
@@ -1248,9 +1384,10 @@ static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m)
             struct kc_view_opts o = { { KC_NORM, KC_DIGITS_MAX, false }, KC_SHOW_DECIMAL, 10, 64,
                                       a->sci.env.m.angle };
             const char *why = NULL;
-            if (!kc_format_num(v, &o, true, text, sizeof text, &why) ||
-                !sci_paste(&a->sci, text, strlen(text)))
+            if (!kc_format_num(v, &o, true, text, sizeof text, &why))
                 a->sci.message = "This value can't be inserted.";
+            else
+                sci_paste(&a->sci, text, strlen(text));     /* says why when it can't */
             a->layer = L_NONE;
             a->stat_fit_open = false;
         }
@@ -1261,8 +1398,7 @@ static void update(kui_app *app, struct kc_app *a, const struct kui_msg *m)
         const struct sci_table *t = &a->sci.table;
         if (i < t->count && !t->rows[i].error) {
             const char *text = t->rows[i].fx_plain;
-            if (!sci_paste(&a->sci, text, strlen(text)))
-                a->sci.message = "This value can't be inserted.";
+            sci_paste(&a->sci, text, strlen(text));         /* says why when it can't */
             a->layer = L_NONE;
         }
         return;

@@ -27,7 +27,9 @@
  * (two passes): at 256 bits nothing cancels that a person can type, so
  * data far from zero (1E9 + small spreads) keep their digits. Every sum
  * and product is kcmath's, so a value that leaves the range (|x| ≥
- * 1E10000) refuses that statistic with the reason, never a wrong number.
+ * 1E10000) refuses that statistic with the reason (sci_stat_why), never a
+ * wrong number, and only that one: each statistic is worked out on its
+ * own (stat_update).
  *
  * COST. The statistics are worked out once after each change of the data
  * or of the regression (stat_update) and kept: the dialog draws what is
@@ -36,34 +38,14 @@
 #include "sci.h"
 #include <string.h>
 
-/* The temporaries one update needs. */
-enum {
-    V_SUM_X, V_SUM_Y, V_SUM_X2, V_SUM_Y2, V_SUM_XY, V_MEAN_X, V_MEAN_Y, V_SSX, V_SSY,
-    V_N, V_N1, V_T, V_U, V_W, V_MIN, V_MAX,
-    V_COUNT
-};
-
-struct work {
-    kc_num v[V_COUNT];
-};
-
-static void work_init(struct work *w)
-{
-    for (int i = 0; i < V_COUNT; i++)
-        kc_num_init(&w->v[i]);
-}
-
-static void work_free(struct work *w)
-{
-    for (int i = 0; i < V_COUNT; i++)
-        kc_num_free(&w->v[i]);
-}
-
-/* Keep a statistic: copy it into the table and mark it there. */
+/* Keep a statistic: copy it into the table and mark it there; a copy
+ * that can't be made (no memory) leaves the statistic out with why. */
 static void keep(struct sci *s, enum sci_stat which, const kc_num *v)
 {
     if (kc_copy(&s->stat_value[which], v) == KC_OK)
         s->stat_have |= 1u << which;
+    else
+        s->stat_value_why[which] = kc_err_title(KC_E_MEMORY);
 }
 
 #define TRY(call) do { if ((e = (call)) != KC_OK) goto out; } while (0)
@@ -273,89 +255,210 @@ out:
 
 /* ------------------------------------------------------- the update -- */
 
+/* EACH STATISTIC ON ITS OWN (audit 14, M5): one that leaves the range
+ * (Σx² of 1E5001 is 1E10002) is left out with its own reason, and every
+ * other is still worked out - the mean and the deviations never need Σx²,
+ * and neither ever leaves the range when the data don't (|mean| and σ are
+ * at most the largest |value|), so they are always given. */
+
+enum term { TERM_X, TERM_X2, TERM_Y, TERM_Y2, TERM_XY };
+
+/* Σ of one term over the data into sum (t: a temporary). */
+static enum kc_err sum_of(const struct sci *s, struct kc_math *m, enum term term, kc_num *sum,
+                          kc_num *t)
+{
+    kc_zero(sum);
+    enum kc_err e = KC_OK;
+    for (int i = 0; i < s->stat_count && e == KC_OK; i++) {
+        const kc_num *x = &s->stat_x[i], *y = &s->stat_y[i];
+        switch (term) {
+        case TERM_X:  e = kc_add(m, sum, sum, x); continue;
+        case TERM_Y:  e = kc_add(m, sum, sum, y); continue;
+        case TERM_X2: e = kc_mul(m, t, x, x); break;
+        case TERM_Y2: e = kc_mul(m, t, y, y); break;
+        case TERM_XY: e = kc_mul(m, t, x, y); break;
+        }
+        if (e == KC_OK)
+            e = kc_add(m, sum, sum, t);
+    }
+    return e;
+}
+
+/* One Σ statistic kept, or left out with why. */
+static void keep_sum(struct sci *s, struct kc_math *m, enum sci_stat which, enum term term,
+                     kc_num *sum, kc_num *t)
+{
+    m->why = NULL;
+    enum kc_err e = sum_of(s, m, term, sum, t);
+    if (e == KC_OK)
+        keep(s, which, sum);
+    else
+        s->stat_value_why[which] = m->why != NULL ? m->why : kc_err_title(e);
+}
+
+/* The mean of x (or y): Σ / n, or, when Σ leaves the range, Σ (v / n),
+ * whose every part and whole stay inside it. */
+static enum kc_err mean_of(const struct sci *s, struct kc_math *m, bool y, const kc_num *n,
+                           kc_num *mean, kc_num *t)
+{
+    const kc_num *v = y ? s->stat_y : s->stat_x;
+    enum kc_err e = sum_of(s, m, y ? TERM_Y : TERM_X, mean, t);
+    if (e == KC_OK)
+        return kc_div(m, mean, mean, n);
+    if (e == KC_E_MEMORY)
+        return e;
+    kc_zero(mean);
+    e = KC_OK;
+    for (int i = 0; i < s->stat_count && e == KC_OK; i++) {
+        e = kc_div(m, t, &v[i], n);
+        if (e == KC_OK)
+            e = kc_add(m, mean, mean, t);
+    }
+    return e;
+}
+
+/* √(Σ (v − mean)² / d): σ with d = n, s with d = n − 1. When the squares
+ * leave the range the values are first scaled by the largest |v| (S):
+ * then every deviation is at most 2 and the answer, S·√(Σ (v/S − mean/S)²
+ * / d), at most S. w: three temporaries. */
+static enum kc_err deviation(const struct sci *s, struct kc_math *m, bool y, const kc_num *mean,
+                             const kc_num *d, kc_num *out, kc_num *w)
+{
+    const kc_num *v = y ? s->stat_y : s->stat_x;
+    kc_num *ss = &w[0], *u = &w[1], *scale = &w[2];
+    enum kc_err e = KC_OK;
+    bool scaled = false;
+    for (int pass = 0; pass < 2; pass++) {
+        kc_zero(ss);
+        e = KC_OK;
+        if (scaled) {
+            /* S = max |v| (never 0 here: all-zero data have SS = 0) */
+            kc_zero(scale);
+            for (int i = 0; i < s->stat_count && e == KC_OK; i++) {
+                int c = 0;
+                e = kc_abs(m, u, &v[i]);
+                if (e == KC_OK)
+                    e = kc_compare(m, u, scale, &c);
+                if (e == KC_OK && c > 0)
+                    e = kc_copy(scale, u);
+            }
+            if (e == KC_OK && kc_is_zero(scale)) {
+                kc_zero(out);
+                return KC_OK;
+            }
+        }
+        kc_num mu;                      /* the mean as the values are: scaled */
+        kc_num_init(&mu);
+        if (e == KC_OK)
+            e = scaled ? kc_div(m, &mu, mean, scale) : kc_copy(&mu, mean);
+        for (int i = 0; i < s->stat_count && e == KC_OK; i++) {
+            e = scaled ? kc_div(m, u, &v[i], scale) : kc_copy(u, &v[i]);
+            if (e == KC_OK)
+                e = kc_sub(m, u, u, &mu);
+            if (e == KC_OK)
+                e = kc_mul(m, u, u, u);
+            if (e == KC_OK)
+                e = kc_add(m, ss, ss, u);
+        }
+        kc_num_free(&mu);
+        if (e == KC_OK)
+            e = kc_div(m, ss, ss, d);
+        if (e == KC_OK)
+            e = kc_sqrt(m, out, ss);
+        if (e == KC_OK && scaled)
+            e = kc_mul(m, out, out, scale);
+        if (e != KC_OK && e != KC_E_MEMORY && !scaled) {
+            scaled = true;              /* the squares left the range */
+            continue;
+        }
+        break;
+    }
+    return e;
+}
+
 /* Work every statistic out again and keep it (after any change). */
 static void stat_update(struct sci *s)
 {
     s->stat_have = 0;
     s->stat_why = NULL;
+    for (int i = 0; i < STAT_COUNT; i++)
+        s->stat_value_why[i] = NULL;
     s->stat_generation++;
     struct kc_math m = s->env.m;
     m.complex_ok = false;
     m.why = NULL;
-    struct work w;
-    work_init(&w);
-    kc_num *v = w.v;
+    enum { N, N1, SUM, T, MEAN, DEV, W0, W1, W2, CNT };
+    kc_num v[CNT];
+    for (int i = 0; i < CNT; i++)
+        kc_num_init(&v[i]);
     enum kc_err e = KC_OK;
     int n = s->stat_count;
-    TRY(kc_set_si(&v[V_N], n));
-    keep(s, STAT_N, &v[V_N]);
+    if (kc_set_si(&v[N], n) != KC_OK) {
+        s->stat_value_why[STAT_N] = kc_err_title(KC_E_MEMORY);
+        goto out;
+    }
+    keep(s, STAT_N, &v[N]);
     if (n == 0)
         goto out;
-    for (int i = 0; i < n; i++) {
-        const kc_num *x = &s->stat_x[i], *y = &s->stat_y[i];
-        TRY(kc_add(&m, &v[V_SUM_X], &v[V_SUM_X], x));
-        TRY(kc_mul(&m, &v[V_T], x, x));
-        TRY(kc_add(&m, &v[V_SUM_X2], &v[V_SUM_X2], &v[V_T]));
-        int c = 0;
-        if (i == 0 || (kc_compare(&m, x, &v[V_MIN], &c) == KC_OK && c < 0))
-            TRY(kc_copy(&v[V_MIN], x));
-        if (i == 0 || (kc_compare(&m, x, &v[V_MAX], &c) == KC_OK && c > 0))
-            TRY(kc_copy(&v[V_MAX], x));
-        if (s->stat_has_y) {
-            TRY(kc_add(&m, &v[V_SUM_Y], &v[V_SUM_Y], y));
-            TRY(kc_mul(&m, &v[V_T], y, y));
-            TRY(kc_add(&m, &v[V_SUM_Y2], &v[V_SUM_Y2], &v[V_T]));
-            TRY(kc_mul(&m, &v[V_T], x, y));
-            TRY(kc_add(&m, &v[V_SUM_XY], &v[V_SUM_XY], &v[V_T]));
+    keep_sum(s, &m, STAT_SUM_X, TERM_X, &v[SUM], &v[T]);
+    keep_sum(s, &m, STAT_SUM_X2, TERM_X2, &v[SUM], &v[T]);
+    /* min and max: comparisons and copies, nothing that leaves the range */
+    {
+        int lo = 0, hi = 0;
+        for (int i = 1; i < n; i++) {
+            int c = 0;
+            if (kc_compare(&m, &s->stat_x[i], &s->stat_x[lo], &c) == KC_OK && c < 0)
+                lo = i;
+            if (kc_compare(&m, &s->stat_x[i], &s->stat_x[hi], &c) == KC_OK && c > 0)
+                hi = i;
         }
+        keep(s, STAT_MIN_X, &s->stat_x[lo]);
+        keep(s, STAT_MAX_X, &s->stat_x[hi]);
     }
-    keep(s, STAT_SUM_X, &v[V_SUM_X]);
-    keep(s, STAT_SUM_X2, &v[V_SUM_X2]);
-    keep(s, STAT_MIN_X, &v[V_MIN]);
-    keep(s, STAT_MAX_X, &v[V_MAX]);
-    TRY(kc_div(&m, &v[V_MEAN_X], &v[V_SUM_X], &v[V_N]));
-    keep(s, STAT_MEAN_X, &v[V_MEAN_X]);
-    if (s->stat_has_y) {
-        keep(s, STAT_SUM_Y, &v[V_SUM_Y]);
-        keep(s, STAT_SUM_Y2, &v[V_SUM_Y2]);
-        keep(s, STAT_SUM_XY, &v[V_SUM_XY]);
-        TRY(kc_div(&m, &v[V_MEAN_Y], &v[V_SUM_Y], &v[V_N]));
-        keep(s, STAT_MEAN_Y, &v[V_MEAN_Y]);
-    }
-    /* the second pass: squared deviations from the means */
-    for (int i = 0; i < n; i++) {
-        TRY(kc_sub(&m, &v[V_U], &s->stat_x[i], &v[V_MEAN_X]));
-        TRY(kc_mul(&m, &v[V_U], &v[V_U], &v[V_U]));
-        TRY(kc_add(&m, &v[V_SSX], &v[V_SSX], &v[V_U]));
-        if (s->stat_has_y) {
-            TRY(kc_sub(&m, &v[V_U], &s->stat_y[i], &v[V_MEAN_Y]));
-            TRY(kc_mul(&m, &v[V_U], &v[V_U], &v[V_U]));
-            TRY(kc_add(&m, &v[V_SSY], &v[V_SSY], &v[V_U]));
+    bool have_n1 = n >= 2 && kc_set_si(&v[N1], n - 1) == KC_OK;
+    for (int axis = 0; axis < (s->stat_has_y ? 2 : 1); axis++) {
+        bool y = axis == 1;
+        enum sci_stat mean_s = y ? STAT_MEAN_Y : STAT_MEAN_X;
+        enum sci_stat sigma_s = y ? STAT_SIGMA_Y : STAT_SIGMA_X;
+        enum sci_stat sample_s = y ? STAT_SY : STAT_SX;
+        if (y) {
+            keep_sum(s, &m, STAT_SUM_Y, TERM_Y, &v[SUM], &v[T]);
+            keep_sum(s, &m, STAT_SUM_Y2, TERM_Y2, &v[SUM], &v[T]);
+            keep_sum(s, &m, STAT_SUM_XY, TERM_XY, &v[SUM], &v[T]);
         }
-    }
-    /* σ = √(SS / n), s = √(SS / (n − 1)) */
-    TRY(kc_div(&m, &v[V_W], &v[V_SSX], &v[V_N]));
-    TRY(kc_sqrt(&m, &v[V_W], &v[V_W]));
-    keep(s, STAT_SIGMA_X, &v[V_W]);
-    if (s->stat_has_y) {
-        TRY(kc_div(&m, &v[V_W], &v[V_SSY], &v[V_N]));
-        TRY(kc_sqrt(&m, &v[V_W], &v[V_W]));
-        keep(s, STAT_SIGMA_Y, &v[V_W]);
-    }
-    if (n >= 2) {
-        TRY(kc_set_si(&v[V_N1], n - 1));
-        TRY(kc_div(&m, &v[V_W], &v[V_SSX], &v[V_N1]));
-        TRY(kc_sqrt(&m, &v[V_W], &v[V_W]));
-        keep(s, STAT_SX, &v[V_W]);
-        if (s->stat_has_y) {
-            TRY(kc_div(&m, &v[V_W], &v[V_SSY], &v[V_N1]));
-            TRY(kc_sqrt(&m, &v[V_W], &v[V_W]));
-            keep(s, STAT_SY, &v[V_W]);
+        m.why = NULL;
+        e = mean_of(s, &m, y, &v[N], &v[MEAN], &v[T]);
+        if (e != KC_OK) {
+            const char *why = m.why != NULL ? m.why : kc_err_title(e);
+            s->stat_value_why[mean_s] = s->stat_value_why[sigma_s] = why;
+            s->stat_value_why[sample_s] = why;
+            continue;
         }
+        keep(s, mean_s, &v[MEAN]);
+        /* σ = √(SS / n), s = √(SS / (n − 1)) */
+        m.why = NULL;
+        e = deviation(s, &m, y, &v[MEAN], &v[N], &v[DEV], &v[W0]);
+        if (e == KC_OK)
+            keep(s, sigma_s, &v[DEV]);
+        else
+            s->stat_value_why[sigma_s] = m.why != NULL ? m.why : kc_err_title(e);
+        if (n < 2 || !have_n1) {
+            s->stat_value_why[sample_s] = n >= 2 ? kc_err_title(KC_E_MEMORY)
+                                        : y ? "sy needs at least two values."
+                                            : "sx needs at least two values.";
+            continue;
+        }
+        m.why = NULL;
+        e = deviation(s, &m, y, &v[MEAN], &v[N1], &v[DEV], &v[W0]);
+        if (e == KC_OK)
+            keep(s, sample_s, &v[DEV]);
+        else
+            s->stat_value_why[sample_s] = m.why != NULL ? m.why : kc_err_title(e);
     }
+    e = KC_OK;
     if (!s->stat_has_y)
         goto out;
-    /* the regression */
+    /* the regression, on its own sums (fit_line, fit_quadratic) */
     s->stat_why = domain_problem(s, s->stat_fit);
     if (s->stat_why != NULL)
         goto out;
@@ -363,11 +466,13 @@ static void stat_update(struct sci *s)
         s->stat_why = "A regression needs at least two points.";
         goto out;
     }
+    m.why = NULL;
     e = s->stat_fit == FIT_QUADRATIC ? fit_quadratic(s, &m) : fit_line(s, &m, s->stat_fit);
-out:
-    if (e != KC_OK && s->stat_has_y && s->stat_why == NULL)
+    if (e != KC_OK && s->stat_why == NULL)
         s->stat_why = m.why != NULL ? m.why : kc_err_title(e);
-    work_free(&w);
+out:
+    for (int i = 0; i < CNT; i++)
+        kc_num_free(&v[i]);
 }
 
 /* ----------------------------------------------------------- the list -- */
@@ -473,6 +578,13 @@ const kc_num *sci_stat_value(const struct sci *s, enum sci_stat which)
     if ((unsigned)which >= STAT_COUNT || !(s->stat_have & (1u << which)))
         return NULL;
     return &s->stat_value[which];
+}
+
+const char *sci_stat_why(const struct sci *s, enum sci_stat which)
+{
+    if ((unsigned)which >= STAT_COUNT || (s->stat_have & (1u << which)))
+        return NULL;
+    return s->stat_value_why[which];
 }
 
 const char *sci_stat_name(enum sci_stat which)

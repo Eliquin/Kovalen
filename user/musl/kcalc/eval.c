@@ -1022,6 +1022,22 @@ static enum kc_err eval_binary(struct run *r, const struct node *nd, kc_num *out
 
 static enum kc_err eval_node_once(struct run *r, int n, kc_num *out);
 
+/* The step budget of this evaluation (kc_env.steps_max) and its refusal:
+ * the whole budget, or the part of a shared one (TABLE) that was left. */
+static long steps_limit(const struct kc_env *env)
+{
+    return env->steps_max > 0 && env->steps_max < KC_STEPS_MAX ? env->steps_max : KC_STEPS_MAX;
+}
+
+static const char *too_long(const struct kc_env *env)
+{
+    return steps_limit(env) < KC_STEPS_MAX
+               ? "The steps left for this work ran out: try a smaller range or a simpler "
+                 "function."
+               : "The calculation needs too many steps (more than 400 000): try a smaller "
+                 "range or a simpler function.";
+}
+
 /* One node, then the work its costly functions did is charged to the
  * step budget (KC_WORK_PER_STEP), so a cheap-looking expression can't
  * hide minutes of work under its node count. */
@@ -1032,9 +1048,8 @@ static enum kc_err eval_node(struct run *r, int n, kc_num *out)
     if (m->work >= KC_WORK_PER_STEP) {
         r->env->steps += m->work / KC_WORK_PER_STEP;
         m->work %= KC_WORK_PER_STEP;
-        if (e == KC_OK && r->env->steps > KC_STEPS_MAX)
-            e = refuse(r, KC_E_TIME, "The calculation needs too many steps (more than "
-                                     "400 000): try a smaller range or a simpler function.");
+        if (e == KC_OK && r->env->steps > steps_limit(r->env))
+            e = refuse(r, KC_E_TIME, too_long(r->env));
     }
     return e;
 }
@@ -1043,9 +1058,8 @@ static enum kc_err eval_node_once(struct run *r, int n, kc_num *out)
 {
     if (n < 0 || n >= r->p->count)
         return refuse(r, KC_E_SYNTAX, "Something is missing.");
-    if (++r->env->steps > KC_STEPS_MAX)
-        return refuse(r, KC_E_TIME, "The calculation needs too many steps (more than "
-                                    "400 000): try a smaller range or a simpler function.");
+    if (++r->env->steps > steps_limit(r->env))
+        return refuse(r, KC_E_TIME, too_long(r->env));
     const struct node *nd = &r->p->nodes[n];
     switch (nd->op) {
     case N_LIT:
@@ -1111,6 +1125,11 @@ static struct kc_result run_expr(struct kc_env *env, const struct kc_expr *e, co
     struct run r = { &p, env, &res };
     res.err = eval_node(&r, root, value);
     env->bound_x = saved;
+    /* the result rule once more on the whole value: a variable (M, X, Y,
+     * Ans) is copied as it is, so one that came from outside the
+     * arithmetic can't hand back a value beyond the range (kcmath.h) */
+    if (res.err == KC_OK)
+        res.err = kc_normalize(&env->m, value);
     if (res.err != KC_OK) {
         res.why = env->m.why != NULL ? env->m.why : kc_err_title(res.err);
     } else {

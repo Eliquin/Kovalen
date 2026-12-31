@@ -16,9 +16,14 @@
  *     a quotient within the cancellation rule of a whole number is that
  *     number);
  *   - a step of 0, or one that goes away from the end, makes no table;
- *   - every row has the evaluator's own step budget, and the whole table
- *     at most SCI_TABLE_STEPS: a slow f(X) (an integral per row) stops the
- *     table where the budget ran out, with the rows done and the reason.
+ *   - the whole table shares ONE calculation's step budget
+ *     (SCI_TABLE_STEPS = KC_STEPS_MAX): each row is evaluated with what
+ *     is left (kc_env.steps_max), so a slow f(X) (an integral per row)
+ *     stops the table where the budget ran out, with the rows done and the
+ *     reason, and the window is never held longer than one "=" can hold it
+ *     (audit 14, R4-L8: before, the check came between rows and a table
+ *     could take about three calculations' time). Evaluation runs on the
+ *     window's thread; a cancellable worker is PLAN.md K1262.
  * A row whose f(X) is refused (log of a negative X) shows the refusal's
  * title in its place; the rest of the table goes on.
  *
@@ -29,8 +34,8 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The whole table's work: twice one calculation's. */
-#define SCI_TABLE_STEPS (2L * KC_STEPS_MAX)
+/* The whole table's work: one calculation's. */
+#define SCI_TABLE_STEPS ((long)KC_STEPS_MAX)
 
 /* A value of start, end or step from its text. */
 static bool read_bound(struct sci *s, const char *what, const char *text, kc_num *out)
@@ -122,6 +127,7 @@ bool sci_table_make(struct sci *s)
     t->why = NULL;
     t->why_text[0] = '\0';
     t->approximate = false;
+    t->steps = 0;
     t->generation++;
     enum { START, END, STEP, Q, R, X, V, CNT };
     kc_num n[CNT];
@@ -179,10 +185,9 @@ bool sci_table_make(struct sci *s)
         goto out;
     }
     rows = (int)steps + 1;
-    long work = 0;
     for (int i = 0; i < rows; i++) {
         struct sci_table_row *row = &t->rows[i];
-        if (work > SCI_TABLE_STEPS) {
+        if (t->steps >= SCI_TABLE_STEPS) {
             snprintf(t->why_text, sizeof t->why_text,
                      "The table stopped after %d rows: f(X) takes too long to work out.", i);
             break;
@@ -202,8 +207,19 @@ bool sci_table_make(struct sci *s)
         }
         cell(s, &n[X], false, row->x, sizeof row->x);
         cell(s, &n[X], true, row->x_plain, sizeof row->x_plain);
+        s->env.steps_max = SCI_TABLE_STEPS - t->steps;      /* what is left */
         struct kc_result r = kc_evaluate_at(&s->env, &t->func, &n[X], &n[V]);
-        work += s->env.steps;
+        s->env.steps_max = 0;
+        t->steps += s->env.steps;       /* what it really took (a refused row
+                                           ends a step or so past its part) */
+        if (r.err == KC_E_TIME) {
+            /* the shared budget ran out inside this row: the table stops
+             * here, the rows done kept (a row's own refusal is another
+             * error and the table goes on) */
+            snprintf(t->why_text, sizeof t->why_text,
+                     "The table stopped after %d rows: f(X) takes too long to work out.", i);
+            break;
+        }
         row->approximate = r.approximate;
         row->error = r.err != KC_OK;
         if (row->error) {
