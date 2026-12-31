@@ -1,10 +1,11 @@
 /*
  * storage.h - putting filesystems on disks where programs can find them.
  *
- * At boot, every FAT32, NTFS or exFAT volume found (a partition, or a whole disk without
- * a partition table) is mounted: the first at /disk, the next at /disk1,
- * /disk2, ... The shell's mount/umount/format commands use the same
- * functions.
+ * At boot, the system disk is mounted at /disk - only a FAT32 volume on
+ * the disk Kovalen proved it started from (storage.c, "THE SYSTEM DISK").
+ * Every other FAT32, NTFS, exFAT or ext4 volume found (a partition, or a
+ * whole disk without a partition table) is mounted at /disk1, /disk2, ...
+ * The shell's mount/umount/format commands use the same functions.
  */
 #ifndef FS_STORAGE_H
 #define FS_STORAGE_H
@@ -17,7 +18,8 @@ struct block_device;
 
 /*
  * Who mounts what (docs/SERVICES.md section 15). The boot mounts only the
- * system disk - the first writable FAT32 volume, at /disk - before it
+ * system disk - a writable FAT32 volume the system disk rule allows, at
+ * /disk - before it
  * knows whether process 1 will run. Then either:
  *   storage_service_mode  process 1 runs: the disk service (diskk)
  *                         mounts the rest, and what is plugged in later
@@ -28,6 +30,22 @@ struct block_device;
  * storage_fallback_mode switches to the second without mounting (tests).
  */
 void storage_mount_system_disk(void);
+
+/* The system disk's place. Only storage_mount_system_disk mounts there by
+ * itself; every other volume gets /disk1, /disk2, ... */
+#define SYSTEM_DISK_PATH "/disk"
+
+/* May the volume on `dev` hold the system disk (be mounted at /disk, hold
+ * the security store, the accounts, /config and /home)? Only a volume on
+ * the disk Kovalen proved it started from (storage.c, "THE SYSTEM DISK").
+ * If not, *why (may be NULL) says why, for people. */
+bool storage_system_disk_allowed(const struct block_device *dev, const char **why);
+/* The same, and the first volume allowed is pinned for the rest of the
+ * boot (storage.c, "THE PIN"): what mounts at /disk and the homes ask. */
+bool storage_system_disk_take(const struct block_device *dev, const char **why);
+/* Tests only: begin - the pin and the boot's twin mark are put aside
+ * (cleared); end - put back. */
+void storage_test_identity(bool begin);
 void storage_service_mode(void);
 void storage_automount(void);
 void storage_fallback_mode(void);
@@ -45,7 +63,9 @@ int  storage_mount_service(const char *device, uint64_t plug, const char *place,
 bool storage_place_allowed(const char *place);
 
 /* Mount the volume on `dev` at `path` (made if missing; NULL: the
- * next free /disk, /disk1, ...). The chosen path is copied to path_out
+ * next free /disk1, /disk2, ... - or /disk, if it is free and the volume a
+ * writable FAT32 one the system disk rule allows: the boot stick that came
+ * late; /disk only for a volume the rule allows, else -EPERM). The chosen path is copied to path_out
  * (FILE_PATH_MAX bytes) if not NULL. */
 int  storage_mount(struct block_device *dev, const char *path, char *path_out);
 

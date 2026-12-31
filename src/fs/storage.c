@@ -16,11 +16,14 @@
 #include "session/vault.h"
 #include "block/crypt.h"
 #include "block/block.h"
+#include "block/bootdisk.h"
 #include "lib/string.h"
 #include "lib/errno.h"
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/klog.h"
+#include "test/ktest.h"
+#include "lib/panic.h"
 #include "mm/kheap.h"
 #include "sync/mutex.h"
 #include "abi/volume.h"
@@ -46,14 +49,171 @@ int storage_mount_point(const struct block_device *dev, char *path_out)
     return -ENOENT;
 }
 
-/* "/disk", "/disk1", "/disk2", ...: the first that isn't used. */
+/*
+ * THE SYSTEM DISK. /disk holds the security store, the accounts, /config
+ * and /home (session/homes.c): whatever is mounted there is trusted with
+ * the system. So /disk is never "the first free name", and the volume
+ * there is never "the first writable FAT32 one found": a stick that
+ * enumerates before the boot stick (or one an attacker plugs in) would
+ * take its place, and with usbdisk=rw receive the system's files. Which
+ * disk may hold it follows from what the bootloader says Kovalen started
+ * from (block/bootdisk.h, bootdisk_origin):
+ *
+ *   a disk     known by its MBR id or GPT GUID: only that disk (marked by
+ *              bootdisk.c, boot_end), and only while no other disk looks
+ *              like it too (two sticks from one ISO: neither)
+ *   a CD/DVD   the medium itself can't be written: only a disk inside the
+ *              computer (SATA, NVMe; RAM disks, which only tests make) -
+ *              never a USB disk, never a stacked device (crypt)
+ *   network, or not said: none at all. Kovalen can't tell, so it
+ *              doesn't guess; the accounts stay in memory, and it says so
+ *
+ * Every other volume gets /disk1, /disk2, ... (next_free_path), however
+ * early it turns up. The same rule decides a system disk that comes later
+ * (homes.c's find_disk) and a mount at /disk by hand (mount_at).
+ */
+/*
+ * THE PIN (K1410 review M1). The first volume taken for the system disk in
+ * a boot - mounted at /disk, or chosen by the homes - is remembered by
+ * what a pulled and re-inserted stick keeps: the disk's size and model,
+ * the volume's place and size on it, and its file system's serial number.
+ * From then on only a volume that matches is the system disk this boot: a
+ * stick swapped in for it (or a second SATA disk plugged in later, review
+ * L3) is not, whatever id it carries. A clone made with the real stick in
+ * hand matches - nothing short of a secret on the stick could tell them
+ * apart (K1411).
+ */
+struct system_pin {
+    bool set;
+    uint64_t disk_sectors, start, sectors;
+    uint32_t serial;
+    char model[BLOCK_MODEL_MAX];
+};
+static struct mutex pin_lock = MUTEX_INIT(pin_lock, "system disk pin");  /* a leaf */
+static struct system_pin pin;                                            /* pin_lock */
+
+/* What the pin compares, read from `dev`: false when it can't be read. */
+static bool identity_of(const struct block_device *dev, struct system_pin *out)
+{
+    const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    memset(out, 0, sizeof *out);
+    uint8_t *boot = kmalloc(512);
+    bool ok = boot != NULL && block_read((struct block_device *)dev, 0, 1, boot) == 0;
+    if (ok)
+        memcpy(&out->serial, boot + 0x43, 4);   /* FAT32's (only FAT32 is pinned) */
+    kfree(boot);
+    out->set = ok;
+    out->disk_sectors = disk->sectors;
+    out->start = dev->parent != NULL ? dev->start : 0;
+    out->sectors = dev->sectors;
+    strlcpy(out->model, disk->model, sizeof out->model);
+    return ok;
+}
+
+static bool same_identity(const struct system_pin *a, const struct system_pin *b)
+{
+    return a->disk_sectors == b->disk_sectors && a->start == b->start &&
+           a->sectors == b->sectors && a->serial == b->serial &&
+           strcmp(a->model, b->model) == 0;
+}
+
+/* `dev` against the pin; `take`: pin it if nothing is pinned yet. */
+static bool pin_matches(const struct block_device *dev, bool take)
+{
+    struct system_pin now;
+    if (!identity_of(dev, &now))
+        return false;                   /* unreadable: never the system disk */
+    mutex_lock(&pin_lock);
+    bool ok = !pin.set || same_identity(&pin, &now);
+    if (ok && take && !pin.set)
+        pin = now;
+    mutex_unlock(&pin_lock);
+    return ok;
+}
+
+static bool rule_allows(const struct block_device *dev, bool take, const char **why)
+{
+    const char *unused;
+    if (why == NULL)
+        why = &unused;
+    const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    bool by_origin = false;
+    switch (bootdisk_origin()) {
+    case BOOTDISK_FROM_DISK:
+        if (block_is_the_boot_disk(disk)) {
+            by_origin = true;
+            break;
+        }
+        *why = block_boot_twins_seen()
+                   ? "two disks carrying the id of the one Kovalen started from were seen in "
+                     "this boot: remove the other Kovalen stick and restart"
+                   : disk->boot_end != 0
+                   ? "another disk looks like the one Kovalen started from too, so neither "
+                     "is taken for it"
+                   : "it is not on the disk Kovalen started from";
+        return false;
+    case BOOTDISK_FROM_OPTICAL:
+        if (disk->bus == BLOCK_BUS_SATA || disk->bus == BLOCK_BUS_NVME ||
+            disk->bus == BLOCK_BUS_MEMORY) {
+            by_origin = true;
+            break;
+        }
+        *why = "Kovalen started from a CD or DVD, and then only a disk inside the computer "
+               "may hold the system";
+        return false;
+    case BOOTDISK_FROM_NETWORK:
+        *why = "Kovalen started from the network, so no disk is known to be its own";
+        return false;
+    default:
+        *why = "the boot loader did not say which disk Kovalen started from";
+        return false;
+    }
+    if (by_origin && !pin_matches(dev, take)) {
+        *why = "it is not the volume this boot took for the system disk (a stick put in for "
+               "it, or one that can't be read)";
+        return false;
+    }
+    return by_origin;
+}
+
+bool storage_system_disk_allowed(const struct block_device *dev, const char **why)
+{
+    return rule_allows(dev, false, why);
+}
+
+bool storage_system_disk_take(const struct block_device *dev, const char **why)
+{
+    return rule_allows(dev, true, why);
+}
+
+static struct system_pin saved_pin;
+static bool saved_twins;
+
+void storage_test_identity(bool begin)
+{
+    KASSERT(ktest_is_running());
+    mutex_lock(&pin_lock);
+    if (begin) {
+        saved_pin = pin;
+        memset(&pin, 0, sizeof pin);
+    } else {
+        pin = saved_pin;
+    }
+    mutex_unlock(&pin_lock);
+    if (begin) {
+        saved_twins = block_boot_twins_seen();
+        block_test_set_boot_twins_seen(false);
+    } else {
+        block_test_set_boot_twins_seen(saved_twins);
+    }
+}
+
+/* "/disk1", "/disk2", ...: the first that isn't used. Never "/disk": that
+ * is the system disk's alone (THE SYSTEM DISK, above). */
 static int next_free_path(char *out)
 {
-    for (int n = 0; n < 100; n++) {
-        if (n == 0)
-            strlcpy(out, "/disk", FILE_PATH_MAX);
-        else
-            ksnprintf(out, FILE_PATH_MAX, "/disk%d", n);
+    for (int n = 1; n < 100; n++) {
+        ksnprintf(out, FILE_PATH_MAX, "/disk%d", n);
         struct file_info info;
         if (vfs_stat(out, &info) == -ENOENT)
             return 0;
@@ -286,6 +446,21 @@ static int mount_any(struct block_device *dev, struct filesystem **out)
     return kinds[i].mount(dev, out);
 }
 
+/*
+ * An automatic mount (no place named) of the system disk that came late -
+ * the boot stick that enumerated after the boot's mounting step (on the
+ * Legion it comes about 2 s after it): /disk, when it is free and the
+ * volume is a writable FAT32 one the rule allows (K1410 review M2).
+ */
+static bool system_disk_wanted(struct block_device *dev)
+{
+    struct file_info info;
+    size_t kind;
+    return vfs_stat(SYSTEM_DISK_PATH, &info) == -ENOENT && !dev->read_only &&
+           block_writable(dev) && kind_of(dev, &kind) != NULL && kind == KIND_FAT32 &&
+           storage_system_disk_allowed(dev, NULL);
+}
+
 /* Mount `dev` at `path` (NULL: the next /diskN). A folder that isn't
  * there is made: as root for a place the kernel or the disk service chose
  * (`system_place`), else with the caller's rights. */
@@ -296,12 +471,25 @@ static int mount_at(struct block_device *dev, const char *path, bool system_plac
     if (storage_mount_point(dev, chosen) == 0)
         return -EBUSY;                      /* already mounted */
     int err = 0;
-    if (path == NULL)
+    if (path == NULL && system_disk_wanted(dev))
+        strlcpy(chosen, SYSTEM_DISK_PATH, sizeof chosen);   /* the boot stick, late */
+    else if (path == NULL)
         err = next_free_path(chosen);
     else
         err = vfs_normalize(path, chosen);
     if (err < 0)
         return err;
+    /* /disk: only a volume the system disk rule allows, by hand too; the
+     * first one taken is pinned (THE PIN). */
+    const char *why = NULL;
+    bool system_disk = strcmp(chosen, SYSTEM_DISK_PATH) == 0;
+    if (system_disk && fat_probe_bits(dev) != 32)
+        why = "only a FAT32 volume can be the system disk";
+    if (system_disk && (why != NULL || !storage_system_disk_take(dev, &why))) {
+        klog_warn("%s: not mounted at " SYSTEM_DISK_PATH ", the system disk's place: %s",
+                  dev->name, why);
+        return -EPERM;
+    }
 
     /* The disk itself, or one of its partitions, already mounted (or being
      * formatted): mounting this too would give two filesystems the same
@@ -359,6 +547,8 @@ static int mount_at(struct block_device *dev, const char *path, bool system_plac
     }
     if (path_out != NULL)
         strlcpy(path_out, chosen, FILE_PATH_MAX);
+    if (system_disk && fat_is_fat(fs))
+        fat_reserve_for_system(fs);     /* K1011: the last clusters for root */
     homes_attach();                     /* /home goes onto a disk if it can */
     return 0;
 }
@@ -625,32 +815,54 @@ void storage_mount_system_disk(void)
     mutex_lock(&storage_mutex);
     struct block_device *devices[MAX_DEVICES];
     size_t count = block_get_all(devices, MAX_DEVICES);
+    enum bootdisk_origin origin = bootdisk_origin();
+    bool mounted = false, refused = false;
     for (size_t i = 0; i < count; i++) {
         struct block_device *dev = devices[i];
         char path[FILE_PATH_MAX];
         size_t kind;
-        /* The first writable FAT32 volume: homes.c puts the security
-         * store, /home and /config on it. */
+        /* A writable FAT32 volume the system disk rule allows (THE SYSTEM
+         * DISK, above): homes.c puts the security store, /home and
+         * /config on it. */
         if (dev->read_only || dev->ejected || block_claimed(dev) ||
             storage_mount_point(dev, path) == 0 || kind_of(dev, &kind) == NULL ||
             kind != KIND_FAT32)
             continue;
+        const char *why = NULL;
+        if (!storage_system_disk_allowed(dev, &why)) {
+            klog_warn("%s: a writable FAT32 volume, but never the system disk: %s",
+                      dev->name, why);
+            refused = true;
+            continue;
+        }
         struct fs_info info;
-        int err = mount_locked(dev, "/disk", path);
+        int err = mount_locked(dev, SYSTEM_DISK_PATH, path);
         if (err < 0) {
             klog_warn("%s: can't mount its FAT32 volume (%s)", dev->name, error_name(err));
             continue;
         }
-        struct filesystem *sys = vfs_mounted_at(path);
-        if (sys != NULL && fat_is_fat(sys))
-            fat_reserve_for_system(sys);    /* K1011: the last clusters for root */
         if (vfs_statfs(path, &info) == 0)
             klog_ok("%s: FAT32 \"%s\" mounted at %s, the system disk (%lu MiB free of %lu)",
                     dev->name, info.label, path, info.free_bytes >> 20, info.total_bytes >> 20);
+        mounted = true;
         break;
     }
     block_put_all(devices, count);
     mutex_unlock(&storage_mutex);
+    /* Not knowing where Kovalen started from is said loudly: nothing is
+     * mounted at /disk then, whatever disks there are. */
+    if (!mounted && (origin == BOOTDISK_FROM_UNKNOWN || origin == BOOTDISK_FROM_NETWORK))
+        klog_fail("System disk: Kovalen started from %s, so it can't tell which disk is its "
+                  "own - nothing is mounted at " SYSTEM_DISK_PATH " and the accounts stay in "
+                  "memory", bootdisk_origin_name(origin));
+    else if (!mounted && refused)
+        klog_warn("System disk: none of the writable FAT32 volumes may hold the system "
+                  "(Kovalen started from %s) - nothing is mounted at " SYSTEM_DISK_PATH,
+                  bootdisk_origin_name(origin));
+    else if (!mounted && origin == BOOTDISK_FROM_DISK)
+        klog_info("System disk: none yet - a writable FAT32 volume on the stick Kovalen "
+                  "started from gets " SYSTEM_DISK_PATH " when it comes (a stick can come "
+                  "after this step)");
 }
 
 void storage_automount(void)

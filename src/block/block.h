@@ -214,6 +214,9 @@ struct block_device {
                                          * hold its boot partitions and are
                                          * never written (bootdisk.c); 0 =
                                          * another disk                    */
+    bool     boot_said;                 /* whole disks: bootdisk.c logged
+                                         * its mark (not before the scan:
+                                         * the name may still change)      */
     bool     table_write_open;          /* whole disks: ptable_write is
                                          * writing a table it checked keeps
                                          * the boot partitions (bootdisk.c) */
@@ -463,6 +466,19 @@ int  block_write(struct block_device *dev, uint64_t lba, size_t count, const voi
 bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count);
 /* Does the exception hold for `disk` at all now? */
 bool block_own_space_active(struct block_device *disk);
+
+/* Is `disk` (a whole disk) the one Kovalen started from - marked by
+ * block/bootdisk.c (boot_end) from the bootloader's id, present, no other
+ * present disk marked too, and no two seen at once in this boot (TWINS OF
+ * THE BOOT DISK, block.c)? What fs/storage.c's system disk rule asks. */
+bool block_is_the_boot_disk(const struct block_device *disk);
+/* bootdisk.c, after marking `disk`: another present disk marked too sets
+ * the boot-long twin mark, loudly. */
+void block_boot_mark_check(struct block_device *disk);
+/* Were two disks with the boot id seen at once in this boot? */
+bool block_boot_twins_seen(void);
+/* Tests only: set or clear that mark (to put back what they found). */
+void block_test_set_boot_twins_seen(bool seen);
 /* May all of `dev` (a disk or a partition) be written? Not read-only, or
  * a partition entirely in its disk's own space. */
 bool block_writable(struct block_device *dev);

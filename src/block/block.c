@@ -131,6 +131,7 @@
  * Kernel threads (no process) and processes in no group are not charged.
  */
 #include "block/block.h"
+#include "block/bootdisk.h"
 #include "sync/mutex.h"
 #include "sync/spinlock.h"
 #include "sched/thread.h"
@@ -2548,6 +2549,70 @@ static bool only_boot_disk(const struct block_device *disk)
     return only;
 }
 
+/*
+ * TWINS OF THE BOOT DISK (K1410 review M1). Two disks carrying the boot
+ * id in one boot - two sticks from one ISO, or one made to look like the
+ * real one - and no disk is the system disk for the rest of the boot,
+ * even after one of them is pulled: which was first is not proof of
+ * anything. A disk that is gone (detached: pulled) doesn't count, so the
+ * real stick pulled and put back is not its own twin; whether it is the
+ * same stick is storage.c's pin.
+ */
+static bool boot_twins_seen;            /* devices_lock */
+
+/* devices_lock held: another present whole disk is marked too. */
+static bool other_marked_locked(const struct block_device *disk)
+{
+    list_for_each(node, &devices) {
+        const struct block_device *d = list_entry(node, struct block_device, node);
+        if (d != disk && d->parent == NULL && !d->detached && !d->unregistered &&
+            __atomic_load_n(&d->boot_end, __ATOMIC_ACQUIRE) != 0)
+            return true;
+    }
+    return false;
+}
+
+void block_boot_mark_check(struct block_device *disk)
+{
+    mutex_lock(&devices_lock);
+    bool twin = other_marked_locked(disk);
+    bool news = twin && !boot_twins_seen;
+    if (twin)
+        boot_twins_seen = true;
+    mutex_unlock(&devices_lock);
+    if (news)
+        klog_fail("%s: a second disk carries the id of the disk Kovalen started from (two "
+                  "Kovalen sticks?). For the rest of this boot no disk is the system disk: "
+                  "the accounts are in memory only, and changes made now are lost at "
+                  "shutdown. Remove the other Kovalen stick and restart.", disk->name);
+}
+
+bool block_boot_twins_seen(void)
+{
+    mutex_lock(&devices_lock);
+    bool seen = boot_twins_seen;
+    mutex_unlock(&devices_lock);
+    return seen;
+}
+
+void block_test_set_boot_twins_seen(bool seen)
+{
+    mutex_lock(&devices_lock);
+    boot_twins_seen = seen;
+    mutex_unlock(&devices_lock);
+}
+
+bool block_is_the_boot_disk(const struct block_device *disk)
+{
+    if (disk == NULL || disk->parent != NULL || disk->detached ||
+        __atomic_load_n(&disk->boot_end, __ATOMIC_ACQUIRE) == 0)
+        return false;
+    mutex_lock(&devices_lock);
+    bool only = !boot_twins_seen && !other_marked_locked(disk);
+    mutex_unlock(&devices_lock);
+    return only;
+}
+
 bool block_own_space(struct block_device *disk, uint64_t sector, uint64_t count)
 {
     if (disk->parent != NULL || disk->own_start == 0 || sector < disk->own_start ||
@@ -2659,6 +2724,12 @@ int block_register(struct block_device *dev)
     KASSERT(dev->parent != NULL || dev->ops != NULL);
     if (dev->parent == NULL)
         cache_part(dev);                /* before devices_lock: THE LOCKS */
+    /* A real disk is checked for the boot id before anyone can see it
+     * (bootdisk_premark; K1410 review M1). RAM disks (tests) and stacked
+     * ones (an encrypted volume) are never the stick Kovalen started from. */
+    if (dev->parent == NULL && dev->below == NULL && !dev->stacked &&
+        (dev->bus == BLOCK_BUS_USB || dev->bus == BLOCK_BUS_SATA || dev->bus == BLOCK_BUS_NVME))
+        bootdisk_premark(dev);
     mutex_lock(&devices_lock);
     int result = 0;
     if (find_locked(dev->name) != NULL) {

@@ -978,9 +978,17 @@ static void noted_volume_checks(struct ktest_context *ktest_ctx, struct block_de
     KCHECK(!vault_noted_missing());     /* (only /diskN mounts count) */
     storage_unmount(FATM);
     KCHECK_EQ(storage_mount(fat, NOTED_DISK, NULL), 0);
+    /* K1410 review L1: only a note on a volume that may be the system
+     * disk counts - with the run's own system disk pinned, this one is
+     * just a stick carrying a note: no vault known from it. */
+    KCHECK(!vault_noted_missing());
+    KCHECK(!vault_known());
+    storage_test_identity(true);        /* (the pin aside: it may be one) */
     KCHECK(!vault_present());
-    KCHECK(vault_noted_missing());
-    KCHECK(vault_known());
+    bool noted = vault_noted_missing(), known = vault_known();
+    storage_test_identity(false);
+    KCHECK(noted);
+    KCHECK(known);
     storage_unmount(NOTED_DISK);
     vfs_rmdir(NOTED_DISK);
     KCHECK(!vault_noted_missing());

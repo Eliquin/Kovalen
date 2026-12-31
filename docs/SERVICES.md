@@ -1072,7 +1072,7 @@ by itself.
 | which volume to mount, when, and where: its rule's folder, or the next `/diskN` | the file systems, mounting and unmounting, the folders it makes for them |
 | the rules: reading them strictly, and what a volume without one gets | reading root's rules file's bytes for it (`DISK_SVC_RULES`) |
 | skipping volumes that were ejected | the ejected mark itself: set by an eject, kept until the stick is plugged in again or mounted by a person - a mount `diskk` asks for is refused while it's set |
-| | **the system disk**: at boot the kernel itself mounts the first writable FAT32 volume at `/disk` and puts the security store, `/home` and `/config` on it, before process 1 starts |
+| | **the system disk**: at boot the kernel itself mounts a writable FAT32 volume on the disk Kovalen proved it started from at `/disk` (below) and puts the security store, `/home` and `/config` on it, before process 1 starts |
 | | eject, "in use" (`-EBUSY` while files are open), the volume list, mounts by hand (the Files app, the shell's `mount`) |
 | | unplugging: everything on the stick is unmounted at once - except a stick in use that only dropped off the bus (a controller reset): it waits up to 30 s to come back and, checked to be the same stick, carries on as it was (K710, drivers/usb/msc.c) |
 
@@ -1081,10 +1081,55 @@ security store and `/home` must never depend on a service's choice. A
 bug in `diskk`, or a rule, can't make an attacker's stick the system
 disk, can't mount anything over `/bin`, `/home` or `/config`, and can't
 mount a volume someone ejected. As before, the system disk can still
-come later in a boot that found none (the first writable FAT32 volume
-mounted at a `/diskN` folder, only between sessions): what
+come later in a boot that found none (a writable FAT32 volume the rule
+below allows, mounted at a `/diskN` folder, only between sessions): what
 changes is that the volume is mounted by `diskk`, and the choice of it
 as the system disk is still the kernel's (`homes.c`).
+
+**Which disk may be the system disk (K1410).** Never the first one
+found: a stick that enumerates before the boot stick, or one an
+attacker plugs in, would otherwise get `/disk` and the system's files
+(with `usbdisk=rw` it would receive them). The bootloader says what
+Kovalen started from (`block/bootdisk.h`, `bootdisk_origin`), and
+`storage_system_disk_allowed` (`fs/storage.c`, "THE SYSTEM DISK")
+decides from that alone:
+
+| Started from | May hold the system disk |
+|---|---|
+| a disk, known by its MBR id or GPT disk GUID | only that disk (the one `bootdisk.c` marks), and only while no other disk carries the same id (two sticks from one ISO: neither) |
+| a CD or DVD (or an ISO a VM gives as one: the tests) | only a disk inside the computer - SATA, NVMe (RAM disks, which only tests make) - never a USB disk or a stacked device |
+| the network, or not said | none: `[FAILED] System disk: ... nothing is mounted at /disk and the accounts stay in memory` |
+
+Three more guards (the K1410 review):
+
+- *Twins, for the whole boot.* A real disk is checked for the boot id
+  before it goes on the device list (`bootdisk_premark`), so it is never
+  seen registered but unchecked. Once two present disks carry the id in
+  one boot, no disk is the system disk for the rest of that boot, even
+  after one is pulled (`[FAILED] usbN: a second disk carries the id ...
+  Remove the other Kovalen stick and restart`); homes already on the boot
+  stick leave it at the next point nobody is logged in, and account
+  changes are refused as unsaved.
+- *The pin.* The first volume taken for the system disk in a boot is
+  remembered by the disk's size and model, the volume's place and size and
+  its FAT32 serial number; from then on only a match is the system disk.
+  The real stick pulled and put back is taken again; another stick with
+  the same id put in its place is not (nor a SATA disk plugged in later
+  after a CD/DVD boot). A clone made from the real stick matches.
+- *Late boot sticks.* A USB stick can come after the boot's mounting step
+  (on the Legion about 2 s after it). Its automatic mount (`diskk`'s, or
+  the fallback's) takes `/disk` when `/disk` is free and the volume is a
+  writable FAT32 one the rule allows; the homes then move onto it between
+  sessions. Only FAT32 can be at `/disk`.
+
+Every other volume is mounted at `/disk1`, `/disk2`, ... however early it
+turns up: `/disk` is never "the next free name". A writable FAT32 volume
+the rule refuses is logged (`usb1p1: a writable FAT32 volume, but never
+the system disk: it is not on the disk Kovalen started from`); a mount
+at `/disk` by hand of such a volume is refused (`-EPERM`), and the homes
+never choose it at a `/diskN` folder either; only the system disk's
+`Kovalen/ENCRYPTED` note counts for `vault_known`. The encrypted homes'
+volume is found by its own header, not by this rule (K1411).
 
 What doesn't move: the file systems themselves. A stick's FAT32, NTFS
 or exFAT is still read by kernel code, as today. `diskk` makes the
@@ -1103,7 +1148,9 @@ still works. A restarted `diskk` attaches, hears about every volume and
 mounts the ones that wait. A change: `/disk` is now always the system
 disk. Before, it was the first volume found, so a computer whose
 Windows NTFS disk was found first had it at `/disk` and its own disk at
-`/disk1`.
+`/disk1`. Since K1410 `/disk` stays empty when there is no system disk
+(before, `diskk`'s first volume took the free name - a second stick's
+FAT32 among them).
 
 **The channel.** `SYS_VOLUME`'s `DISK_SVC_*` operations
 (`src/abi/diskservice.h`), only for the process started with

@@ -596,6 +596,9 @@ KTEST(a_system_disk_that_takes_no_writes_refuses_account_changes)
         /* Its writes failed for good: the block layer holds it read-only
          * (as quarantine_locked does), its volume still mounted. */
         __atomic_store_n(&ro->read_only, true, __ATOMIC_RELEASE);
+        /* It stands for the system disk: the run's own pin (fs/storage.c,
+         * THE PIN) is put aside meanwhile. */
+        storage_test_identity(true);
         homes_test_only_disk(RODISK);
         homes_test_choose();
         homes_test_only_disk(NULL);
@@ -614,6 +617,8 @@ KTEST(a_system_disk_that_takes_no_writes_refuses_account_changes)
         __atomic_store_n(&ro->read_only, false, __ATOMIC_RELEASE);
     }
     /* Back as it was (the disk gone: the refusal ends with it). */
+    if (err == 0)
+        storage_test_identity(false);
     saved = cred_begin_system_work();
     if (err == 0 || ro != NULL) {
         storage_unmount(RODISK);
