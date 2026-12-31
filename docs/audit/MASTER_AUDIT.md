@@ -97,10 +97,17 @@ read are done and its findings have verdicts.
 - [x] 11. src/net
 - [x] 12. src/input
 - [ ] 13. src/shell, src/test
-- [ ] 14. user/musl, user/lib, user/rust, user/csharp (the language platforms)
-- [ ] 15. user/kui, user/wm, user/look (toolkit and desktop)
-- [ ] 16. user/programs, user/commands, user/transfer (apps and services)
-- [ ] 17. tools/, tests/, the build system
+- [ ] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
+- [ ] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
+- [ ] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
+- [ ] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
+- [ ] 18. the everyday apps, part 1: user/programs files, notepad, paint, imgview, kondensar, kondensar-app (~60 000)
+- [ ] 19. the everyday apps, part 2: user/programs music, calc, calendar, recorder, cameraapp, avxtest and the test programs in user/programs/*.c (~70 000)
+- [ ] 20. tools/, tests/, the build system
+
+The whole of `user/` is covered (owner, 30 December 2026: "I like to be
+thorough"); user/programs (about 249 000 lines) is split by kind so each
+round's four reviewers can read their part in full.
 
 ## Verdicts by folder
 

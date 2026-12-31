@@ -579,6 +579,23 @@ bool   block_has_unwritten(struct block_device *disk);
  * cache (a dirty block of it is not reused). An explicit block_sync of
  * it, or of every disk, still waits: whoever asked wants to know. */
 bool   block_waiting(const struct block_device *dev);
+/* The PHYSICAL disk under `dev`: a partition's disk, and through stacked
+ * devices (an encrypted volume's `below`) down to the whole disk at the
+ * bottom - what "the same disk" means where a disk being rescued must
+ * never be written (`recover`, `image`; audit 13). `dev` itself for a
+ * plain whole disk. No reference is taken: each device of the stack
+ * holds one on the device below it, so the result lives as long as the
+ * caller's reference to `dev`. NULL for NULL. */
+struct block_device *block_physical_disk(struct block_device *dev);
+/* A driver is about to wait for its disk to come back (msc.c: a command
+ * met the loss, or the disk is away). If the thread is the flusher on
+ * duty, it hands its rounds to a spare flusher thread first (block.c,
+ * THE FLUSHER HANDS ITS ROUNDS ON, K1142): a disk that dropped in the
+ * middle of the flusher's write must not hold up the other disks'
+ * writeback. Any other thread: nothing. Thread context, no spinlock
+ * held. block_test_flusher_handovers counts the hand-overs (tests). */
+void     block_will_wait(void);
+uint64_t block_test_flusher_handovers(void);
 /* Data the disk took may be lost, and nobody can say which (K711: a USB
  * disk back from a drop with writes from before it that could not all
  * be checked): counted in lost_writes as `blocks` (at least 1), like data

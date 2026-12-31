@@ -69,6 +69,8 @@ struct fake {
     bool no_sync;                       /* refuses SYNCHRONIZE CACHE      */
     uint64_t slow_from;                 /* reads from this sector on ...  */
     uint32_t slow_ms;                   /* ... take this long (0: none)   */
+    volatile bool die_on_write;         /* the next WRITE kills it (dead) */
+    char died_by[THREAD_NAME_MAX];      /* ...and the thread that sent it */
 };
 
 /* What the next fake_plug'd drive is like (before its thread starts). */
@@ -146,6 +148,12 @@ static int fake_command(void *context, const uint8_t *cdb, uint8_t cdb_length, b
             return 1;
         if (in && f->slow_ms != 0 && lba + n > f->slow_from)
             thread_sleep_ms(f->slow_ms);
+        if (!in && f->die_on_write) {   /* the drop meets this very write */
+            strlcpy(f->died_by, thread_current()->name, sizeof f->died_by);
+            f->die_on_write = false;
+            __atomic_store_n(&f->dead, true, __ATOMIC_RELEASE);
+            return -ENODEV;
+        }
         int err = in ? b->ops->read(b, lba, n, data) : b->ops->write(b, lba, n, data);
         if (err != 0)
             return -EIO;
@@ -1434,6 +1442,83 @@ KTEST(a_waiting_usb_disk_does_not_hold_up_the_other_disks)
         storage_unmount(WAIT_DIR);
     vfs_rmdir(WAIT_DIR);
     block_put(s->p1);
+    if (s->ram != NULL) {
+        block_sync(s->ram);
+        block_unregister(s->ram);
+        ramdisk_destroy(s->ram);
+    }
+    bool done = raw_free(&s->r, s->back);
+    if (done)
+        kfree(s);
+    msc_test_set_reattach_ms(old_ms);
+    KCHECK_EQ(line, 0);
+    KCHECK(done);
+}
+
+/* K1142: the drop came while the FLUSHER was writing to the disk. The
+ * test above met it by chance (2 runs of 3, 1 CPU: its FAT volume's
+ * change and the drop fell into one of the flusher's rounds): that write
+ * waits for the disk to come back (up to the reattach time), and before
+ * K1142 the whole round waited with it - the other disks' dirty blocks
+ * were not written for 20 s. Now the flusher hands its rounds to a spare
+ * flusher thread before it waits (block.c, THE FLUSHER HANDS ITS ROUNDS
+ * ON). Here the drive dies at the flusher's own write, every time. */
+struct scene8b {
+    struct raw r;
+    struct block_device *ram;
+    struct fake *back;
+};
+
+static int flusher_caught_in_the_drop(struct scene8b *s)
+{
+    CHECK(raw_disk(&s->r, "ktreatd", "KT-0018") == 0);   /* a dirty block at 8192 */
+    s->ram = ramdisk_create("ktreatr", 4 * MIB_SECTORS);
+    CHECK(s->ram != NULL);
+    if (block_register(s->ram) < 0) {
+        ramdisk_destroy(s->ram);
+        s->ram = NULL;
+    }
+    CHECK(s->ram != NULL);              /* plugged after usbN: synced after */
+    uint64_t handovers = block_test_flusher_handovers();
+    s->r.f->die_on_write = true;        /* nobody else writes it: the flusher */
+    /* Dirty once more, after the arming: had a round written it already,
+     * the next one now meets the drop. */
+    CHECK(block_write(s->r.dev, 8192, 8, s->r.dirty) == 0);
+    CHECK(wait_flag(&s->r.f->dead, 12000));
+    s->r.f->gone = true;                /* the controller reports it gone */
+    CHECK(strcmp(s->r.f->died_by, "disk flusher") == 0);
+    CHECK(wait_state(s->r.dev, MSC_TEST_WAITING, WAIT_MS));
+
+    /* The flusher's write waits for the disk; the other disk's block is
+     * written all the same, by the next round (every 5 s). */
+    uint8_t block[4096];
+    memset(block, 'q', sizeof block);
+    CHECK(block_write(s->ram, 0, 8, block) == 0);
+    uint64_t deadline = timer_deadline_ms(12000);
+    while (block_has_unwritten(s->ram) && timer_ticks() < deadline)
+        thread_sleep_ms(50);
+    CHECK(!block_has_unwritten(s->ram));
+    CHECK(block_test_flusher_handovers() > handovers);
+    CHECK(block_has_unwritten(s->r.dev));   /* still kept for it */
+
+    /* Back: the write that waited goes to it. */
+    s->back = fake_plug(s->r.backing, "KT-0018");
+    CHECK(s->back != NULL);
+    struct block_device *again = wait_device(s->back, WAIT_MS);
+    CHECK(again == s->r.dev);
+    block_put(again);
+    CHECK(block_sync(s->r.dev) == 0);
+    CHECK(s->r.backing->ops->read(s->r.backing, 8192, 8, block) == 0);
+    CHECK(memcmp(block, s->r.dirty, sizeof block) == 0);
+    return 0;
+}
+
+KTEST(a_usb_disk_that_drops_during_the_flushers_write_does_not_hold_up_the_others)
+{
+    uint32_t old_ms = msc_test_set_reattach_ms(20000);
+    struct scene8b *s = kzalloc(sizeof *s);
+    KCHECK(s != NULL);
+    int line = flusher_caught_in_the_drop(s);
     if (s->ram != NULL) {
         block_sync(s->ram);
         block_unregister(s->ram);

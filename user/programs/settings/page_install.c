@@ -331,7 +331,10 @@ static void start(void)
 {
     if (w.state != STATE_READY || shell_busy() || w.root_request != 0)
         return;
-    if (!w.root) {
+    /* A root task (run as administrator) may start no shell (the
+     * kernel refuses it: the root dialog's rules): the dialog, as for
+     * anyone else. */
+    if (!w.root || app_root_task()) {
         start_by_dialog();
         return;
     }

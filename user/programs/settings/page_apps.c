@@ -352,7 +352,10 @@ static void submit(void)
     snprintf(job.title, sizeof job.title, "%s", sheet.title);
     job.delete_data = sheet.delete_data;
     int err;
-    if (is_root()) {
+    /* Root runs the command itself, in the hidden shell; a root task (run
+     * as administrator) may start no shell (the kernel refuses it: the
+     * root dialog's rules), so it asks the dialog, as anyone else does. */
+    if (is_root() && !app_root_task()) {
         err = start_job();
         if (err < 0)
             snprintf(sheet.error, sizeof sheet.error, "%s", job.message);

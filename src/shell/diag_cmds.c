@@ -249,8 +249,7 @@ int diag_selftest(const char *args)
         const char *argv[3] = { selftest_apps[i].name, "--selftest", selftest_apps[i].extra };
         struct process *p;
         int err = process_spawn_flags(argv[0], argv, argv[2] != NULL ? 3 : 2, NULL, "/",
-                                      shell_session()->terminal == NULL ? SPAWN_FOREGROUND : 0,
-                                      &p);
+                                      SPAWN_FOREGROUND, &p);
         if (err < 0) {
             kprintf("selftest: can't start %s: %s\n", argv[0], error_name(err));
             result[i] = MISSING;

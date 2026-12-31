@@ -16,8 +16,8 @@
  *   description = Says hello in a window      (optional, <= 200 bytes)
  *   terminal    = tcc -v             (optional) a command-line program:
  *                                    menus open it in the Terminal, which
- *                                    types `run` and this line. Its first
- *                                    word is the app's name; then only
+ *                                    types this line into its shell. Its
+ *                                    first word is the app's name; then only
  *                                    A-Z a-z 0-9 space . _ - = / : , +
  *                                    (<= 64 bytes, nothing the shell or
  *                                    a quote could read differently)

@@ -33,11 +33,9 @@
 #include "sync/mutex.h"
 #include "mm/kheap.h"
 #include "session/session.h"
-#include "proc/terminal.h"
 #include "security/security.h"
 #include "security/apps.h"
 #include "proc/signal.h"
-#include "proc/console_mode.h"
 #include "shell/presses.h"
 
 #define MAX_JOBS SHELL_MAX_JOBS
@@ -46,14 +44,13 @@
 #define jobs (shell_session()->jobs)
 
 /*
- * Every shell's jobs[] is reached by more than its own thread: a logout
- * from a program's system call releases the console's jobs while the
- * console thread reaps them before its prompt, and both once could see
- * the same ended job and release it twice (a panic; audit 13). So a
+ * The console's jobs[] is reached by more than the console's thread: a
+ * logout from a program's system call (SYS_SESSION) releases them while
+ * the console thread reaps them before its prompt, and both once could
+ * see the same ended job and release it twice (a panic; audit 13). So a
  * slot is only read or changed with this lock held, and a job is TAKEN
  * out of its slot (set to NULL) under the lock before anyone waits on it
- * or releases it - whoever took it is the only one who does. One lock for
- * all shells: they touch their slots only around a command or a prompt.
+ * or releases it - whoever took it is the only one who does.
  */
 static struct mutex jobs_lock = MUTEX_INIT(jobs_lock, "shell jobs");
 
@@ -142,31 +139,22 @@ int jobs_wait_foreground(struct process *p)
 /* Give `p` the keyboard and wait for it; its exit code (`p` is kept). */
 static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *argument)
 {
-    struct terminal *terminal = shell_session()->terminal;
     uint64_t interrupts = shell_break_mark();
     bool killed = false;
     int code;
-    /* It gets the keyboard: the console's, or its terminal window's. A
-     * window also names its tab after it while it runs (ESC ] 0 ; title
-     * BEL; the next prompt names it after the folder again). */
-    if (terminal != NULL) {
-        kprintf("\x1b]0;%s\x07", p->name);
-        terminal_set_foreground(terminal, process_pid(p));
-    } else {
-        process_set_foreground(process_pid(p));
-    }
-    /* Check for Ctrl+C (or a closed window) 20 times a second. Each
+    /* It gets the console's keyboard. */
+    process_set_foreground(process_pid(p));
+    /* Check for Ctrl+C 20 times a second. Each
      * Ctrl+C sends SIGINT to the program that had the keyboard when it
      * was pressed and everything that program started (K3): one with no
      * handler ends, as it always did; one that handles it decides for
      * itself. The third press in a row on the same program kills it
      * outright, and the third since the keyboard was last at rest kills
      * ours (shell/presses.h), so a program that ignores SIGINT can't hold
-     * the shell forever. A closed window kills ours at once: nobody is
-     * left to see it.
+     * the shell forever.
      *
      * Which program (K892): the one with the keyboard AT THE PRESS
-     * (terminal_interrupt_holder), not ours and its whole tree as found
+     * (tty_interrupt_holder), not ours and its whole tree as found
      * up to 50 ms later. Ours may be kosh, which handed the keyboard to a
      * program of its own: the press is for that program (kosh signals it
      * too); kosh's background jobs and kosh (which ignores SIGINT) are
@@ -183,25 +171,14 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
         }
         if (killed)
             continue;
-        struct terminal *window = shell_session()->terminal;
         if (!shell_break_pressed(interrupts)) {
-            int64_t front = window != NULL ? terminal_foreground(window, NULL)
-                                           : process_foreground(NULL);
-            bool byte = window != NULL
-                ? !(console_mode_flags(terminal_console(window)) & CONSOLE_SIGNALS)
-                : tty_interrupt_is_a_byte();
-            press_count_poll(&presses, front == process_pid(p) || byte);
+            press_count_poll(&presses, process_foreground(NULL) == process_pid(p) ||
+                                       tty_interrupt_is_a_byte());
             continue;
         }
         interrupts = shell_break_mark();
         kprintf("^C\n");
-        if (window != NULL && terminal_hung_up(window)) {
-            process_kill(p);
-            killed = true;
-            continue;
-        }
-        int64_t holder = window != NULL ? terminal_interrupt_holder(window)
-                                        : tty_interrupt_holder();
+        int64_t holder = tty_interrupt_holder();
         struct process *target = NULL;
         if (holder == 0 || holder == process_pid(p)) {
             target = p;                 /* ours, or before it had the keyboard */
@@ -226,10 +203,7 @@ static int wait_foreground(struct process *p, bool (*still_ok)(void *), void *ar
             process_put(target);
     }
     /* The shell gets it back. */
-    if (terminal != NULL)
-        terminal_set_foreground(terminal, 0);
-    else
-        process_set_foreground(0);
+    process_set_foreground(0);
     return code;
 }
 
@@ -310,11 +284,9 @@ static bool run_program(const char *args, const char *typed)
     }
 
     struct process *p;
-    /* SPAWN_FOREGROUND gives it the CONSOLE's keyboard; in a terminal
-     * window, jobs_wait_foreground hands it the window's instead. */
-    bool console = shell_session()->terminal == NULL;
+    /* SPAWN_FOREGROUND gives it the console's keyboard. */
     int err = process_spawn_flags(words[0], words, (size_t)count, NULL, shell_cwd(),
-                                  background || !console ? 0 : SPAWN_FOREGROUND, &p);
+                                  background ? 0 : SPAWN_FOREGROUND, &p);
     if (err == -ENOENT && strchr(words[0], '/') == NULL) {
         if (typed != NULL)
             return false;
@@ -386,10 +358,6 @@ void cmd_desktop(const char *args)
 {
     if (args != NULL && args[0] != '\0') {
         kprintf("Usage: desktop   (start the graphical desktop)\n");
-        return;
-    }
-    if (shell_session()->terminal != NULL) {
-        kprintf("desktop: you are in it already (this is a terminal window)\n");
         return;
     }
     const char *why_not = session_desktop_unavailable();
@@ -585,19 +553,6 @@ void cmd_kill(const char *args)
     if (target == NULL)
         return;
     int64_t pid = process_pid(target);
-    /* Our own background jobs, always (as a program may always end its
-     * children); anything else only from the console or a window in the
-     * foreground (process_end's rule again). */
-    bool own_job = false;
-    struct process **slots = jobs;
-    mutex_lock(&jobs_lock);
-    for (int i = 0; i < MAX_JOBS; i++)
-        own_job |= slots[i] == target;
-    mutex_unlock(&jobs_lock);
-    if (!own_job && !shell_window_may_act("kill")) {
-        process_put(target);
-        return;
-    }
     char name[PROGRAM_NAME_MAX];
     strlcpy(name, target->name, sizeof name);
     int err = force ? process_kill(target) : signal_polite_stop(target, 0);

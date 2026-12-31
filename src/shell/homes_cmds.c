@@ -174,7 +174,8 @@ static void show_recovery_key(const char *key)
 static bool read_root_password(char *out, size_t size)
 {
     kprintf("root's password: ");
-    if (!shell_read_secret(out, size) || out[0] == '\0') {
+    shell_read_secret(out, size);
+    if (out[0] == '\0') {
         kprintf("Cancelled; nothing was changed.\n");
         return false;
     }

@@ -41,6 +41,65 @@ extern const struct ktest *const __kernel_tests_end[];
 
 static volatile bool tests_running;
 
+/* ktest_at_end's list for the test running now (the runner's thread
+ * only: tests run one at a time). `at_end_open`: inside a test. */
+static struct {
+    void (*fn)(void *arg);
+    void *arg;
+} at_end[KTEST_AT_END_MAX];
+static size_t at_end_count;
+static bool at_end_open;
+
+bool ktest_at_end(void (*fn)(void *arg), void *arg)
+{
+    if (!at_end_open || at_end_count >= KTEST_AT_END_MAX || fn == NULL)
+        return false;
+    at_end[at_end_count].fn = fn;
+    at_end[at_end_count].arg = arg;
+    at_end_count++;
+    return true;
+}
+
+void ktest_at_end_cancel(void (*fn)(void *arg), void *arg)
+{
+    for (size_t i = at_end_count; i-- > 0;) {
+        if (at_end[i].fn != fn || at_end[i].arg != arg)
+            continue;
+        for (size_t k = i; k + 1 < at_end_count; k++)
+            at_end[k] = at_end[k + 1];
+        at_end_count--;
+        return;
+    }
+}
+
+/* Run what was left for the end above entry `base`, the last registered
+ * first; each entry is taken off before it runs (one that registers more
+ * is fine: it runs too). */
+static void run_at_end_from(size_t base)
+{
+    while (at_end_count > base) {
+        at_end_count--;
+        at_end[at_end_count].fn(at_end[at_end_count].arg);
+    }
+}
+
+static void run_at_end(void)
+{
+    run_at_end_from(0);
+    at_end_open = false;
+}
+
+bool ktest_run_inner(void (*body)(struct ktest_context *ctx))
+{
+    if (!at_end_open)
+        return true;                    /* only inside a test */
+    struct ktest_context inner = { .failed = false };
+    size_t base = at_end_count;
+    body(&inner);
+    run_at_end_from(base);
+    return inner.failed;
+}
+
 void ktest_fail(struct ktest_context *ctx, const char *file, int line,
                 const char *format, ...)
 {
@@ -389,7 +448,10 @@ bool ktest_run_all(void)
         uint64_t tmp_before = tmp_used_bytes();
         size_t names_before = tmp_names();
         uint64_t start = timer_ticks();
+        at_end_count = 0;
+        at_end_open = true;
         test->function(&ctx);
+        run_at_end();
         uint64_t elapsed_ms = timer_ticks_to_ms(timer_ticks() - start);
         check_left_clean(&ctx);
         check_tmp_left_clean(&ctx, tmp_before, names_before);

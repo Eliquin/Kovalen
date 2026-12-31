@@ -51,9 +51,9 @@ void jobs_reap(void);
 size_t jobs_stop_all(uint32_t grace_ms);
 /* The same for the programs from pid `first` on only (the tests: theirs). */
 size_t jobs_stop_programs(int64_t first, uint32_t grace_ms);
-/* Stop this shell's background jobs and let go of them (a terminal
- * window's shell, ending; a logout): all killed at once, then one shared
- * wait of JOBS_RELEASE_WAIT_MS. */
+/* Stop the console shell's background jobs and let go of them (the
+ * console handed to the next person: shell_console_reset): all killed at
+ * once, then one shared wait of JOBS_RELEASE_WAIT_MS. */
 #define JOBS_RELEASE_WAIT_MS 2000
 void jobs_release_all(void);
 

@@ -4,12 +4,11 @@
  * three views of it (so Copy Details always has all of it).
  *
  * Where each fact comes from:
- *   kernel name,      the shell's `info` command, run once in the hidden
- *   build date,       shell (shell.c) when the page is first shown - no
- *   machine           system call tells them. Until it answers (a moment)
- *                     those rows show a spinner; the rest of the page is
- *                     there at once. model.c's info_version() and
- *                     transcript_field() pick the lines out.
+ *   kernel name,      SYS_HWINFO's HWINFO_SYSTEM (the kernel's name, its
+ *   build date        build date and commit) - asked directly, as `info`
+ *                     asks; no shell scraped (audit 13)
+ *   machine           SYS_HWINFO's HWINFO_CPU: the hypervisor, or real
+ *                     hardware
  *   processor model   the CPUID instruction - any program may execute it
  *                     (leaves 0x80000002-4 hold the "brand string", as the
  *                     kernel's own boot screen shows it)
@@ -76,13 +75,10 @@ static char values[ROW_COUNT][VALUE_MAX];
 
 static char cpu_model[49];
 
-/* What `info` said (filled in by info_done). */
-enum info_state { INFO_NOT_ASKED, INFO_ASKING, INFO_KNOWN, INFO_FAILED };
-static enum info_state info_state;
+/* The kernel and the machine (read_info): "" when the kernel could not
+ * say (shown as "unknown"). */
+static bool info_known;
 static char kernel_version[48], build_date[48], machine[48];
-static uint64_t info_retry_at;      /* the shell was busy: try again then */
-
-#define INFO_RETRY_MS 500
 
 static void cpuid(uint32_t leaf, uint32_t out[4])
 {
@@ -175,11 +171,7 @@ static void compose_sound(char *out, size_t size)
 
 static const char *info_value(const char *known)
 {
-    switch (info_state) {
-    case INFO_KNOWN:  return known[0] ? known : "unknown";
-    case INFO_FAILED: return "unknown";
-    default:          return "";        /* asking: a spinner is drawn */
-    }
+    return known[0] ? known : "unknown";
 }
 
 /* When this stick was set up to keep files (the header says why that is
@@ -270,43 +262,39 @@ static bool compose(void)
     return changed;
 }
 
-/* ---- `info`, asked once ---- */
+/* ---- the kernel and the machine, asked once ---- */
 
-static void info_done(bool finished, const char *answer)
+static void read_info(void)
 {
-    (void)answer;
-    size_t length = 0;
-    const char *text = shell_output(&length);
-    if (finished && text != NULL && info_version(text, length, kernel_version,
-                                                 sizeof kernel_version)) {
-        transcript_field(text, length, "Built:", build_date, sizeof build_date);
-        transcript_field(text, length, "Machine:", machine, sizeof machine);
-        info_state = INFO_KNOWN;
-    } else {
-        info_state = INFO_FAILED;
+    static struct hwinfo_system sys;    /* ~3.5 KB: not on the stack */
+    static struct hwinfo_cpu cpu;
+    memset(&sys, 0, sizeof sys);
+    memset(&cpu, 0, sizeof cpu);
+    kernel_version[0] = build_date[0] = machine[0] = '\0';
+    long rc = hwinfo(HWINFO_SYSTEM, &sys, sizeof sys, 0);
+    if (rc >= 0) {
+        sys.kernel_name[sizeof sys.kernel_name - 1] = '\0';
+        sys.build_date[sizeof sys.build_date - 1] = '\0';
+        sys.build_commit[sizeof sys.build_commit - 1] = '\0';
+        strlcpy(kernel_version, sys.kernel_name, sizeof kernel_version);
+        snprintf(build_date, sizeof build_date, "%s%s%s", sys.build_date,
+                 sys.build_commit[0] ? ", commit " : "", sys.build_commit);
     }
-    compose();
+    long rc2 = hwinfo(HWINFO_CPU, &cpu, sizeof cpu, 0);
+    if (rc2 >= 0) {
+        cpu.hypervisor[sizeof cpu.hypervisor - 1] = '\0';
+        strlcpy(machine, cpu.hypervisor[0] ? cpu.hypervisor : "real hardware", sizeof machine);
+    }
+    /* Asked again on the next visit only if the kernel could not answer. */
+    info_known = rc >= 0 && rc2 >= 0;
 }
 
-static uint64_t work(uint64_t now)
+void about_kernel_facts(char *version, char *built, char *machine_out, size_t size)
 {
-    if (info_state != INFO_NOT_ASKED)
-        return UINT64_MAX;
-    if (now < info_retry_at)
-        return info_retry_at;
-    int err = shell_run("info", NULL, NULL, NULL, info_done);
-    if (err == -EBUSY) {
-        /* Another page's job (a keyboard layout, a password): after it. */
-        info_retry_at = now + INFO_RETRY_MS;
-        return info_retry_at;
-    }
-    if (err < 0) {
-        info_state = INFO_FAILED;
-        compose();
-        return UINT64_MAX;
-    }
-    info_state = INFO_ASKING;
-    return UINT64_MAX;
+    read_info();
+    strlcpy(version, kernel_version, size);
+    strlcpy(built, build_date, size);
+    strlcpy(machine_out, machine, size);
 }
 
 /* "This start": how the machine booted (read once per visit). */
@@ -430,11 +418,9 @@ static void enter(void)
     read_licences();
     if (cpu_model[0] == '\0')
         read_cpu_model();
-    if (info_state == INFO_FAILED)
-        info_state = INFO_NOT_ASKED;    /* try once more on each visit */
+    if (!info_known)
+        read_info();
     compose();
-    if (info_state == INFO_NOT_ASKED)
-        app_work_soon();
 }
 
 static bool tick(void)
@@ -482,13 +468,7 @@ static void paint_logo(void *user, struct gfx_surface *s, struct gfx_rect r,
 
 static const struct kui_painter logo_painter = { .paint = paint_logo, .version = 1 };
 
-static bool asking(void)
-{
-    return info_state == INFO_ASKING || info_state == INFO_NOT_ASKED;
-}
-
-/* Rows of the table by their numbers; a spinner where `info` hasn't
- * answered yet. */
+/* Rows of the table by their numbers. */
 static void rows(kui_ui *ui, const char *key, const int *which, int count)
 {
     part_card_open(ui, key);
@@ -496,14 +476,7 @@ static void rows(kui_ui *ui, const char *key, const int *which, int count)
         int r = which[i];
         if (i > 0)
             part_line(ui);
-        bool waiting = asking() && (r == ROW_VERSION || r == ROW_KERNEL || r == ROW_MACHINE);
-        if (waiting) {
-            part_row_open(ui, labels[r], NULL);
-            kui_spinner(ui, .key = kui_key("ctl"), .name = "Asking");
-            part_close(ui);
-        } else {
-            part_value(ui, labels[r], NULL, values[r]);
-        }
+        part_value(ui, labels[r], NULL, values[r]);
     }
     part_close(ui);
 }
@@ -536,7 +509,7 @@ static void view_about(kui_ui *ui)
     struct system_prefs prefs;
     app_system_prefs(&prefs);
     char version_line[80];
-    if (info_state == INFO_KNOWN && kernel_version[0] != '\0')
+    if (kernel_version[0] != '\0')
         snprintf(version_line, sizeof version_line, "Kernel %s, x86-64", kernel_version);
     else
         strlcpy(version_line, "x86-64", sizeof version_line);
@@ -715,7 +688,6 @@ const struct page page_about = {
     .view = view_about,
     .update = update,
     .tick = tick,
-    .work = work,
 };
 
 const struct page page_software = {
@@ -733,7 +705,6 @@ const struct page page_software = {
     .view = view_software,
     .update = update,
     .tick = tick,
-    .work = work,
 };
 
 const struct page page_hardware = {
@@ -748,5 +719,4 @@ const struct page page_hardware = {
     .view = view_hardware,
     .update = update,
     .tick = tick,
-    .work = work,
 };

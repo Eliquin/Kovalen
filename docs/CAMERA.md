@@ -176,7 +176,10 @@ interval, or a wrong size is thrown away (counted as damaged).
 
 ## 4. The camera layer and SYS_CAMERA
 
-One program at a time has the camera (`-EBUSY`). Its pictures go into
+One program at a time has the camera (`-EBUSY`). A stream that is
+ending (stopped, failed or closed, its device still being stopped) is
+waited for, up to 10 s, before an OPEN says `-EBUSY`: a program that
+closes its stream and opens the camera again at once gets it (K1140). Its pictures go into
 shared memory (three slots: writing, ready, held): the driver writes the
 next picture into a free slot; CAMERA_FRAME gives the newest ready one
 and holds it for the program until its next call, so it never reads a

@@ -276,7 +276,7 @@ laptop.
   kernel, what it is for, the devices it runs or why it could not start
   one, as the drivers reported it themselves - the services, and a text
   report with all of it to save or copy; only reads the hardware, never
-  writes it), **Terminal** (the shell in a window - as many as
+  writes it), **Terminal** (`kosh`, the shell, in a window - as many as
   you like, each with its own working directory, history, `su` and
   background jobs; programs started there print into it and read what is
   typed there; tabs, find in the scrollback, four colour schemes, a
@@ -969,7 +969,7 @@ Read the files in the order the computer runs them:
 | 82g | `src/fs/exfat_format.c`, `exfat_mkfs.c` | **Making exFAT:** a new volume from Microsoft's specification - the boot region and its checksum, Windows' cluster sizes, 1 MiB alignment, the recommended up-case table, and a write order that leaves no half-made volume behind |
 | 83 | `user/programs/files/menu.c`, `properties.c` | **Right-click menus and Properties:** kui menus built from one list of commands; Properties as a kui window counting a huge folder as a task (a queue, not recursion); showing only what the kernel would allow, and the permission boxes the person's alone |
 | 84 | `src/proc/terminal.h`, `terminal.c` | **Terminals:** a pseudo-terminal - two rings, a foreground of its own, hanging up when the window closes |
-| 85 | `src/shell/common.h` (`struct shell_session`), `shell.c` (`shell_terminal_main`) | Many shells at once: everything a shell remembers moved into a session; where `kprintf` goes (`src/lib/kprintf.c`) |
+| 85 | `src/shell/common.h` (`struct shell_session`), `src/proc/terminal.c` (`sys_terminal_open`) | A terminal's shell is `kosh`, a child of the window's program (audit 13: it was the kernel shell in a kernel thread, outside the window's rules); the kernel shell is the console's alone; where `kprintf` goes (`src/lib/kprintf.c`) |
 | 86 | `user/programs/terminal/grid.c`, `main.c` | **The Terminal window:** the same escape codes as the console, scrollback in a ring of lines, selecting across wrapped lines |
 | 87 | `user/programs/settings/settingsapp.h`, `main.c`, `shell.c` | **The Settings app:** immediate-mode controls (one list for drawing, clicks and Tab); doing what a program has no system call for by driving the shell in a hidden terminal, like `expect` |
 | 88 | `user/look/look.h`, `look.c`, `edit.h`, `edit.c` | **The apps' shared look:** one palette and stateless controls (buttons, fields, menus, slim scroll bars, sliders) that any app can draw - and hit-test with the same arithmetic; the one-line field's editing (UTF-8 caret, selection, clipboard; ASCII-only and password fields, drawn as dots) on a buffer the caller owns, for every one-line field of the desktop, Files, Notepad and Settings |
@@ -1166,8 +1166,9 @@ Date & Time the clock's 24-hour or AM/PM format, seconds and date,
 Wi-Fi scans (in the background, the window stays live), connects with a
 password, disconnects, and for saved networks sets auto-join, a priority
 and Forget, Network shows the addresses, the firewall and lets you pick
-your own DNS servers, and Settings remembers the page and the window size. **The Terminal** is the same shell as the
-console, in a window: right-click the desktop for "Open terminal", or in
+your own DNS servers, and Settings remembers the page and the window size. **The Terminal** runs `kosh`, the shell, in a window -
+a program of yours, under every rule your programs are under (the
+console's kernel shell is only the rescue console): right-click the desktop for "Open terminal", or in
 Files right-click the empty list or a place for "Open terminal here".
 Select text by dragging (past the top or bottom edge it scrolls),
 double-click for a word, triple-click for a line, Shift+click to extend;
@@ -1764,12 +1765,25 @@ stick: `mount nvme0p2 /windows`, `mount usb0 /rescued`, then
 it first lists the whole folder and checks the stick has room (nothing
 is copied otherwise; the room counts one file already there being made
 again, since a changed copy is replaced only after the new one is
-checked), copies each file into NAME.part, reads it back from the disk
-and compares SHA-256 hashes before naming it NAME (an older NAME is kept
-until then, and put back if that fails), skips a file that can't be read
-(a bad sector: tried twice) and goes on, and lists the skipped ones in
-`/rescued/recover-report.txt` - said only once the report is on the
-stick. If part of the folder can't be listed (a folder with a bad
+checked), copies each file into its own folder on the stick
+(`.recover-staging`, removed at the end), reads it back from the disk
+and compares SHA-256 hashes before putting it in place as NAME (an older
+NAME is replaced in one step, never lost on the way; a file named
+`photo.jpg.old` or `.part` is a file like any other), skips a file that
+can't be read (a bad sector: tried twice) and goes on, and lists the
+skipped ones in `/rescued/recover-report.txt` - said only once the
+report is on the stick. It never follows a link on the stick: a link
+where a file or folder goes is refused or, for a link it copies, put
+back. On a FAT or exFAT stick a name the stick can't hold gets one it
+can - a character FAT refuses (`"*/:<>?\|`, control characters) and a
+trailing dot or space become `_`, and of names that differ only in case
+(`Notes` and `notes`) the later one becomes `notes (2)` - each said and
+listed in the report (*Complete, with names changed*); a folder it
+can't make is skipped with all in it, listed, and the rest goes on. A
+stick holding unfinished copies from a run cut off by a power cut asks
+for `fsck` first (on FAT a cut rename can leave two names on the same
+space). Names from the disk being rescued are shown with control
+characters as `\xNN`. If part of the folder can't be listed (a folder with a bad
 sector, a path too long for the stick, too little memory), nothing is
 copied and it says what was missed; `recover --partial SOURCE DEST`
 copies what can be seen anyway. The last line says how it ended:
@@ -1792,13 +1806,22 @@ Before copying from a disk that misbehaves, `hw disks` shows an NVMe
 disk's own health report (SMART): a verdict, wear, spare blocks,
 temperature, media errors and unsafe shutdowns. *FAILING* means copy
 what matters off it now. `sysmon --print disks` prints the same.
-For such a disk, `sudo image nvme0 /rescued/nvme0.img` first copies the
-whole disk (or one partition) into a file, 1 MiB at a time; a part that
-can't be read is tried again sector by sector, and sectors that still
-fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
-format). It shows MB/s, the time left and the bad sectors; Ctrl+C stops
-it with the map saved, and `image --resume nvme0 /rescued/nvme0.img`
-continues and tries the bad sectors once more. The map's comments say
+For such a disk, `sudo image nvme0 /rescued/nvme0.img` copies the
+whole disk (or one partition) into a file in GNU ddrescue's order, so
+what reads easily is safe before the disk is worn on what doesn't:
+first 1 MiB at a time, skipping ahead past a part that fails (further
+after each failure in a row), then what was skipped; then each failed
+part is trimmed - read from both ends in to its first bad sector - and
+what is between scraped, 4 KiB and then sector by sector. Sectors that
+still fail become zeros, listed in `nvme0.img.map` (GNU ddrescue's map
+format, with its states kept: copied, bad, not tried, not trimmed, not
+scraped - a ddrescue map continues here). It shows MB/s, the time left,
+the phase and the bad sectors; Ctrl+C stops it at once, even while a
+read hangs on the dying disk, with the map saved, and `image --resume
+nvme0 /rescued/nvme0.img` continues and tries the bad sectors once
+more. The source is only read - not even data the cache still holds
+for it is written onto it: the image is the disk as it is, and it says
+so (unmount the disk first for an image with that data). The map's comments say
 which disk it is of (size, model, the partition's place, the disk's id
 and the volume's serial number): `--resume` refuses another disk -
 changing nothing - and when it can't tell (a disk with no id, or a map
@@ -1816,7 +1839,8 @@ ended: *Complete and verified*, *Complete*, *Complete with unreadable
 sectors* (never "verified": those are zeros), *Interrupted* (with the
 command that continues), *Source disappeared*, *Destination failure* or
 *Verification failed*. It never writes to the
-disk it reads, and refuses a file on that same disk, a stick without
+disk it reads, and refuses a file on that same disk (an encrypted
+volume on it counts as that disk too, for `recover` as well), a stick without
 room, or FAT32 for an image of 4 GiB or more (use exFAT). An image of a
 BitLocker partition stays encrypted.
 An exFAT stick that Windows or a camera didn't unmount cleanly is mounted

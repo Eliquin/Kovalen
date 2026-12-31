@@ -345,6 +345,21 @@ static int selftest(void)
     return failures == 0 ? 0 : 1;
 }
 
+/* root's password still the encrypted homes' recovery key (a login used
+ * it to open them): said at every start of a root shell until it is
+ * changed, as the console's shell does (shell/homes_cmds.c). Only root
+ * may ask (DISK_HOMES_STATUS); anyone else is never told. */
+static void remind_of_recovery_key(void)
+{
+    struct disk_homes_status st;
+    if (kosh.me.uid != 0 || disk_homes_status(&st) < 0 ||
+        !(st.flags & DISK_HOMES_ROOT_IS_KEY))
+        return;
+    printf("\x1b[91mroot's password is still the RECOVERY KEY (a login used it to open the "
+           "homes).\x1b[0m\nChoose a new one now with 'passwd'. Until you do, this reminder "
+           "comes at every login.\n\n");
+}
+
 /* -------------------------------------------------------------- main -- */
 
 int main(int argc, char **argv)
@@ -395,6 +410,7 @@ int main(int argc, char **argv)
     struct signal_action ignore = { .handler = SIGNAL_IGNORE };
     signal_action(SIGINT, &ignore, NULL);
     printf("Kovalen shell. Type 'help' to see what you can do, 'exit' to close.\n\n");
+    remind_of_recovery_key();
     while (!kosh.ended) {
         jobs_reap(true);
         if (!read_typed_line(line, sizeof line))

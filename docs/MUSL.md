@@ -440,9 +440,12 @@ F1 `ESC O P`, F5 `ESC [ 15 ~` ...).
   the 9th program one inside the other gets EBUSY); when it ends -
   exit, crash, kill, `process_exit` in every case - the mode before
   comes back, with those of programs it started that still run. The
-  kernel shell also goes back to the default before every prompt (and
+  console's shell also goes back to the default before every prompt (and
   before a password), so it can never be left raw, without echo or
-  without Ctrl+C. `CONSOLE_MODE_GET` reports `depth`: how many running
+  without Ctrl+C; kosh (every terminal window's shell) sets its own
+  prompt mode and gives it back (`CONSOLE_MODE_GIVE_BACK`) before a
+  program starts, so a musl program finds depth 0 and takes Linux's
+  line mode with echo. `CONSOLE_MODE_GET` reports `depth`: how many running
   programs have set a mode (0: the default, nobody).
 * **The Terminal app** sends key events (`TERMINAL_INPUT_KEYS`), so the
   kernel translates them by the mode: nothing changes in how it sends
