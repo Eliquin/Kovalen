@@ -25,6 +25,10 @@
  * The file is open only while a flush runs, so a disk can leave between
  * two flushes; homes_detach tells it first (logkeep_detach) and waits for
  * a flush in progress. A crash loses at most the last FLUSH_MS.
+ *
+ * THE SHUTDOWN RECORD (K1105): beside the logs, Kovalen/Logs/shutdown.rec
+ * says how the last shutdown ended; it is read at the first attach of a
+ * start, before this start's first lines are written (shell/power_record.h).
  */
 #ifndef FS_LOGKEEP_H
 #define FS_LOGKEEP_H

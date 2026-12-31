@@ -766,8 +766,24 @@ int storage_forget(struct block_device *disk)
  * mounted until the log's last lines are written. */
 static char log_volume[FILE_PATH_MAX];
 
-int storage_shutdown_begin(void)
+/* A failed write found by `step`: said, and the disks named in `r`. */
+static void shutdown_unwritten(struct storage_shutdown_report *r, const char *step)
 {
+    char disks[sizeof r->disks];
+    block_unwritten_disks(disks, sizeof disks);
+    klog_fail("storage: %s failed: not everything could be written%s%s", step,
+              disks[0] ? " - refused by " : "", disks);
+    if (r == NULL)
+        return;
+    r->unwritten = true;
+    if (disks[0] != '\0')
+        strlcpy(r->disks, disks, sizeof r->disks);
+}
+
+int storage_shutdown_begin(struct storage_shutdown_report *report)
+{
+    if (report != NULL)
+        memset(report, 0, sizeof *report);
     /* First: a disk away for a moment (K710) is not waited for any more -
      * the syncs below would otherwise sit out its time-out. */
     block_set_shutting_down(true);
@@ -778,26 +794,48 @@ int storage_shutdown_begin(void)
     security_logs_close();              /* no more log lines; "stopped cleanly" (K440) */
     random_seed_shutdown();             /* a fresh seed for the next start */
     logkeep_flush();                    /* the log so far, in case a sync hangs */
-    vfs_sync_all();
+    /* K1104: each write's result is kept - they used to be dropped, and
+     * the shutdown said "written" whatever happened. */
+    if (vfs_sync_all() < 0)
+        shutdown_unwritten(report, "writing the volumes");
     /* Every volume but the kept log's: what this finds (a volume still in
      * use) is said before the log's last write (audit 13: those lines
      * used to come after it, so only the serial line had them). */
     if (!logkeep_mount_path(log_volume, sizeof log_volume))
         log_volume[0] = '\0';
-    return vfs_unmount_all_but(log_volume[0] != '\0' ? log_volume : NULL);
+    int busy = vfs_unmount_all_but(log_volume[0] != '\0' ? log_volume : NULL);
+    storage_shutdown_check_disks(report);
+    if (report != NULL)
+        report->busy = busy;
+    return busy;
 }
 
-int storage_shutdown_end(void)
+void storage_shutdown_check_disks(struct storage_shutdown_report *report)
+{
+    /* Every disk's cache written and flushed now, while the log can still
+     * say what failed: a disk whose writes failed (or were lost, WHEN
+     * WRITES FAIL) makes this fail too. */
+    char ignored[8];
+    if ((block_sync(NULL) < 0 || block_unwritten_disks(ignored, sizeof ignored) > 0) &&
+        (report == NULL || !report->unwritten))
+        shutdown_unwritten(report, "writing the disks");
+}
+
+int storage_shutdown_end(struct storage_shutdown_report *report)
 {
     logkeep_flush();                    /* the log's last lines */
     int failures = vfs_unmount_all();   /* the log's volume too now */
-    block_sync(NULL);
+    /* (Said on the serial line only from here: the log's volume is gone.) */
+    if (block_sync(NULL) < 0 && (report == NULL || !report->unwritten))
+        shutdown_unwritten(report, "writing the last data");
     vault_shutdown();                   /* the encrypted volumes' keys: wiped */
+    if (report != NULL)
+        report->busy = failures;
     return failures;
 }
 
 int storage_shutdown(void)
 {
-    storage_shutdown_begin();
-    return storage_shutdown_end();
+    storage_shutdown_begin(NULL);
+    return storage_shutdown_end(NULL);
 }

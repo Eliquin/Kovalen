@@ -2,8 +2,8 @@
 # of outside input (included by the GNUmakefile after the storage fuzzers,
 # whose FUZZ_* settings and tools/fuzz/driver.c it uses).
 #
-#   make fuzz-boot-quick   both targets for a few seconds; part of `make test`
-#   make fuzz-boot         both targets for FUZZ_TIME seconds (default 300)
+#   make fuzz-boot-quick   every target for a few seconds; part of `make test`
+#   make fuzz-boot         every target for FUZZ_TIME seconds (default 300)
 #   make fuzz-boot-list    one target: list or path
 #
 # list: the list of hashes (src/boot/boot_policy.c: read, bound, looked up,
@@ -13,20 +13,23 @@
 #       command line copy).
 # seed: the saved random seed's file and its ledger (src/lib/
 #       random_seed_file.c), as a damaged or hostile system volume holds them.
+# shutrec: the record of the last shutdown (src/lib/shutdown_record.c,
+#       K1105), read from the system volume at every start.
 # The code is compiled for the host as it is, from src/, with nothing in
 # its place: both files are pure (no kernel services). Seeds come from
 # make_seeds.py into build/fuzz/seeds-boot, never kept in git; crashes
 # land in build/fuzz/crashes/boot-TARGET.
 
 FUZZ_BOOT_SRC     := tools/fuzz/boot
-FUZZ_BOOT_TARGETS := list path seed
+FUZZ_BOOT_TARGETS := list path seed shutrec
 FUZZ_BOOT_KIND_list := 0
 FUZZ_BOOT_KIND_path := 1
 FUZZ_BOOT_KIND_seed := 2
+FUZZ_BOOT_KIND_shutrec := 3
 FUZZ_BOOT_CODE    := src/boot/boot_policy.c src/boot/boot_input.c src/lib/blake2b.c src/lib/format.c \
-                     src/lib/random_seed_file.c
+                     src/lib/random_seed_file.c src/lib/shutdown_record.c src/lib/crc32.c
 FUZZ_BOOT_DEPS    := src/boot/boot_policy.h src/boot/boot_info.h src/lib/blake2b.h \
-                     src/lib/random_seed_file.h \
+                     src/lib/random_seed_file.h src/lib/shutdown_record.h src/lib/crc32.h \
                      src/lib/format.h src/lib/string.h $(FUZZ_BOOT_SRC)/fuzz.mk
 
 define fuzz_boot_target

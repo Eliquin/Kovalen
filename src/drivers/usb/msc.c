@@ -228,6 +228,10 @@ struct msc_disk {
     struct list_node node;              /* msc_disks, then msc_gone
                                            (msc_lock)                      */
     uint64_t gone_until;                /* on msc_gone: dropped then (ticks) */
+    /* K1174 (msc_lock): block_unregister gave up waiting for a leaked
+     * reference (BLOCK_UNREGISTER_LATER) - the memory is freed only after
+     * msc_release, and if the gone list dropped it first, by it. */
+    bool     orphaned, block_released, free_deferred;
 };
 
 /* Every USB disk registered, for reattach. Taken before a disk's
@@ -795,8 +799,10 @@ int msc_test_flush(const struct msc_transport *t, bool *no_cache_sync)
     return result;
 }
 
+static void msc_release(struct block_device *dev);
 static const struct block_ops msc_ops = {
     .read = msc_read, .write = msc_write, .flush = msc_flush, .shutdown = msc_shutdown,
+    .release = msc_release,
 };
 
 /* Copy a space-padded SCSI text field, trimmed. */
@@ -1006,6 +1012,28 @@ static void disk_free(struct msc_disk *d)
     kfree(d);
 }
 
+/* A lost disk leaves the gone list (msc_lock held): freed - unless the
+ * block layer still holds it (K1174), then msc_release frees it. */
+static void gone_free_locked(struct msc_disk *d)
+{
+    if (d->orphaned && !d->block_released)
+        d->free_deferred = true;
+    else
+        disk_free(d);
+}
+
+/* ops->release (K1174): the last reference to an orphaned disk is back. */
+static void msc_release(struct block_device *dev)
+{
+    struct msc_disk *d = dev->driver_data;
+    mutex_lock(&msc_lock);
+    d->block_released = true;
+    bool free_now = d->free_deferred;
+    mutex_unlock(&msc_lock);
+    if (free_now)
+        disk_free(d);
+}
+
 /* Could `fresh` be the disk `c` was, by what the device says of itself?
  * (The content is compared after this, same_content.) */
 static bool same_identity(const struct msc_disk *c, const struct msc_disk *fresh)
@@ -1151,7 +1179,7 @@ static void prune_gone_locked(void)
         if (now >= x->gone_until) {
             list_remove(&x->node);
             gone_count--;
-            disk_free(x);
+            gone_free_locked(x);
         }
         n = next;
     }
@@ -1297,7 +1325,8 @@ static void lose(struct msc_disk *d)
     klog_info("USB disk %s unplugged", d->dev.name);
     d->dev.detached = true;
     bool told = false;
-    while (storage_forget(&d->dev) < 0) {
+    int forgot;
+    while ((forgot = storage_forget(&d->dev)) < 0) {
         if (!told)
             klog_warn("%s: files are still open there; it is released when they're closed",
                       d->dev.name);
@@ -1310,6 +1339,10 @@ static void lose(struct msc_disk *d)
     uint64_t window = (uint64_t)__atomic_load_n(&reattach_ms, __ATOMIC_RELAXED) +
                       GONE_WAIT_MS + CANDIDATE_WAIT_MS;
     mutex_lock(&msc_lock);
+    /* K1174: a reference not given back - the block layer frees it
+     * through msc_release, never before (msc_release may have come
+     * already: then block_released is set and this changes nothing). */
+    d->orphaned = forgot == BLOCK_UNREGISTER_LATER;
     list_remove(&d->node);
     prune_gone_locked();
     if (gone_count == GONE_KEPT) {
@@ -1318,7 +1351,7 @@ static void lose(struct msc_disk *d)
             gone_overflow_until = oldest->gone_until;
         list_remove(&oldest->node);
         gone_count--;
-        disk_free(oldest);
+        gone_free_locked(oldest);
     }
     d->gone_until = timer_deadline_ms(window);
     list_push_back(&msc_gone, &d->node);

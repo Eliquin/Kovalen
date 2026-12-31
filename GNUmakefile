@@ -1154,7 +1154,7 @@ host-tests: $(addprefix build/host/string_test-,$(HOST_STRING_VARIANTS))
 LIB_HOST_SOURCES := src/lib/unicode.c src/lib/format.c src/lib/time.c src/lib/dns.c \
                     src/lib/log_chain.c src/lib/sha256.c src/lib/entropy_health.c \
                     src/lib/random_seed_file.c src/lib/blake2b.c src/lib/crc32.c \
-                    src/lib/safe_name.c user/lib/json_text.c
+                    src/lib/safe_name.c src/lib/shutdown_record.c user/lib/json_text.c
 build/host/errno_codes.h: src/abi/errno.h GNUmakefile
 	@mkdir -p $(dir $@)
 	@sed -n 's/^#define \(E[A-Z0-9]*\) .*/X(\1)/p' $< > $@.new && mv $@.new $@

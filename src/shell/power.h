@@ -20,12 +20,17 @@
  *             program may start (process_spawns_close); every program is
  *             asked to stop (SIGTERM), the stubborn are killed
  *   WORK      the kernel's own disk work finishes: the disk manager's job
- *             (a check is cancelled; a job that writes runs to its end),
+ *             (a check is cancelled; a repair stops at its next safe step,
+ *             what it fixed written - K1212; another job that writes runs
+ *             to its end),
  *             the console's long commands (fsck repair, image, recover:
  *             power_hold; each sees the shutdown and stops at its next
  *             safe step), disks still claimed - waited for, bounded
  *   NETWORK   the access point told goodbye
- *   STORAGE   every volume written and unmounted, the kept log written
+ *   STORAGE   every volume written and unmounted, the kept log written;
+ *             what could not be written is said - in the log, on the
+ *             shutdown screen (a second line, held POWER_SCREEN_MS) and in
+ *             the record - never "written" regardless (K1104)
  *   DISKS     the disks told the power is going
  *   HOLD      the shutdown screen's least time (not when urgent)
  *   OFF       switching off or restarting: the point of no return. Watched
@@ -33,6 +38,12 @@
  *             or _S5 hung, say), the kernel says it is safe to turn the
  *             computer off, stops the HPET NMI watchdog (it would reset a
  *             halted release machine), halts every CPU and stops
+ *
+ * THE RECORD (K1105, shell/power_record.h): each phase up to STORAGE, the
+ * end (DONE, with what failed) and a cut (CUT) are written to a small
+ * file on the system disk, read and logged at the next start, and shown
+ * to programs (HWINFO_POWER's `shutdown`, `power state`) with the phase
+ * on its way now (K1101).
  *
  * Each phase is timed and logged. A save that hangs (a dead USB bridge,
  * a controller that stopped answering) can't leave "Shutting down..." up
@@ -56,6 +67,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "abi/init.h"
+#include "abi/hwinfo.h"
 
 /* Ask for it from anywhere (a system call: SYS_POWER without initk, or
  * initk's INIT_POWER): a kernel thread does the save, so the program
@@ -131,10 +143,16 @@ struct power_state {
     unsigned         action;            /* POWER_OFF / POWER_RESTART; 0 none */
     bool             urgent;
     uint64_t         since_ms;          /* uptime when the phase began */
+    uint64_t         save_since_ms;     /* uptime the save began; 0 not yet */
     char             asked_by[48];      /* "the kernel console", "initk", ... */
     char             waiting_for[48];   /* WORK: what it waits for; "" */
 };
 void power_state_get(struct power_state *out);
+
+/* HWINFO_POWER version 4's `shutdown` (abi/hwinfo.h; K1101, K1105): the
+ * state above in the ABI's words, and how the last shutdown ended
+ * (shell/power_record.h). For anyone: nothing in it is private. */
+void power_shutdown_report(struct hwinfo_shutdown *out);
 
 /* Is a shutdown or restart on its way (any phase but NONE)? */
 bool power_shutting_down(void);
@@ -142,8 +160,9 @@ bool power_shutting_down(void);
 /*
  * Kernel work that writes to disks and must end before they are switched
  * off: the console's fsck repair, image and recover, the disk manager's
- * job. power_hold(what) before it starts: a hold number (>= 0), or -EBUSY
- * when a shutdown is already on its way (say so and don't start), or
+ * job. power_hold(what) before it starts: a hold number (>= 0), or
+ * -ESHUTTINGDOWN when a shutdown is already on its way (say so and don't
+ * start; K1106: not -EBUSY, it won't pass in this boot), or
  * -EAGAIN (POWER_HOLDS_MAX at once). power_release(hold) when it ended
  * (a negative hold is ignored, so a refused one can be released too).
  * The save's WORK phase waits for every hold (bounded), and long work
@@ -177,6 +196,7 @@ void power_release(int hold);
  * failure: the state is then left alone).
  */
 struct port;
+struct storage_shutdown_report;
 struct power_test_hooks {
     void (*phase[POWER_PHASE_COUNT])(unsigned action);
     void (*off)(unsigned action, bool by_deadline);
@@ -187,9 +207,18 @@ struct power_test_hooks {
     uint32_t     grace_ms, urgent_grace_ms, answer_ms;
     uint32_t     work_ms, urgent_work_ms;
     uint32_t     save_limit_ms, urgent_save_limit_ms;
+    /* The shutdown record (K1105) is written into this folder (NULL: no
+     * record at all in the test). */
+    const char  *record_folder;
+    /* The real STORAGE phase (phase[POWER_PHASE_STORAGE] NULL) calls
+     * these instead of storage_shutdown_begin/_end when set (K1104). */
+    int        (*storage_begin)(struct storage_shutdown_report *report);
+    int        (*storage_end)(struct storage_shutdown_report *report);
 };
 bool power_test_install(const struct power_test_hooks *hooks);
 /* How many times the save began since the last install. */
 uint32_t power_test_saves(void);
+/* The shutdown screen's second line (K1104: a failed write); "" none. */
+const char *power_test_screen_note(void);
 
 #endif
