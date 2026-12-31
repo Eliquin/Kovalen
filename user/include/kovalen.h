@@ -399,7 +399,9 @@ static inline long getcwd(char *buffer, size_t capacity)
 struct file_save {
     int  handle;                        /* write the new content here    */
     bool replacing;                     /* PATH was there                */
-    uint32_t mode;                      /* ... with these permissions    */
+    uint32_t mode;                      /* ... with these permissions
+                                         * (0 before commit: keep the
+                                         * mode set on `temp`)           */
     uint32_t uid, gid;                  /* ... this owner and group      */
     char path[FILE_PATH_MAX];
     char temp[FILE_PATH_MAX];

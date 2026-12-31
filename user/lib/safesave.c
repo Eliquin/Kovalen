@@ -92,7 +92,9 @@ int file_save_begin(struct file_save *s, const char *path)
         s->mode = info.mode & FILE_MODE_BITS;
         s->uid = info.uid;
         s->gid = info.gid;
-    } else if (err != -ENOENT) {
+    } else if (err == -ENOENT) {
+        s->mode = NEW_FILE_MODE;        /* as one made with file_open    */
+    } else {
         return err;
     }
     return make_temp(s);
@@ -153,7 +155,10 @@ static int settle_rights(const struct file_save *s)
     if (base < 0)
         return base;
     int err = 0;
-    struct file_rights rights = { s->replacing ? s->mode : NEW_FILE_MODE, FILE_RIGHTS_KEEP,
+    /* s->mode 0: the caller set the temporary's mode itself (file_chmod
+     * on s->temp, e.g. private over an old 0644 file) - keep it, as
+     * before audit 14 (kovalen.h). */
+    struct file_rights rights = { s->mode != 0 ? s->mode : FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP,
                                   FILE_RIGHTS_KEEP, 0 };
     if (s->replacing) {
         struct account_entry me;
@@ -166,7 +171,11 @@ static int settle_rights(const struct file_save *s)
             rights.gid = s->gid;
         }
     }
-    if (err == 0)
+    /* Nothing to set (mode 0 and the owner as it is): no call - the
+     * kernel refuses one that changes nothing (-EINVAL). */
+    bool nothing = rights.mode == FILE_RIGHTS_KEEP && rights.uid == FILE_RIGHTS_KEEP &&
+                   rights.gid == FILE_RIGHTS_KEEP;
+    if (err == 0 && !nothing)
         err = rights_result(file_rights_beneath(base, name, s->handle, &rights));
     handle_close(base);
     return err;

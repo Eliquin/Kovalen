@@ -411,7 +411,7 @@ static void test_replace_flags(void)
 
 /* Safe saving (safesave.c; audit 14, M2): the temporary is private
  * while the data goes in, the file keeps its mode (and, saved by root,
- * its owner), a new file gets 0644, and a mode that can't be set fails
+ * its owner), a new file gets 0644 (mode 0: the temporary's own), and a mode that can't be set fails
  * the save with the old file untouched. `rights`: the file system keeps
  * modes and owners per file (not FAT, exFAT). */
 static void test_safe_save(bool rights)
@@ -461,6 +461,25 @@ static void test_safe_save(bool rights)
     if (rights)
         EXPECT(info.mode & FILE_MODE_BITS, 0644);
     EXPECT(file_delete("s_new"), 0);
+    /* mode 0 (kovalen.h): the new file keeps the temporary's own mode -
+     * a caller that wants it private (Search's index) chmods the
+     * temporary and sets 0, over an old 0644 file and for a new one
+     * (the full test of int-854: both came out 0644). */
+    if (rights) {
+        EXPECT(put_text("s_priv", "old"), 0);
+        EXPECT(file_chmod("s_priv", 0644), 0);
+        const char *names[2] = { "s_priv", "s_priv_new" };
+        for (int i = 0; i < 2; i++) {
+            EXPECT(file_save_begin(&save, names[i]), 0);
+            EXPECT(file_chmod(save.temp, 0600), 0);
+            save.mode = 0;
+            EXPECT(file_save_write(&save, "secret", 6), 0);
+            EXPECT(file_save_commit(&save), 0);
+            EXPECT(file_lstat(names[i], &info), 0);
+            EXPECT(info.mode & FILE_MODE_BITS, 0600);
+            EXPECT(file_delete(names[i]), 0);
+        }
+    }
 }
 
 /*
