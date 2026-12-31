@@ -4,6 +4,7 @@
  *   kuitodo              the window
  *   kuitodo --selftest   the same app without a screen: clicks, undo; exit 0 when all is well
  *   kuitodo --window-test  in a window, driven by the kernel test's keys
+ *   kuitodo --exit-test    in a window, quits with a task still working
  */
 #include "kovalen.h"
 #include "kui_examples.h"
@@ -98,8 +99,75 @@ static void wt_update(kui_app *app, void *state, const struct kui_msg *m, void *
     }
 }
 
+/* --exit-test (src/proc/kuitest_test.c; audit 15, X14): the app quits
+ * while a task is still at work (as one stuck in I/O would be). The task
+ * sees it is asked to stop, waits half a second - kui_run is then waiting
+ * for it - and asks the desktop whether our window is still listed. It
+ * must be gone already: kui_run closes its windows before it waits for its
+ * tasks, so a stuck task leaves no frozen window on the screen. EXITED
+ * says "closed" or "shown". */
+#define EXITED "/tmp/kuitodo.exited"
+enum { ET_GO = 9100, ET_DONE };
+
+static bool et_listed(void)
+{
+    static struct wm_window_entry list[32];
+    long n = wm_list_windows(list, 32);
+    for (long i = 0; i < n; i++)
+        if (list[i].pid == getpid())
+            return true;
+    return false;
+}
+
+static int64_t et_work(void *data, const kui_task *task)
+{
+    (void)data;
+    while (!kui_task_cancelled(task))
+        sleep_ms(10);
+    /* kui_run is past its loop now; give it time to close what it closes
+     * before it waits for us (only this thread uses the desktop meanwhile) */
+    sleep_ms(500);
+    const char *seen = et_listed() ? "shown" : "closed";
+    int f = file_open(EXITED, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (f >= 0) {
+        (void)file_write(f, seen, strlen(seen));
+        handle_close(f);
+    }
+    return 0;
+}
+
+static int et_setup(struct kui_app *app, void *user)
+{
+    (void)user;
+    int id = kui_timer_start(app, ET_GO, 500, false);   /* the window is up by then */
+    return id > 0 ? 0 : id;
+}
+
+static void et_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    if (m->msg == ET_GO) {
+        if (!et_listed() || kui_task_start(app, ET_DONE, et_work, NULL) <= 0)
+            kui_quit(app, 1);           /* no window to test, or no task */
+        else
+            kui_quit(app, 0);           /* the task is still working */
+        return;
+    }
+    if (m->msg != ET_DONE)
+        todo_update(app, state, m, user);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--exit-test") == 0) {
+        todo_start(&wt_state);
+        struct kui_app_def def = { .size = sizeof def, .title = "To do - exit test",
+                                   .state = &wt_state, .state_size = sizeof wt_state,
+                                   .view = todo_view, .update = et_update, .setup = et_setup,
+                                   .width = 320, .height = 240 };
+        int code = kui_run_app(&def);
+        printf("kuitodo: exit test code %d\n", code);
+        return code == 0 ? 0 : 1;
+    }
     if (argc == 2 && strcmp(argv[1], "--window-test") == 0) {
         todo_start(&wt_state);
         struct kui_app_def def = { .size = sizeof def, .title = "To do", .state = &wt_state,

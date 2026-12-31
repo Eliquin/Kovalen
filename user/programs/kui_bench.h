@@ -19,6 +19,14 @@
  *   paint/sample_S        painting the sample window whole
  *   paint/text_heavy_S    painting the text-heavy view whole
  *   paint/custom_image_S  64 painters' rectangles and 16 scaled images
+ * and three the audit 15 fixes are measured by (each slow before them):
+ *   edit/click_long_S     a click in a text area's 20,000-character line,
+ *                         at its end (the click's place was O(n^2): F2)
+ *   tick/blink_2000_S     the caret's blink beside 2,000 texts and a
+ *                         16 KiB text area (each blink was a whole diff
+ *                         that hashed every text: F5)
+ *   paint/rects_2000_S    32 small damaged spots over 2,000 texts (each
+ *                         spot visited every container: F6)
  * Each is a time per operation (KBENCH ... ns_per_op, the src/test/kbench.h
  * line), judged on the fastest of its rounds by tools/bench_compare.py.
  */
@@ -26,6 +34,7 @@
 #define KUI_BENCH_H
 
 #include "programs/kuitest_sample.h"
+#include "kui/internal.h"               /* paint/rects: the damage list itself */
 
 #define KUI_BENCH_ROUNDS 15
 #define KUI_BENCH_MAX    64             /* results kept for the self-test     */
@@ -206,6 +215,67 @@ static void kui_bench_custom_view(kui_ui *ui)
     }
 }
 
+/* audit 15: a click in a long line, the blink, damage in spots */
+static char kui_bench_line[20001];
+
+static void kui_bench_line_view(kui_ui *ui)
+{
+    kui_textarea(ui, kui_bench_line, KUI_KEY("line"), .width = KUI_GROW, .height = KUI_GROW,
+                 .msg = 1);
+}
+
+static void kui_bench_frame_line(struct kui_bench_ctx *c)
+{
+    kui_begin(c->ui, c->width, c->height);
+    kui_bench_line_view(c->ui);
+    if (kui_end(c->ui) != 0)
+        c->frames_failed++;
+}
+
+static void kui_bench_send(kui_ui *ui, uint32_t kind, int32_t x, int32_t y, uint32_t key,
+                           uint32_t mods)
+{
+    struct kui_event e = { .size = sizeof e, .kind = kind, .x = x, .y = y, .button = 1,
+                           .key = key, .modifiers = mods };
+    (void)kui_event(ui, &e);
+}
+
+static void kui_bench_click_long(struct kui_bench_ctx *c)
+{
+    /* near the window's right edge: the line's end is in sight there */
+    kui_bench_send(c->ui, KUI_EV_POINTER_DOWN, c->width - 20, 10, 0, 0);
+    kui_bench_send(c->ui, KUI_EV_POINTER_UP, c->width - 20, 10, 0, 0);
+}
+
+static void kui_bench_blink_view(kui_ui *ui)
+{
+    kui_column(ui, KUI_KEY("blink"), .width = KUI_GROW, .gap = 2) {
+        kui_textarea(ui, kui_bench_long_text, KUI_KEY("area"), .width = KUI_GROW,
+                     .height = KUI_FIXED(60), .msg = 1);
+        kui_bench_texts_view(ui);
+    }
+}
+
+static uint64_t kui_bench_clock;
+
+static void kui_bench_blink(struct kui_bench_ctx *c)
+{
+    /* the caret's two halves in turn, inside the 10 s it blinks for */
+    kui_bench_clock += 530;
+    if (kui_bench_clock >= 9000)
+        kui_bench_clock = 1000;         /* (an even step: the turns stay apart) */
+    (void)kui_tick(c->ui, kui_bench_clock);
+}
+
+static void kui_bench_rects(struct kui_bench_ctx *c)
+{
+    for (int32_t k = 0; k < 32; k++)    /* spots apart: none merge */
+        gfx_damage_add(&c->ui->damage,
+                       gfx_rect_make(8 + (k % 8) * (c->width / 8), 8 + (k / 8) * (c->height / 4),
+                                     6, 6));
+    kui_paint(c->ui, c->surface, false);
+}
+
 /* ----------------------------------------------------------- the runs -- */
 
 /* TK9: measure under the person's high contrast (forced colours: every
@@ -295,6 +365,38 @@ static void kui_bench_scale(struct kui_bench *b, uint32_t scale, struct gfx_surf
     snprintf(name, sizeof name, "paint/custom_image_%u", scale);
     kui_bench_run(b, &c, name, kui_bench_paint_all);
     kui_destroy(c.ui);
+
+    if (!kui_bench_scene(&c, scale, 640, 400)) {
+        b->failures++;
+        return;
+    }
+    kui_bench_frame_line(&c);
+    kui_bench_send(c.ui, KUI_EV_POINTER_DOWN, 10, 10, 0, 0);    /* the keys, */
+    kui_bench_send(c.ui, KUI_EV_POINTER_UP, 10, 10, 0, 0);
+    kui_bench_send(c.ui, KUI_EV_KEY_DOWN, 0, 0, KUI_KEY_END, KUI_MOD_CTRL);  /* the end */
+    kui_bench_frame_line(&c);
+    snprintf(name, sizeof name, "edit/click_long_%u", scale);
+    kui_bench_run(b, &c, name, kui_bench_click_long);
+    b->failures += c.frames_failed > 0;
+    kui_destroy(c.ui);
+
+    if (!kui_bench_scene(&c, scale, 640, 400)) {
+        b->failures++;
+        return;
+    }
+    kui_begin(c.ui, c.width, c.height);
+    kui_bench_blink_view(c.ui);
+    b->failures += kui_end(c.ui) != 0;
+    kui_bench_send(c.ui, KUI_EV_POINTER_DOWN, 10, 10, 0, 0);    /* the area's caret */
+    kui_bench_send(c.ui, KUI_EV_POINTER_UP, 10, 10, 0, 0);
+    kui_bench_clock = 1000;
+    (void)kui_tick(c.ui, kui_bench_clock);  /* the blink starts here */
+    snprintf(name, sizeof name, "tick/blink_2000_%u", scale);
+    kui_bench_run(b, &c, name, kui_bench_blink);
+    kui_paint(c.ui, surface, true);
+    snprintf(name, sizeof name, "paint/rects_2000_%u", scale);
+    kui_bench_run(b, &c, name, kui_bench_rects);
+    kui_destroy(c.ui);
 }
 
 /* Every result at 100 % and 200 %: 0, or how many scenes failed. The
@@ -304,6 +406,9 @@ static int kui_bench_all(struct kui_bench *b, struct gfx_surface *surface)
     for (size_t i = 0; i < sizeof kui_bench_long_text - 1; i++)
         kui_bench_long_text[i] = (i % 61 == 60) ? '\n' : (char)('a' + (char)(i % 26));
     kui_bench_long_text[sizeof kui_bench_long_text - 1] = '\0';
+    for (size_t i = 0; i < sizeof kui_bench_line - 1; i++)
+        kui_bench_line[i] = (char)('a' + (char)(i % 26));     /* one line */
+    kui_bench_line[sizeof kui_bench_line - 1] = '\0';
     for (int y = 0; y < 128; y++)
         for (int x = 0; x < 128; x++)
             kui_bench_picture_pixels[y * 128 + x] =
@@ -314,7 +419,7 @@ static int kui_bench_all(struct kui_bench *b, struct gfx_surface *surface)
     kui_bench_scale(b, 200, surface);
     /* the self-test's sense checks: every result measured, none zero, and
      * repainting one label costs less than painting the window whole */
-    if (b->results != 16)
+    if (b->results != 22)
         b->failures++;
     for (uint32_t i = 0; i < b->results; i++)
         if (b->min_ns[i] == 0)

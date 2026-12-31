@@ -226,6 +226,27 @@ size_t gfx_text_fit(const struct gfx_font *font, const char *text, size_t length
     return length;
 }
 
+size_t gfx_text_nearest(const struct gfx_font *font, const char *text, size_t length,
+                        int32_t x)
+{
+    const char *p = text, *end = text + length;
+    int64_t pen = 0;
+    size_t best = 0;
+    int64_t best_gap = x < 0 ? -(int64_t)x : x;
+    while (p < end) {
+        pen += advance_of(font, gfx_utf8_next(&p, end));
+        int64_t gap = (int64_t)pen_pixels(pen) - x;
+        if (gap >= 0 && gap >= best_gap)
+            break;                      /* widths only grow: no nearer one */
+        gap = gap < 0 ? -gap : gap;
+        if (gap < best_gap) {
+            best_gap = gap;
+            best = (size_t)(p - text);
+        }
+    }
+    return best;
+}
+
 /* Length of text[0..length) without the spaces and tabs at its end. */
 static size_t trim_end(const char *text, size_t length)
 {
@@ -397,6 +418,12 @@ static void draw_aligned(struct gfx_surface *s, const struct gfx_font *font, str
 void gfx_draw_text_in(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
                       const char *text, enum gfx_align align, uint32_t color)
 {
+    gfx_draw_text_in_n(s, font, r, text, length_of(text), align, color);
+}
+
+void gfx_draw_text_in_n(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
+                        const char *text, size_t length, enum gfx_align align, uint32_t color)
+{
     if (gfx_rect_empty(r))
         return;
     /* Centre the line box (ascent + descent) in r. The box has room for
@@ -405,7 +432,6 @@ void gfx_draw_text_in(struct gfx_surface *s, const struct gfx_font *font, struct
     /* Only draw within r. */
     struct gfx_rect saved = s->clip;
     s->clip = gfx_rect_intersect(saved, r);
-    size_t length = length_of(text);
     size_t line = 0;
     while (line < length && text[line] != '\n')
         line++;
@@ -415,9 +441,8 @@ void gfx_draw_text_in(struct gfx_surface *s, const struct gfx_font *font, struct
 
 /* Lay out (and if `s` is set, draw) a wrapped paragraph; returns its height. */
 static int32_t wrap(struct gfx_surface *s, const struct gfx_font *font, struct gfx_rect r,
-                    const char *text, enum gfx_align align, uint32_t color)
+                    const char *text, size_t length, enum gfx_align align, uint32_t color)
 {
-    size_t length = length_of(text);
     size_t at = 0;
     int64_t y = r.y;
     int32_t width = r.w > 1 ? r.w : 1;
@@ -437,16 +462,29 @@ int32_t gfx_draw_text_wrapped(struct gfx_surface *s, const struct gfx_font *font
                               struct gfx_rect r, const char *text, enum gfx_align align,
                               uint32_t color)
 {
+    return gfx_draw_text_wrapped_n(s, font, r, text, length_of(text), align, color);
+}
+
+int32_t gfx_draw_text_wrapped_n(struct gfx_surface *s, const struct gfx_font *font,
+                                struct gfx_rect r, const char *text, size_t length,
+                                enum gfx_align align, uint32_t color)
+{
     if (gfx_rect_empty(r))
-        return wrap(NULL, font, gfx_rect_make(r.x, r.y, r.w, 0), text, align, color);
+        return wrap(NULL, font, gfx_rect_make(r.x, r.y, r.w, 0), text, length, align, color);
     struct gfx_rect saved = s->clip;
     s->clip = gfx_rect_intersect(saved, r);
-    int32_t height = wrap(s, font, r, text, align, color);
+    int32_t height = wrap(s, font, r, text, length, align, color);
     s->clip = saved;
     return height;
 }
 
 int32_t gfx_text_wrapped_height(const struct gfx_font *font, const char *text, int32_t width)
 {
-    return wrap(NULL, font, gfx_rect_make(0, 0, width, 0), text, GFX_ALIGN_LEFT, 0);
+    return gfx_text_wrapped_height_n(font, text, length_of(text), width);
+}
+
+int32_t gfx_text_wrapped_height_n(const struct gfx_font *font, const char *text, size_t length,
+                                  int32_t width)
+{
+    return wrap(NULL, font, gfx_rect_make(0, 0, width, 0), text, length, GFX_ALIGN_LEFT, 0);
 }

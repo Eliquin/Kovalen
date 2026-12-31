@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "system_prefs.h"
 #include "kui/kui.h"
 #include "kui/internal.h"
@@ -7091,6 +7092,532 @@ static void test_spin_box_value(void)
     kui_destroy(ui);
 }
 
+/* -------------------------------------------------- audit 15 (kui) -- */
+
+/* F1: a password box with no .name is never named by its text - not in
+ * the meaning tree, not by kui_inspect; its placeholder names it, if any. */
+static void a15_password_frame(kui_ui *ui, const char *placeholder)
+{
+    kui_begin(ui, 300, 120);
+    kui_column(ui, KUI_KEY("root")) {
+        kui_password(ui, "hunter2", KUI_KEY("pw"), .msg = 2, .placeholder = placeholder);
+    }
+    CHECK(kui_end(ui) == 0, "the password frame");
+}
+
+static void a15_password_name(void)
+{
+    static char text[1 << 14];
+    kui_ui *ui = new_ui();
+    a15_password_frame(ui, NULL);
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "password id=") != NULL && strstr(text, "hunter2") == NULL,
+          "F1: an unnamed password in the meaning tree:\n%s", text);
+    kui_id pw = kui_child_id(kui_child_id(root_id(), kui_key("root")), kui_key("pw"));
+    kui_set_inspect(ui, true);
+    char *facts = NULL;
+    size_t length = 0;
+    CHECK(kui_inspect(ui, pw, &facts, &length) == 0 && facts != NULL, "F1: inspect it");
+    if (facts != NULL) {
+        CHECK(strstr(facts, "hunter2") == NULL, "F1: an unnamed password inspected:\n%s", facts);
+        free(facts);
+    }
+    a15_password_frame(ui, "Wi-Fi key");
+    kui_meaning(ui, text, sizeof text);
+    CHECK(strstr(text, "name=\"Wi-Fi key\"") != NULL && strstr(text, "hunter2") == NULL,
+          "F1: named by its placeholder:\n%s", text);
+    kui_destroy(ui);
+}
+
+/* F2: a click maps to the nearest character (the same as before the one-
+ * walk rewrite: ties to the earlier one), in a field, a password's dots
+ * and a text area's later line; and fast in a long line. */
+static uint32_t a15_caret_after_click(kui_ui *ui, kui_id id, int32_t dx, int32_t dy)
+{
+    struct gfx_rect r = rect_of(ui, id);
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_POINTER_DOWN, .button = 1,
+                           .x = r.x + dx, .y = r.y + dy };
+    kui_event(ui, &e);
+    e.kind = KUI_EV_POINTER_UP;
+    kui_event(ui, &e);
+    int32_t i = kui__node_of(ui, id);
+    const struct kui_edit *ed = i != KUI_NONE ? kui__edit_of(ui, i) : NULL;
+    return ed != NULL ? ed->caret : UINT32_MAX;
+}
+
+static char a15_long[60001];
+
+static void a15_click_frame(kui_ui *ui, const char *field, const char *area)
+{
+    kui_begin(ui, 640, 300);
+    kui_column(ui, KUI_KEY("root"), .width = KUI_GROW) {
+        kui_field(ui, field, KUI_KEY("f"), .width = KUI_GROW, .msg = 1);
+        kui_password(ui, "secret", KUI_KEY("p"), .name = "Key", .width = KUI_GROW, .msg = 1);
+        kui_textarea(ui, area, KUI_KEY("a"), .width = KUI_GROW, .height = KUI_FIXED(120),
+                     .msg = 1, .max_length = KUI_TEXT_MAX);
+    }
+    CHECK(kui_end(ui) == 0, "the click frame");
+}
+
+static void a15_click(void)
+{
+    kui_ui *ui = new_ui();
+    a15_click_frame(ui, "hello world", "first\nsecond line");
+    kui_id root = kui_child_id(root_id(), kui_key("root"));
+    kui_id f = kui_child_id(root, kui_key("f")), p = kui_child_id(root, kui_key("p"));
+    kui_id a = kui_child_id(root, kui_key("a"));
+    a15_caret_after_click(ui, f, 5, 5);     /* the editing states are made */
+    a15_caret_after_click(ui, p, 5, 5);
+    a15_caret_after_click(ui, a, 5, 5);
+    a15_click_frame(ui, "hello world", "first\nsecond line");
+    /* each answer against a brute measure from the editor's own font */
+    int32_t fi = kui__node_of(ui, f);
+    int32_t editor = KUI_NONE;
+    for (int32_t i = fi + 1; i < (int32_t)ui->node_count && ui->nodes[i].owner == fi; i++)
+        if (ui->nodes[i].kind == KUI_EDITOR)
+            editor = i;
+    CHECK(editor != KUI_NONE, "F2: the field's editor");
+    if (editor != KUI_NONE) {
+        const struct gfx_font *font = kui__font(ui, &ui->nodes[editor]);
+        int32_t base = ui->nodes[editor].r.x - rect_of(ui, f).x;
+        const char *t = "hello world";
+        for (int32_t x = -3; x < gfx_text_width(font, t) + 6; x++) {
+            uint32_t best = 0;
+            int32_t gap = x < 0 ? -x : x;
+            for (uint32_t k = 1; k <= 11; k++) {
+                int32_t g = gfx_text_width_n(font, t, k) - x;
+                g = g < 0 ? -g : g;
+                if (g < gap) {
+                    gap = g;
+                    best = k;
+                }
+            }
+            uint32_t got = a15_caret_after_click(ui, f, base + x, 5);
+            CHECK(got == best, "F2: x %d gives byte %u, not %u", (int)x, got, best);
+        }
+    }
+    /* dots: each a fixed width, the nearest edge */
+    uint32_t dots = a15_caret_after_click(ui, p, rect_of(ui, p).w - 4, 5);
+    CHECK(dots <= 6, "F2: a click right of the dots: %u", dots);
+    /* the text area's second line: from that line's start */
+    uint32_t second = a15_caret_after_click(ui, a, 6, 26);
+    CHECK(second >= 6 && second <= 7, "F2: the second line's first characters: %u", second);
+    /* a 60 000-character line: its end in sight, a click there is quick */
+    for (size_t i = 0; i < sizeof a15_long - 1; i++)
+        a15_long[i] = (char)('a' + (char)(i % 26));
+    a15_click_frame(ui, "x", a15_long);
+    kui_act(ui, a, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, KUI_KEY_END, KUI_MOD_CTRL);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint32_t at = a15_caret_after_click(ui, a, rect_of(ui, a).w - 30, 10);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    int64_t ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    CHECK(at > 59000 && at <= 60000, "F2: the click near the end: byte %u", at);
+    /* the quadratic walk took about 4 s here (ASan); one walk, a few ms */
+    CHECK(ms < 250, "F2: a click in a 60 000-character line took %lld ms", (long long)ms);
+    kui_destroy(ui);
+}
+
+/* F3 (and F10 through the app): undo keeps the person's typing and an
+ * agent's change to the same box apart, and names each. */
+struct a15_note { char text[64]; };
+
+static void a15_note_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)user;
+    const struct a15_note *s = state;
+    kui_field(ui, s->text, KUI_KEY("note"), .name = "Note", .msg = 1);
+}
+
+static void a15_note_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)user;
+    struct a15_note *s = state;
+    if (m->msg == 1 && m->text != NULL && m->text_len < sizeof s->text) {
+        memcpy(s->text, m->text, m->text_len);
+        s->text[m->text_len] = '\0';
+        kui_undoable(app);
+    }
+}
+
+static void a15_undo_attribution(void)
+{
+    static struct a15_note note;
+    memset(&note, 0, sizeof note);
+    struct kui_app_def def = { .size = sizeof def, .state = &note, .state_size = sizeof note,
+                               .view = a15_note_view, .update = a15_note_update };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "F3: app");
+    if (app == NULL)
+        return;
+    kui_app_frame(app, 300, 80);
+    kui_ui *ui = kui_app_ui(app);
+    kui_id id = find_by_name(ui, "textbox", "Note");
+    kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    type_into(app, "ab");
+    CHECK(kui_act_text(ui, id, "abX", 3, KUI_SOURCE_AGENT, 7) == 0, "F3: the agent writes");
+    kui_app_tick(app, 100);
+    kui_app_frame(app, 300, 80);
+    struct kui_undo_info top;
+    CHECK(strcmp(note.text, "abX") == 0, "F3: the agent's text: %s", note.text);
+    CHECK(kui_undo_peek(app, false, &top) && top.source == KUI_SOURCE_AGENT && top.agent == 7,
+          "F3: the newest step is the agent's (source %u agent %u)", top.source, top.agent);
+    CHECK(kui_undo(app) == 0 && strcmp(note.text, "ab") == 0,
+          "F3: undo takes back the agent's change alone: \"%s\"", note.text);
+    CHECK(kui_undo_peek(app, false, &top) && top.source == KUI_SOURCE_PERSON,
+          "F3: then the person's typing");
+    kui_app_frame(app, 300, 80);
+    /* the person types after the agent: a step of the person's again */
+    CHECK(kui_redo(app) == 0 && strcmp(note.text, "abX") == 0, "F3: redo");
+    kui_app_frame(app, 300, 80);
+    type_into(app, "Y");
+    CHECK(kui_undo_peek(app, false, &top) && top.source == KUI_SOURCE_PERSON,
+          "F3: the person's typing after it is the person's step");
+    CHECK(kui_undo(app) == 0 && strcmp(note.text, "abX") == 0,
+          "F3: and undone alone: \"%s\"", note.text);
+    kui_app_destroy(app);
+}
+
+/* F10: a waiting message of the person's never carries an agent's text,
+ * nor the agent's the person's, however late the program takes them. */
+static void a15_late_messages(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 80);
+    kui_field(ui, "", KUI_KEY("f"), .name = "Field", .msg = 1);
+    CHECK(kui_end(ui) == 0, "F10: frame");
+    kui_id id = find_by_name(ui, "textbox", "Field");
+    kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    type(ui, "a");
+    type(ui, "b");                       /* two of the person's, waiting */
+    CHECK(kui_act_text(ui, id, "XYZ", 3, KUI_SOURCE_AGENT, 5) == 0, "F10: the agent writes");
+    type(ui, "Q");                       /* the person again, after it */
+    struct kui_msg m;
+    char got[4][16];
+    uint32_t src[4], n = 0;
+    while (n < 4 && kui_message(ui, &m)) {
+        snprintf(got[n], sizeof got[n], "%.*s", (int)m.text_len, m.text);
+        src[n++] = m.source;
+    }
+    CHECK(n == 4, "F10: four messages: %u", n);
+    if (n == 4) {
+        CHECK(src[0] == KUI_SOURCE_PERSON && strcmp(got[0], "ab") == 0 &&
+              src[1] == KUI_SOURCE_PERSON && strcmp(got[1], "ab") == 0,
+              "F10: the person's waiting messages give the person's text: \"%s\" \"%s\"",
+              got[0], got[1]);
+        CHECK(src[2] == KUI_SOURCE_AGENT && strcmp(got[2], "XYZ") == 0,
+              "F10: the agent's gives the agent's: \"%s\"", got[2]);
+        CHECK(src[3] == KUI_SOURCE_PERSON && strstr(got[3], "Q") != NULL,
+              "F10: the person's after it: \"%s\"", got[3]);
+    }
+    kui_destroy(ui);
+}
+
+/* F11: a timer, a post and a task's post started by an agent's update
+ * are the agent's; by the person's, the program's. */
+enum { A15_GO = 1, A15_TIMER, A15_POST, A15_TASK_POST, A15_TASK_DONE };
+struct a15_seen { uint32_t source[8], agent[8]; int got[8]; };
+static kui_app *a15_app;
+
+static void a15_go_view(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_button(ui, "Go", KUI_KEY("go"), .msg = A15_GO);
+}
+
+static int64_t a15_poster(void *data, const kui_task *task)
+{
+    (void)task;
+    return kui_post(data, A15_TASK_POST, 0);
+}
+
+static void a15_go_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)user;
+    struct a15_seen *s = state;
+    if (m->msg == A15_GO) {
+        CHECK(kui_timer_start(app, A15_TIMER, 10, false) > 0, "F11: timer");
+        CHECK(kui_post(app, A15_POST, 0) == 0, "F11: post");
+        CHECK(kui_task_start(app, A15_TASK_DONE, a15_poster, app) > 0, "F11: task");
+        return;
+    }
+    if (m->msg < 8) {
+        s->source[m->msg] = m->source;
+        s->agent[m->msg] = m->agent;
+        s->got[m->msg]++;
+    }
+}
+
+static void a15_go(enum kui_source source, uint32_t agent)
+{
+    static struct a15_seen seen;
+    memset(&seen, 0, sizeof seen);
+    struct kui_app_def def = { .size = sizeof def, .state = &seen, .view = a15_go_view,
+                               .update = a15_go_update };
+    CHECK(kui_app_create(&def, &a15_app) == 0, "F11: app");
+    if (a15_app == NULL)
+        return;
+    kui_app_frame(a15_app, 200, 80);
+    kui_id go = find_by_name(kui_app_ui(a15_app), "button", "Go");
+    CHECK(kui_act(kui_app_ui(a15_app), go, KUI_ACT_PRESS, source, agent) == 0, "F11: press");
+    uint64_t now = 1000;
+    kui_app_tick(a15_app, now);
+    for (int i = 0; i < 100000 && (!seen.got[A15_TIMER] || !seen.got[A15_TASK_POST] ||
+                                   !seen.got[A15_TASK_DONE]); i++) {
+        now += 1;
+        kui_app_tick(a15_app, now);
+        sched_yield();
+    }
+    uint32_t want = source == KUI_SOURCE_AGENT ? KUI_SOURCE_AGENT : KUI_SOURCE_PROGRAM;
+    uint32_t want_agent = source == KUI_SOURCE_AGENT ? agent : 0;
+    for (int k = A15_TIMER; k <= A15_TASK_DONE; k++)
+        CHECK(seen.got[k] == 1 && seen.source[k] == want && seen.agent[k] == want_agent,
+              "F11: message %d after a press by source %u: got %d, source %u agent %u", k,
+              (unsigned)source, seen.got[k], seen.source[k], seen.agent[k]);
+    kui_app_destroy(a15_app);
+    a15_app = NULL;
+}
+
+/* F4: the blink never makes a tooltip late. */
+static void a15_blink_and_tip(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 120);
+    kui_column(ui, KUI_KEY("root")) {
+        kui_field(ui, "text", KUI_KEY("f"), .name = "F", .msg = 1);
+        kui_button(ui, "Tip", KUI_KEY("b"), .tooltip = "A tip", .msg = 2);
+    }
+    CHECK(kui_end(ui) == 0, "F4: frame");
+    kui_id f = find_by_name(ui, "textbox", "F"), b = find_by_name(ui, "button", "Tip");
+    kui_act(ui, f, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    kui_tick(ui, 1000);                 /* the blink starts */
+    struct gfx_rect r = rect_of(ui, b);
+    struct kui_event mv = { .size = sizeof mv, .kind = KUI_EV_POINTER_MOVE, .x = r.x + 3,
+                            .y = r.y + 3, .time_ms = 1100 };
+    kui_event(ui, &mv);
+    for (uint64_t t = 1110; t < 1600; t += 37) {
+        uint32_t wait = kui_tick(ui, t);
+        CHECK(wait <= 1600 - t, "F4: at %llu the tip is due in %llu ms, the tick waits %u",
+              (unsigned long long)t, (unsigned long long)(1600 - t), wait);
+    }
+    kui_destroy(ui);
+}
+
+/* F5: a blink or a spinner's turn damages only the caret's box or the
+ * spinner - painting the damage still equals painting everything. */
+static void a15_tick_damage(void)
+{
+    kui_ui *ui = new_ui();
+    struct canvas inc;
+    canvas_init(&inc, 400, 300);
+    for (int round = 0; round < 2; round++) {
+        kui_begin(ui, 400, 300);
+        kui_column(ui, KUI_KEY("root"), .gap = 4) {
+            kui_field(ui, "blinking", KUI_KEY("f"), .name = "F", .msg = 1);
+            for (int i = 0; i < 40; i++)
+                kui_text(ui, "a text that stays", KUI_KEY_N("t", (uint64_t)i));
+            kui_spinner(ui, KUI_KEY("s"));
+        }
+        CHECK(kui_end(ui) == 0, "F5: frame");
+    }
+    kui_id f = find_by_name(ui, "textbox", "F");
+    kui_act(ui, f, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    kui_paint(ui, &inc.s, true);
+    struct gfx_rect box = rect_of(ui, f);
+    struct gfx_rect spin = rect_of(ui, kui_child_id(kui_child_id(root_id(), kui_key("root")),
+                                                    kui_key("s")));
+    for (uint64_t t = 2000; t < 4200; t += 265) {
+        kui__test_looks = 0;
+        kui_tick(ui, t);
+        /* the editor and the spinner's parts, not the 40 texts */
+        CHECK(kui__test_looks < 12, "F5: a tick found %llu looks",
+              (unsigned long long)kui__test_looks);
+        const struct gfx_damage *d = kui_damage(ui);
+        for (uint32_t k = 0; k < d->count; k++) {
+            struct gfx_rect near_box = gfx_rect_inset(box, 8), near_spin = gfx_rect_inset(spin, 8);
+            struct gfx_rect in_box = gfx_rect_intersect(d->rects[k], near_box);
+            struct gfx_rect in_spin = gfx_rect_intersect(d->rects[k], near_spin);
+            bool inside = memcmp(&in_box, &d->rects[k], sizeof in_box) == 0 ||
+                          memcmp(&in_spin, &d->rects[k], sizeof in_spin) == 0;
+            CHECK(inside, "F5: the tick at %llu damaged " RECT_FMT " (box " RECT_FMT
+                  ", spinner " RECT_FMT ")", (unsigned long long)t, RECT_ARGS(d->rects[k]),
+                  RECT_ARGS(box), RECT_ARGS(spin));
+        }
+        check_incremental(ui, &inc, "F5: the blink and the turn");
+    }
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
+/* F6: painting many damaged spots passes over subtrees away from them -
+ * and still paints what painting everything paints. */
+static void a15_spots(void)
+{
+    kui_ui *ui = new_ui();
+    struct canvas inc;
+    canvas_init(&inc, 640, 400);
+    static int counts[64];
+    for (int round = 0; round < 6; round++) {
+        kui_begin(ui, 640, 400);
+        kui_column(ui, KUI_KEY("root"), .gap = 2) {
+            for (int r = 0; r < 16; r++)
+                kui_row(ui, KUI_KEY_N("row", (uint64_t)r), .gap = 4) {
+                    for (int c = 0; c < 4; c++) {
+                        char label[16];
+                        snprintf(label, sizeof label, "n%d", counts[r * 4 + c]);
+                        kui_text(ui, label, KUI_KEY_N("t", (uint64_t)c));
+                    }
+                }
+        }
+        CHECK(kui_end(ui) == 0, "F6: frame");
+        if (round == 0) {
+            kui_paint(ui, &inc.s, true);
+        } else {
+            uint64_t spots = kui_damage(ui)->count;
+            kui__test_visits = 0;
+            check_incremental(ui, &inc, "F6: spots");
+            /* the damage's paint, then the whole one (one visit a node) */
+            uint64_t damage_visits = kui__test_visits - ui->node_count;
+            CHECK(spots < 2 || damage_visits * 2 < spots * ui->node_count,
+                  "F6: %llu spots visited %llu nodes of %u", (unsigned long long)spots,
+                  (unsigned long long)damage_visits, ui->node_count);
+        }
+        for (int k = 0; k < 64; k += 9 + round)
+            counts[k]++;
+        CHECK(round == 0 || ui->ink == KUI__INK_READY || kui_damage(ui)->count < 2,
+              "F6: the ink was found for spots");
+    }
+    free(inc.pixels);
+    kui_destroy(ui);
+}
+
+/* F7: an access key's '&' taken out leaves no stale byte behind the label. */
+static void a15_access_label(void)
+{
+    char label[] = "&File";
+    uint8_t k;
+    uint32_t at;
+    uint32_t n = kui__access(label, 5, &k, &at);
+    CHECK(n == 4 && strlen(label) == 4 && strcmp(label, "File") == 0 && k == 'f' && at == 0,
+          "F7: \"&File\" became \"%s\" (%u)", label, n);
+    char both[] = "Save && &Quit";
+    n = kui__access(both, (uint32_t)strlen(both), &k, &at);
+    CHECK(strcmp(both, "Save & Quit") == 0 && n == 11 && k == 'q' && at == 7,
+          "F7: \"%s\" key %c at %u", both, k, at);
+}
+
+/* F8: a limit lowered below the text: typing adds nothing. */
+static void a15_lowered_limit(void)
+{
+    kui_ui *ui = new_ui();
+    for (int round = 0; round < 2; round++) {
+        kui_begin(ui, 300, 80);
+        kui_field(ui, "0123456789", KUI_KEY("f"), .name = "F", .msg = 1,
+                  .max_length = round == 0 ? 0 : 5);
+        CHECK(kui_end(ui) == 0, "F8: frame");
+    }
+    kui_id id = find_by_name(ui, "textbox", "F");
+    kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    key(ui, KUI_KEY_END, 0);
+    type(ui, "x");
+    int32_t i = kui__node_of(ui, id);
+    const struct kui_edit *e = i != KUI_NONE ? kui__edit_of(ui, i) : NULL;
+    CHECK(e != NULL && e->len <= 10 && memchr(e->text, 'x', e->len) == NULL,
+          "F8: typed past a lowered limit: %u bytes", e != NULL ? e->len : 0);
+    kui_destroy(ui);
+}
+
+/* F9: Ctrl+V's buffer is wiped before it is freed. */
+static bool a15_paste_clean;
+static int a15_paste_seen;
+
+static void a15_paste_freed(const char *buffer, size_t size)
+{
+    a15_paste_seen++;
+    for (size_t i = 0; i < size; i++)
+        if (buffer[i] != 0)
+            a15_paste_clean = false;
+}
+
+static void a15_paste_wipe(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 80);
+    kui_password(ui, "", KUI_KEY("p"), .name = "Key", .msg = 1);
+    CHECK(kui_end(ui) == 0, "F9: frame");
+    struct kui_clipboard cb = { .size = sizeof cb, .get = clip_get, .put = clip_put };
+    kui_set_clipboard(ui, &cb);
+    memcpy(clip, "s3cret-from-clipboard", 21);
+    clip_len = 21;
+    kui_id id = find_by_name(ui, "password", "Key");
+    kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    a15_paste_clean = true;
+    a15_paste_seen = 0;
+    kui__test_paste_freed = a15_paste_freed;
+    key(ui, 'v', KUI_MOD_CTRL);
+    kui__test_paste_freed = NULL;
+    CHECK(a15_paste_seen == 1 && a15_paste_clean, "F9: the paste buffer freed with bytes in it "
+          "(seen %d)", a15_paste_seen);
+    kui_destroy(ui);
+}
+
+/* F12: digits and the zoom keys as shortcuts: named, parsed, pressed. */
+static void a15_digit_shortcuts(void)
+{
+    static const struct { uint32_t keys; const char *name; } names[] = {
+        { KUI_SHORTCUT(KUI_MOD_CTRL, '1'), "Ctrl+1" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL, '0'), "Ctrl+0" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL, '+'), "Ctrl+Plus" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL, '-'), "Ctrl+Minus" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL, '='), "Ctrl+=" },
+        { KUI_SHORTCUT(KUI_MOD_CTRL, ','), "Ctrl+," },
+        { KUI_SHORTCUT(KUI_MOD_ALT | KUI_MOD_SHIFT, '9'), "Alt+Shift+9" },
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char out[32];
+        uint32_t back = 0;
+        CHECK(kui_shortcut_name(names[i].keys, out, sizeof out) > 0 &&
+              strcmp(out, names[i].name) == 0 &&
+              kui_shortcut_parse(out, strlen(out), &back) && back == names[i].keys,
+              "F12: shortcut %s", names[i].name);
+    }
+    uint32_t got;
+    static const char *const bad[] = { "1", "Shift+1", "Plus", "Ctrl+12", "Ctrl+!", "Ctrl+." };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        CHECK(!kui_shortcut_parse(bad[i], strlen(bad[i]), &got), "F12: \"%s\" isn't keys",
+              bad[i]);
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 80);
+    kui_button(ui, "Zoom in", KUI_KEY("z"), .msg = 9, .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, '+'));
+    kui_button(ui, "Tab 2", KUI_KEY("t"), .msg = 8, .shortcut = KUI_SHORTCUT(KUI_MOD_CTRL, '2'));
+    CHECK(kui_end(ui) == 0, "F12: frame");
+    struct kui_msg m;
+    CHECK((key(ui, '+', KUI_MOD_CTRL) & KUI_MESSAGE) && kui_message(ui, &m) && m.msg == 9,
+          "F12: Ctrl+Plus presses Zoom in");
+    CHECK((key(ui, '2', KUI_MOD_CTRL) & KUI_MESSAGE) && kui_message(ui, &m) && m.msg == 8,
+          "F12: Ctrl+2 presses Tab 2");
+    kui_destroy(ui);
+}
+
+static void test_audit15(void)
+{
+    a15_password_name();
+    a15_click();
+    a15_undo_attribution();
+    a15_late_messages();
+    a15_go(KUI_SOURCE_AGENT, 6);
+    a15_go(KUI_SOURCE_PERSON, 0);
+    a15_blink_and_tip();
+    a15_tick_damage();
+    a15_spots();
+    a15_access_label();
+    a15_lowered_limit();
+    a15_paste_wipe();
+    a15_digit_shortcuts();
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4 && !(argc == 6 && strcmp(argv[4], "--out") == 0)) {
@@ -7172,6 +7699,7 @@ int main(int argc, char **argv)
     test_tile_gap_and_nav_detail();
     test_kovalen_look();
     test_kovalen_look_two_bars();
+    test_audit15();
     if (failures == 0)
         printf("kui core: all checks passed\n");
     return failures == 0 ? 0 : 1;
