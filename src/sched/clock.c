@@ -336,6 +336,12 @@ static void log_clock_change(const char *what)
 
 int clock_set_time(int64_t when)
 {
+    /* The time it said before (review r3, finding 14): the event is
+     * stamped with the NEW clock, like every later one, so a clock set
+     * back makes the record look older; the old time in its words keeps
+     * both ends of the jump. */
+    int64_t before = 0;
+    bool known = time_now(&before);
     int err = rtc_set(when);
     struct process *p = process_current();
     if (err == 0) {
@@ -343,9 +349,14 @@ int clock_set_time(int64_t when)
                   p != NULL ? (long)process_pid(p) : 0L);
         struct date_time dt;
         time_from_unix(when, &dt);
-        char text[TIME_STRING_SIZE], detail[TIME_STRING_SIZE + 24];
+        char text[TIME_STRING_SIZE], was[TIME_STRING_SIZE] = "unknown";
+        char detail[2 * TIME_STRING_SIZE + 40];
         time_format(&dt, text);
-        ksnprintf(detail, sizeof detail, "the clock set to %s", text);
+        if (known) {
+            time_from_unix(before, &dt);
+            time_format(&dt, was);
+        }
+        ksnprintf(detail, sizeof detail, "the clock set to %s (it said %s)", text, was);
         log_clock_change(detail);
     }
     return err;

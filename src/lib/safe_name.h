@@ -35,4 +35,13 @@
  */
 size_t safe_name(const char *in, char *out, size_t size);
 
+/*
+ * The same rule in place, for text that must not grow (a security log
+ * event's fixed fields; review r3, finding 11): every control byte, every
+ * C1 control written in UTF-8 (both of its bytes) and every byte that is
+ * not valid UTF-8 (an 8-bit terminal reads 0x80-0x9F as C1) becomes '?'.
+ * Valid UTF-8 other than C1 is kept; the length never changes.
+ */
+void safe_text_in_place(char *text);
+
 #endif

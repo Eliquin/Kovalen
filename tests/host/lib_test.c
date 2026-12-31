@@ -938,6 +938,37 @@ static void test_safe_name(void)
     CHECK(safe_name(worst_in, worst_out, sizeof worst_out) == 63 * 4);
 }
 
+/* Review r3, finding 11: the security log's fields, cleaned in place by
+ * the same rule (C1 in UTF-8 and stray 0x80-0x9F included). */
+static bool safe_in_place_is(const char *in, const char *want)
+{
+    char text[64];
+    strcpy(text, in);
+    safe_text_in_place(text);
+    if (strcmp(text, want) != 0) {
+        printf("  safe_text_in_place: got \"%s\", want \"%s\"\n", text, want);
+        return false;
+    }
+    return true;
+}
+
+static void test_safe_text_in_place(void)
+{
+    CHECK(safe_in_place_is("plain text", "plain text"));
+    CHECK(safe_in_place_is("a\nb\x1b[2J\x7f", "a?b?[2J?"));
+    CHECK(safe_in_place_is("\xc2\x9b" "2J", "??2J"));            /* CSI as C1 */
+    CHECK(safe_in_place_is("\x9b" "2J", "?2J"));                  /* 8-bit CSI */
+    CHECK(safe_in_place_is("\x85x\x90", "?x?"));
+    CHECK(safe_in_place_is("caf\xc3\xa9 \xe2\x82\xac", "caf\xc3\xa9 \xe2\x82\xac")); /* kept */
+    CHECK(safe_in_place_is("\xe6\x97", "??"));                   /* cut short */
+    for (int b = 1; b < 256; b++) {
+        char text[2] = { (char)b, 0 };
+        safe_text_in_place(text);
+        CHECK((unsigned char)text[0] >= 0x20 && (unsigned char)text[0] != 0x7f &&
+              (unsigned char)text[0] < 0x80);
+    }
+}
+
 /* ----------------------------------------------------------- json_text -- */
 
 /* The whole text as JSON string contents (no quotes). */
@@ -1043,6 +1074,7 @@ int main(void)
     test_crc32();
     test_json_text();
     test_safe_name();
+    test_safe_text_in_place();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);
         return 1;

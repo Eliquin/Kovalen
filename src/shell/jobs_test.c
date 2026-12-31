@@ -278,6 +278,80 @@ KTEST(shell_kill_of_another_accounts_program_is_in_the_security_log)
     process_release(own);
 }
 
+/* Run /bin/kill as root, in the foreground (its rule), with `args`. */
+static int run_bin_kill(const char *a1, const char *a2)
+{
+    const char *argv[] = { "kill", a1, a2 };
+    struct process *p;
+    struct cred root = CRED_ROOT;
+    if (process_spawn_as("kill", argv, a2 != NULL ? 3 : 2, NULL, "/", SPAWN_FOREGROUND, &root,
+                         &p) != 0)
+        return -1;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    process_set_foreground(0);          /* the test owns the console again */
+    return code;
+}
+
+/* An ADMIN event since `last` holding `text`? */
+static bool admin_logged(uint64_t last, const char *text)
+{
+    struct security_event *e = kcalloc(64, sizeof *e);
+    KASSERT(e != NULL);
+    size_t n = security_events_copy(e, 64, last);
+    bool found = false;
+    for (size_t i = 0; i < n && !found; i++)
+        found = e[i].kind == SECURITY_EVENT_ADMIN && strstr(e[i].detail, text) != NULL;
+    kfree(e);
+    return found;
+}
+
+/* Review r3, finding 15: only the kernel console's kill was logged; the
+ * same act from kosh (/bin/kill: SYS_PROCESS_END, SIGNAL_SEND) left no
+ * record. The kernel's own paths log it now, once per act. */
+KTEST(bin_kill_of_another_accounts_program_is_in_the_security_log)
+{
+    struct process *theirs = start_spin(CRED_USER), *hard = start_spin(CRED_USER);
+    struct process *own = start_spin(CRED_ROOT);
+    KCHECK(theirs != NULL && hard != NULL && own != NULL);
+    if (theirs == NULL || hard == NULL || own == NULL) {
+        if (theirs != NULL)
+            stop(theirs);
+        if (hard != NULL)
+            stop(hard);
+        if (own != NULL)
+            stop(own);
+        return;
+    }
+    uint64_t last = security_events_last();
+    char pid[24], text[64];
+    ksnprintf(pid, sizeof pid, "%ld", (long)process_pid(theirs));
+    KCHECK_EQ(run_bin_kill(pid, NULL), 0);
+    ksnprintf(text, sizeof text, "root asked to stop process %ld (spin) of ",
+              (long)process_pid(theirs));
+    KCHECK(admin_logged(last, text));
+
+    ksnprintf(pid, sizeof pid, "%ld", (long)process_pid(hard));
+    KCHECK_EQ(run_bin_kill("-9", pid), 0);
+    ksnprintf(text, sizeof text, "root killed process %ld (spin) of ", (long)process_pid(hard));
+    KCHECK(admin_logged(last, text));
+
+    /* Root's own program: nothing to account for. */
+    ksnprintf(pid, sizeof pid, "%ld", (long)process_pid(own));
+    KCHECK_EQ(run_bin_kill("-9", pid), 0);
+    ksnprintf(text, sizeof text, "process %ld (spin)", (long)process_pid(own));
+    KCHECK(!admin_logged(last, text));
+
+    int code;
+    KCHECK(ends_within(theirs, 10000, &code));
+    process_release(theirs);
+    KCHECK(ends_within(hard, 2000, &code));
+    process_release(hard);
+    KCHECK(ends_within(own, 2000, &code));
+    process_release(own);
+}
+
 static int sleep_a_minute(void *argument)
 {
     (void)argument;

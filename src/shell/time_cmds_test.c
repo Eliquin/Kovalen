@@ -123,7 +123,10 @@ KTEST(shell_date_and_timezone_set_are_in_the_security_log)
     for (size_t i = 0; i < n; i++) {
         if (e[i].kind != SECURITY_EVENT_ADMIN || e[i].uid != 0)
             continue;
+        /* With the time it said before (review r3, finding 14). */
         clock |= strncmp(e[i].detail, "the clock set to ", 17) == 0 &&
+                 strstr(e[i].detail, " (it said ") != NULL &&
+                 strstr(e[i].detail, " (it said unknown)") == NULL &&
                  strcmp(e[i].subject, "console") == 0;
         zone_set |= strstr(e[i].detail, "the time zone set to UTC") != NULL &&
                     strstr(e[i].detail, "(ktlogzone)") != NULL;

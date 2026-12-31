@@ -399,16 +399,19 @@ static void test_syscall(void)
         strlcpy(r.disk, "sata0", sizeof r.disk);
         CHECK_EQ(disk_start(&r), -EPERM);
         CHECK_STR(r.reply, "Only root can change disks.");
+        CHECK_EQ(disk_start_on(&r, 12345), -EPERM);     /* rights first */
         CHECK_EQ(disk_cancel(1), -EPERM);
     }
     CHECK_EQ(disk_start((struct disk_request *)8), -EFAULT);
     free(l);
 }
 
-/* Run a job to its end through SYS_DISK, as the app does. */
+/* Run a job to its end through SYS_DISK, as the app does: for that very
+ * disk (its plug number: abi/disk.h, THAT VERY DISK). */
 static int run(struct disk_request *r, struct disk_job *out)
 {
-    long id = disk_start(r);
+    long plug = disk_plug(r->disk);
+    long id = plug > 0 ? disk_start_on(r, (uint64_t)plug) : plug;
     if (id < 0) {
         printf("disks selftest: refused: %s\n", r->reply);
         return (int)id;
@@ -454,6 +457,14 @@ static void test_session(const char *disk)
     r.table = DISK_TABLE_GPT;
     strlcpy(r.disk, disk, sizeof r.disk);
     strlcpy(r.confirm, disk, sizeof r.confirm);
+    /* Review r3, finding 16: a job for another disk's plug number (the
+     * one asked about was swapped for this one) is refused, nothing done. */
+    long plug = disk_plug(disk);
+    CHECK(plug > 0);
+    CHECK_EQ(disk_plug("no-such-disk"), -ENODEV);
+    CHECK_EQ(disk_plug(disk), plug);
+    CHECK_EQ(disk_start_on(&r, (uint64_t)plug + 1000), -ESTALE);
+    CHECK(strstr(r.reply, "not plugged in any more") != NULL);
     CHECK_EQ(run(&r, &job), 0);
     CHECK_EQ(job.state, DISK_JOB_DONE);
     CHECK_EQ(job.progress, 1000);

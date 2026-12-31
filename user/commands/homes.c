@@ -114,6 +114,11 @@ static bool read_root_password(char *out, size_t size)
     return err == 0;
 }
 
+/* The key itself goes to the screen only (review r3, finding 2): text
+ * on the console is also copied to the serial port - a log anyone with a
+ * cable, or the test host, reads. With --json it is in the JSON on
+ * standard output, wherever that goes: a program asked for it (a pipe
+ * into a password manager, say), and the person chose that. */
 static void show_recovery_key(const char *key)
 {
     if (c.json) {
@@ -121,9 +126,19 @@ static void show_recovery_key(const char *key)
         return;
     }
     command_print(&c, "\nThe RECOVERY KEY - write it down and keep it somewhere safe, away "
-                      "from this computer:\n\n    %s\n\n"
-                      "It opens the encrypted homes if every password is forgotten (log in "
-                      "as root\nwith it as the password). It is shown only now.\n", key);
+                      "from this computer:\n\n    ");
+    char line[160];
+    snprintf(line, sizeof line, "%s\n", key);
+    int err = command_print_secret(&c, line);
+    command_wipe(line, sizeof line);
+    if (err < 0) {
+        command_error(&c, err, "the key could not be shown (%s): this program is not in "
+                      "the foreground now. Make a new one with 'homes recovery-key' (this "
+                      "one is not shown again)", error_name(err));
+        return;
+    }
+    command_print(&c, "\nIt opens the encrypted homes if every password is forgotten (log in "
+                      "as root\nwith it as the password). It is shown only now.\n");
 }
 
 /* ------------------------------------------------------------ status -- */

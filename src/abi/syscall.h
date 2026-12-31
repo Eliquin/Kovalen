@@ -37,7 +37,7 @@
 
 enum syscall_number {
     SYS_EXIT          = 0,  /* (int code)                                  never returns */
-    SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length)           -> bytes written */
+    SYS_CONSOLE_WRITE = 1,  /* (const char *text, size_t length[, CONSOLE_WRITE_SCREEN_ONLY]) -> bytes written */
     SYS_CONSOLE_READ  = 2,  /* (char *buffer, size_t capacity[, CONSOLE_READ_TIMEOUT, ms]) -> bytes read (waits for >= 1; 0 = timed out) */
     SYS_SLEEP         = 3,  /* (uint64_t milliseconds)                     -> 0 */
     SYS_UPTIME        = 4,  /* ()                                          -> milliseconds since boot */
@@ -741,6 +741,20 @@ static inline bool login_root_text_shown_ok(const char *s)
 #define RIGHT_RECEIVE   (1u << 3)   /* port: receive (only its creator)       */
 #define RIGHT_TRANSFER  (1u << 4)   /* may be sent to another process         */
 #define RIGHTS_KNOWN    (RIGHT_READ | RIGHT_WRITE | RIGHT_SEND | RIGHT_RECEIVE | RIGHT_TRANSFER)
+
+/* SYS_CONSOLE_WRITE flags (the 3rd argument; 0 before review r3, and
+ * every wrapper passes 0). CONSOLE_WRITE_SCREEN_ONLY: the text goes to
+ * the screen's console but NOT to its copy on the serial port, which
+ * gets one line saying something was left out - for a secret shown to
+ * the person once (the encrypted homes' recovery key, /bin/homes). Only
+ * the console's foreground program may (-EPERM otherwise: a program in
+ * the background must not draw on the screen what the serial log won't
+ * show). In a terminal window the flag changes nothing (a window's text
+ * never goes to the serial port); with standard output redirected (a
+ * pipe, a file) the write goes there as without the flag: the program
+ * decides whether a secret may go to a pipe. Other bits: -EINVAL. */
+#define CONSOLE_WRITE_SCREEN_ONLY (1u << 0)
+#define CONSOLE_WRITE_FLAGS       CONSOLE_WRITE_SCREEN_ONLY
 
 /* SYS_CONSOLE_READ flags: CONSOLE_READ_TIMEOUT - wait at most the 4th
  * argument's milliseconds (0: just look), then return 0. A program that

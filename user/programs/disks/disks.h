@@ -225,6 +225,9 @@ struct disks_app {
     char     disk_name[DISK_NAME_MAX];
     struct disk_layout layout;
     bool     have_layout;
+    uint64_t layout_plug;           /* the described disk's plug number
+                                     * (abi/disk.h, THAT VERY DISK): jobs
+                                     * go to that disk only (review r3) */
     struct item items[ITEM_MAX];    /* table rows (with extended containers) */
     size_t   item_count;
     int      item;                  /* selected row, -1                      */

@@ -87,3 +87,21 @@ size_t safe_name(const char *in, char *out, size_t size)
     out[used] = '\0';
     return used;
 }
+
+void safe_text_in_place(char *text)
+{
+    uint8_t *p = (uint8_t *)text;
+    while (*p != '\0') {
+        size_t n = utf8_length(p);
+        if (n == 2 && p[0] == 0xC2 && p[1] <= 0x9F) {
+            p[0] = p[1] = '?';          /* a C1 control written in UTF-8 */
+            p += 2;
+        } else if (n > 0) {
+            p += n;                     /* valid UTF-8: kept */
+        } else {
+            if (*p < 0x20 || *p == 0x7F || *p >= 0x80)
+                *p = '?';               /* C0, DEL, a byte that isn't UTF-8 */
+            p++;
+        }
+    }
+}

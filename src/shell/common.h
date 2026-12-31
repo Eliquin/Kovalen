@@ -110,9 +110,16 @@ void shell_prompt(void);
 /* Read a password at the console: nothing is shown, nothing goes into
  * the history. Backspace works; Enter ends it. Ctrl+C, or more than
  * capacity-1 characters, gives an empty string (audit 13: a longer one
- * is not cut to its start). The caller should secure_zero() it after
- * use, and take an empty one as "cancelled". */
-void shell_read_secret(char *line, size_t capacity);
+ * is not cut to its start) and says so in the result (review r3, finding
+ * 12): SHELL_SECRET_TYPED is what Enter ended - possibly empty, which a
+ * caller may take as "cancelled" too - never a cancel or a cut. The
+ * caller should secure_zero() it after use. */
+enum shell_secret {
+    SHELL_SECRET_TYPED,             /* Enter: `line` holds what was typed */
+    SHELL_SECRET_CANCELLED,         /* Ctrl+C: nothing taken              */
+    SHELL_SECRET_TOO_LONG,          /* longer than capacity-1: nothing    */
+};
+enum shell_secret shell_read_secret(char *line, size_t capacity);
 
 /* Ctrl+C: take a mark before a long job, then ask whether it was pressed
  * since. */

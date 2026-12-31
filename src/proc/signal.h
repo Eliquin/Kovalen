@@ -107,6 +107,16 @@ void signal_send_tree(struct process *root, int signal);
  */
 #define SIGNAL_GRACE_MS 5000
 int  signal_polite_stop(struct process *p, int64_t sender_pid);   /* 0 or -ESRCH */
+/* Root ending or signalling another account's program, in the security
+ * log (review r3, finding 15: only the kernel console's kill was; kosh's
+ * /bin/kill, the Task Manager's End and SIGNAL_SEND are logged here, once
+ * per act). `what`: "killed", "asked to stop", "sent signal 10 to". Only
+ * when `caller` runs as root and `target` is another account's, and not
+ * when `caller` is process 1 or a service (initk stopping and restarting
+ * the services, which run as accounts of their own, is the system's own
+ * work, not a person's act). */
+void signal_log_cross_account(struct process *caller, struct process *target,
+                              const char *what);
 /* Is a kill after a polite stop still due for `p` (for the tests)? */
 bool signal_stop_pending(struct process *p);
 
