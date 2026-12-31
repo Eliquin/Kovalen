@@ -348,27 +348,52 @@ static void suite_name(const char *name, char *out, size_t size)
         *underscore = '.';
 }
 
+/* Refuse the whole run before any suite (a boot option that can't be
+ * honoured): never a different set of benchmarks than asked. */
+static bool refuse_bench_run(const char *key, const char *what)
+{
+    kprintf("KBENCH-FAIL runner the boot option %s= is %s: no benchmark runs, rather than a "
+            "different set than asked\n", key, what);
+    kprintf("KBENCH-END 0 suite run(s), 1 failed. SOME BENCHMARKS FAILED\n");
+    ktest_exit_qemu(false);
+    return false;
+}
+
 bool kbench_run_all(void)
 {
     size_t total = (size_t)((uintptr_t)__kernel_benches_end -
                             (uintptr_t)__kernel_benches_start) /
                    sizeof(__kernel_benches_start[0]);
     const char *cmdline = boot_info()->cmdline;
-    char only[160] = "", repeat_text[8];
-    unsigned repeat = 1;
-    ktest_option_value(cmdline, "kbench.only", only, sizeof only);
-    if (ktest_option_value(cmdline, "kbench.repeat", repeat_text, sizeof repeat_text)) {
-        unsigned n = 0;
-        for (const char *c = repeat_text; *c >= '0' && *c <= '9' && n < 100000; c++)
-            n = n * 10 + (unsigned)(*c - '0');
-        repeat = n < 1 ? 1 : n > 100 ? 100 : n;
+    char only[160] = "", number[16];
+    uint64_t repeat = 1, timeout_s = KTEST_TIMEOUT_DEFAULT_S;
+    /* As strict as the test runner (audit 13): kbench.only= that is
+     * empty or too long used to run every suite, a bad kbench.repeat=
+     * once. */
+    enum ktest_option_result r = ktest_option(cmdline, "kbench.only", only, sizeof only);
+    if (r == KTEST_OPTION_EMPTY || r == KTEST_OPTION_TOO_LONG)
+        return refuse_bench_run("kbench.only", r == KTEST_OPTION_EMPTY ? "empty" :
+                                "too long (at most 159 characters)");
+    static const struct { const char *key; uint64_t min, max; } numbers[] = {
+        { "kbench.repeat", 1, 100 }, { "kbench.timeout", 0, 86400 },
+    };
+    uint64_t *values[] = { &repeat, &timeout_s };
+    for (size_t k = 0; k < sizeof numbers / sizeof numbers[0]; k++) {
+        r = ktest_option(cmdline, numbers[k].key, number, sizeof number);
+        if (r == KTEST_OPTION_ABSENT)
+            continue;
+        if (r != KTEST_OPTION_FOUND ||
+            !ktest_parse_number(number, numbers[k].min, numbers[k].max, values[k]))
+            return refuse_bench_run(numbers[k].key, numbers[k].min == 1 ?
+                                    "not a whole number from 1 to 100" :
+                                    "not a whole number of seconds (0: no limit)");
     }
 
     /* The header: everything needed to know which numbers are comparable. */
     struct pmm_stats pmm;
     pmm_get_stats(&pmm);
     kprintf("KBENCH-HEADER kernel=%s commit=%s built=%s cpus=%u ram_mib=%lu "
-            "clock_resolution_ns=%lu repeat=%u only=%s\n",
+            "clock_resolution_ns=%lu repeat=%lu only=%s\n",
             kovalen_kernel_name, kovalen_build_commit[0] ? kovalen_build_commit : "unknown",
             kovalen_build_date, popcount64(smp_online_cpus()),
             pmm.total_pages * PAGE_SIZE >> 20, timer_resolution_ns(), repeat,
@@ -376,8 +401,20 @@ bool kbench_run_all(void)
 
     ktest_mark_running(true);
     uint32_t *latency = kmalloc(KBENCH_LATENCY_MAX * sizeof(uint32_t));
+    if (latency == NULL) {
+        kprintf("KBENCH-FAIL runner no memory for the latency samples\n");
+        kprintf("KBENCH-END 0 suite run(s), 1 failed. SOME BENCHMARKS FAILED\n");
+        ktest_mark_running(false);
+        ktest_exit_qemu(false);
+        return false;
+    }
+    /* A suite that never ends (a parallel worker that never finishes its
+     * round, a lock never let go) is named by the watchdog (ktest.h). */
+    if (!ktest_watch_start())
+        kprintf("KBENCH-NOTE runner no watchdog thread: a hung suite is seen only by the "
+                "host's time limit\n");
     size_t failed = 0, ran = 0;
-    for (unsigned round = 0; round < repeat; round++) {
+    for (uint64_t round = 0; round < repeat; round++) {
         for (size_t i = 0; i < total; i++) {
             const struct kbench *b = __kernel_benches_start[i];
             if (!ktest_name_matches(b->name, only))
@@ -385,20 +422,28 @@ bool kbench_run_all(void)
             char name[64];
             suite_name(b->name, name, sizeof name);
             struct kbench_context kb = { .suite = name, .latency = latency };
+            struct ktest_leftovers before;
+            ktest_leftovers_before(&before);
             uint64_t start = timer_uptime_ms();
+            ktest_watch_begin("benchmark suite", b->name, b->file, timeout_s * 1000);
             b->function(&kb);
-            if (this_cpu_preempt_count() != 0)
-                panic("benchmark %s left %u spinlock(s) held", name, this_cpu_preempt_count());
-            if (!interrupts_enabled()) {
-                interrupts_enable();
-                kbench_fail(&kb, "left interrupts disabled");
-            }
+            ktest_watch_end();
+            /* The same after-check as a test's (audit 13): it used to
+             * look at the spinlock count and interrupts only - so CPUs
+             * left paused panicked as "spinlocks held", and an account,
+             * a fault switch or a program carried into the next suite. */
+            char left[320], note[160];
+            if (ktest_leftovers_check(&before, left, sizeof left, note, sizeof note) > 0)
+                kbench_fail(&kb, "left: %s", left);
+            if (note[0] != '\0')
+                kprintf("KBENCH-NOTE %s kernel threads it started still run: %s\n", name, note);
             kprintf("KBENCH-SUITE %s %s (%lu ms)\n", name, kb.failed ? "FAILED" : "done",
                     timer_uptime_ms() - start);
             failed += kb.failed;
             ran++;
         }
     }
+    ktest_watch_stop();
     kfree(latency);
 
     /* A benchmark must leave the allocators as consistent as a test does. */

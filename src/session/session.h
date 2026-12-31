@@ -177,6 +177,8 @@ bool session_test_login_commit(const char *name, struct cred who);
  * logged in" check and before the delete, with the account marked as
  * being deleted and the login gate free (K501; NULL: none). */
 void session_test_delete_hook(void (*hook)(const char *name));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool session_test_delete_hook_disarm(void);
 void session_test_forget(void);
 /* Tests only: the logout counts process `pid` as one of the person's
  * programs still running but never tells it to end - a program that does

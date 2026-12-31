@@ -138,6 +138,15 @@ void fsck_test_after_unmount(void (*hook)(const char *name))
     after_unmount = hook;
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool fsck_test_after_unmount_disarm(void)
+{
+    bool was = after_unmount != NULL;
+    after_unmount = NULL;
+    return was;
+}
+
 /* May `dev` (held) be written by a repair? NULL, or why not. The reason
  * is copied into reason[size]: once the reference is given back, a USB
  * stick pulled out meanwhile takes its device (and the text) with it.

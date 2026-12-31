@@ -869,6 +869,13 @@ void port_test_agent_receive_hook(void (*hook)(void))
     __atomic_store_n(&agent_receive_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool port_test_agent_receive_hook_disarm(void)
+{
+    return __atomic_exchange_n(&agent_receive_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t capacity,
                                    uint64_t info_out, uint64_t timeout_ms, bool who)
 {

@@ -142,5 +142,7 @@ void homes_test_only_disk(const char *mount);
 /* For tests (K992): a one-shot hook homes_retire calls as it starts to
  * delete a home it has moved out of the way (homes_lock not held). */
 void homes_test_retire_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool homes_test_retire_hook_disarm(void);
 
 #endif

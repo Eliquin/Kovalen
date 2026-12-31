@@ -1506,6 +1506,13 @@ void sock_test_agent_accept_hook(void (*hook)(void))
     __atomic_store_n(&agent_accept_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool sock_test_agent_accept_hook_disarm(void)
+{
+    return __atomic_exchange_n(&agent_accept_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 /* A connection sock_accept handed out that never reaches the program
  * (no handle slot, or an agent's grant taken back meanwhile): reset, not
  * closed (K1071). The peer must learn its connection was refused - a FIN

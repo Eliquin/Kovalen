@@ -71,6 +71,7 @@ bool    capture_pass_locked(uint64_t now_ms);
 unsigned capture_test_streams(void);
 uint64_t capture_test_recoveries(void);
 void     capture_test_inject_errors(unsigned count);
+bool     capture_test_inject_errors_disarm(void);  /* ktest_knobs.c */
 void     capture_test_restore(void);
 uint64_t capture_test_frames(void);
 bool     capture_test_running(void);

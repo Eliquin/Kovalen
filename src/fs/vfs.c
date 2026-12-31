@@ -3034,6 +3034,16 @@ void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg)
     beneath_hook = fn;
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool vfs_beneath_test_hook_disarm(void)
+{
+    bool was = beneath_hook != NULL;
+    beneath_hook = NULL;
+    beneath_hook_arg = NULL;
+    return was;
+}
+
 /* Lexical normalisation of a RELATIVE path, below the base: "." goes, a
  * name and a ".." after it cancel, a ".." with no name before it would
  * leave the base: -EXDEV. `out` (FILE_PATH_MAX): "" for the base itself,

@@ -667,6 +667,13 @@ void process_test_std_hook(void (*hook)(void))
     __atomic_store_n(&std_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool process_test_std_hook_disarm(void)
+{
+    return __atomic_exchange_n(&std_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 static void install_std_handles(struct process *p, struct process *parent,
                                 const struct spawn_std *std)
 {
@@ -3034,6 +3041,17 @@ void process_init_test_hook(void (*hook)(int exit_code))
     uint64_t flags = spin_lock_irqsave(&process_lock);
     init_test_hook = hook;
     spin_unlock_irqrestore(&process_lock, flags);
+}
+
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool process_init_test_hook_disarm(void)
+{
+    uint64_t flags = spin_lock_irqsave(&process_lock);
+    bool was = init_test_hook != NULL;
+    init_test_hook = NULL;
+    spin_unlock_irqrestore(&process_lock, flags);
+    return was;
 }
 
 void process_init_test_forget(void)

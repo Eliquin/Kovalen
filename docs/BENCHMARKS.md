@@ -28,6 +28,15 @@ for a look at the numbers; a before/after verdict needs `bench_ab.sh`.
   `BENCH_MEM` change it). Each result file starts with what it was
   measured on; the compare tool warns when two files differ there.
 - `BENCH_NAME` defaults to the commit (with `-dirty`) and the suites.
+- The runner refuses a run rather than measure something else than asked
+  (audit 13): a `KBENCH` that matches no suite, an empty or too long one
+  (159 characters at most), or a `BENCH_REPEAT` that isn't 1-100 ends the
+  boot as failed. After each suite it puts back and fails what a test's
+  check does (the other CPUs paused, interrupts off, another account, a
+  fault switch armed, a program left running; src/test/ktest.h), and the
+  test runner's watchdog names a suite that runs longer than 600 s (the
+  boot option `kbench.timeout=SECONDS`, 0: no limit) with the runner's
+  stack and the blocked threads, then ends the boot as failed.
 - Results go to `build/bench/NAME/boot-N.txt`. They are not committed (build
   output); numbers that matter are quoted in the commit message and in
   PLAN.md, with the files' headers.

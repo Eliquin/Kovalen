@@ -372,6 +372,8 @@ int  vfs_rename_beneath_known(struct vfs_file *base, const char *from, const cha
 /* For the tests: `fn(arg)` runs inside every confined lookup between its
  * walk and its operation, with no lock held (NULL: none) - to race it. */
 void vfs_beneath_set_test_hook(void (*fn)(void *arg), void *arg);
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool vfs_beneath_test_hook_disarm(void);
 
 /*
  * A running program's file can't be written (debt K90): its pages are

@@ -513,6 +513,13 @@ void display_test_present_fault_hook(void (*hook)(void))
     __atomic_store_n(&present_fault_hook, hook, __ATOMIC_RELEASE);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool display_test_present_fault_hook_disarm(void)
+{
+    return __atomic_exchange_n(&present_fault_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 bool display_test_lock_is_free(void)
 {
     if (!mutex_trylock(&display_lock))

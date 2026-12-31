@@ -2001,6 +2001,15 @@ build/kovalen-ktest.iso: build/limine-ktest.conf \
 test-one: build/kovalen-ktest.iso
 	ONE_TEST=1 tests/run-tests.sh build/kovalen-ktest.iso
 
+# The test runner's own checks that need runs of their own
+# (tests/ktest-harness-test.sh; audit 13): a choice that matches no test
+# and a bad number option are refused, and a test that never ends is
+# named by the watchdog, with where it waits, and fails the run.
+test-harness: | $(if $(filter test,$(MAKECMDGOALS)),test-plain test-iommu)
+	tests/ktest-harness-test.sh
+test: test-harness
+.PHONY: test-harness
+
 # The normal image with the random generator not counting the CPU or the
 # boot's timing jitter, so it starts NOT READY: tests/randomness-shots.sh
 # takes the login screen's randomness line and Settings' training from it.

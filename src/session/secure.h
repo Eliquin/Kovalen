@@ -55,6 +55,8 @@ void session_secure_test_pause(bool pause);
  * reading the screen and ending it; the running secure screen's pid (0:
  * none). */
 void session_secure_test_stop_hook(void (*hook)(void));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool session_secure_test_stop_hook_disarm(void);
 int64_t session_secure_test_screen_pid(void);
 
 #endif

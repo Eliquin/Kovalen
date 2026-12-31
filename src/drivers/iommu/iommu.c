@@ -2083,6 +2083,17 @@ void iommu_test_fail_lockdown(unsigned devices)
     mutex_unlock(&lock);
 }
 
+/* For the test runner (src/test/ktest_knobs.c): switched off after every
+ * test; true if it was still on. */
+bool iommu_test_fail_lockdown_disarm(void)
+{
+    mutex_lock(&lock);
+    bool was = lockdown_failures_wanted != 0;
+    lockdown_failures_wanted = 0;
+    mutex_unlock(&lock);
+    return was;
+}
+
 int iommu_test_passthrough(const struct pci_device *dev)
 {
     KASSERT(ktest_is_running());
