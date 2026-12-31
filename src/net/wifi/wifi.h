@@ -141,6 +141,10 @@ struct wifi_hw {
                                          * thread's own polls can be slow (a
                                          * safety net), set and cleared as the
                                          * driver proves or loses them */
+    uint32_t empty_rounds_peak;         /* the driver's interrupt storm guard:
+                                         * most empty rounds counted in one
+                                         * second since the last minute line
+                                         * (K1330; the false-trip margin) */
     const struct wifi_hw_ops *ops;
     void    *priv;
 

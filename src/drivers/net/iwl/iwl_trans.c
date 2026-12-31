@@ -78,18 +78,32 @@
  * unknown cause can burn a CPU, iwl_irq_rearm counts EMPTY rounds - no
  * RX buffer taken, no ALIVE or radio switch handled - that still had a
  * reason to run (a message came since the last re-arm, or a wanted cause
- * is pending at the re-arm). A real interrupt brings work: a frame, a
- * command's answer, a notification; an empty round is a race (a frame
- * that landed after the RX queue was read is found by the next round,
- * not lost), a few a second at most. IWL_STORM_EMPTY_ROUNDS (2000) in
- * one second is far above that and far below a storm (the Legion's ran
- * at 50-80 times it), and costs at most a few tens of ms of one CPU
- * before it trips. Then the mask stays off, the raw CSR_INT,
- * CSR_INT_MASK and CSR_FH_INT_STATUS are logged (WARN the first time,
- * so the log names the cause), hw.interrupts goes false - the wifi
- * thread polls as for a card without MSI, and Wi-Fi keeps working - and
- * interrupts are tried again after a back-off: 10 s, doubled at each
- * trip up to 10 minutes, back to 10 s after a clean hour.
+ * is pending at the re-arm, with or without a message). A real interrupt
+ * brings work: a frame, a command's answer, a notification. An empty
+ * round is also a race: a frame that lands between the ack and the RX
+ * read is taken by that round but leaves its cause set, so the next
+ * round finds nothing - up to one empty round per working round, and
+ * the high-priority RX cause bypasses coalescing, so in a download that
+ * can be thousands a second. So only an empty round that FOLLOWS an
+ * empty round counts; two in a row need a cause with nothing behind it.
+ * IWL_STORM_EMPTY_ROUNDS (2000) counted in one window (fixed, not
+ * sliding: cleared IWL_STORM_WINDOW_MS after its first round) is far
+ * below a storm (the Legion's ran at 50-80 times it) and costs a few
+ * tens of ms of one CPU before it trips. The margin is measured, not
+ * assumed: the peak count of a window goes to hw.empty_rounds_peak, and
+ * the wifi thread's once-a-minute line in `wifi log` shows it.
+ * On a trip the mask stays off, the raw CSR_INT, CSR_INT_MASK (as the
+ * round found it, before its own write: 0 means the handler had cleared
+ * it) and CSR_FH_INT_STATUS are logged (WARN the first time, so the log
+ * names the cause), hw.interrupts goes false - the wifi thread polls as
+ * for a card without MSI, and Wi-Fi keeps working - and interrupts are
+ * tried again after a back-off: 10 s, doubled at each trip up to 10
+ * minutes, back to 10 s when the last trip is an hour or more ago (an
+ * hour counted from that trip, the back-off spent polled included).
+ * Should messages go on with the mask off (IWL_STORM_MASKED_MESSAGES
+ * while polled: a storm the mask does not gate), the message interrupt
+ * itself is switched off at the PCI device, logged with the count, and
+ * switched on again at the retry, with the same back-off.
  */
 #include "drivers/net/iwl/iwl.h"
 #include "drivers/net/netdev.h"
@@ -1378,23 +1392,37 @@ uint32_t iwl_irq_ack(struct iwl *d)
     return inta;
 }
 
-/* The storm guard tripped (INTERRUPTS above): the mask stays off, the
- * registers are logged, the card is polled until `now_ms` + back-off. */
-static void storm_trip(struct iwl *d, uint32_t pending, uint64_t now_ms)
+/* The next back-off, grown for the trip after it: 10 s, doubled up to
+ * 10 minutes, back to 10 s when the last trip is an hour ago or more
+ * (that hour includes the back-off spent polled). */
+static uint32_t storm_next_backoff(struct iwl *d, uint64_t now_ms)
 {
-    uint32_t mask = iwl_read32(d, CSR_INT_MASK);        /* as armed: the log */
-    uint32_t fh = iwl_read32(d, CSR_FH_INT_STATUS);
-    iwl_write32(d, CSR_INT_MASK, 0);
     if (d->storm_trips > 0 && now_ms - d->storm_last_trip_ms >= IWL_STORM_FORGET_MS)
-        d->storm_backoff_ms = IWL_STORM_BACKOFF_MS;    /* an hour clean */
+        d->storm_backoff_ms = IWL_STORM_BACKOFF_MS;
     if (d->storm_backoff_ms < IWL_STORM_BACKOFF_MS)
         d->storm_backoff_ms = IWL_STORM_BACKOFF_MS;
     uint32_t backoff = d->storm_backoff_ms;
-    d->storm_retry_ms = now_ms + backoff;
     d->storm_backoff_ms = backoff >= IWL_STORM_BACKOFF_MAX_MS / 2 ? IWL_STORM_BACKOFF_MAX_MS
                                                                   : backoff * 2;
+    return backoff;
+}
+
+/* The storm guard tripped (THE STORM GUARD above): the mask stays off,
+ * the registers are logged, the card is polled until now + back-off.
+ * `mask` is CSR_INT_MASK as this round found it, before its own write:
+ * 0 when the handler cleared it (a message came), armed when not. */
+static void storm_trip(struct iwl *d, uint32_t pending, uint32_t mask, uint64_t now_ms)
+{
+    uint32_t fh = iwl_read32(d, CSR_FH_INT_STATUS);
+    iwl_write32(d, CSR_INT_MASK, 0);
+    uint32_t backoff = storm_next_backoff(d, now_ms);
+    d->storm_retry_ms = now_ms + backoff;
     d->storm_last_trip_ms = now_ms;
     d->storm_trips++;
+    d->storm_prev_empty = false;
+    /* Messages from here on, with the mask off, are not the mask's to
+     * stop (storm_masked_messages). */
+    d->storm_irq_seen = __atomic_load_n(&d->irq_count, __ATOMIC_RELAXED);
     d->hw.interrupts = false;           /* the wifi thread polls (wifi.c) */
     wifi_log(d->storm_trips == 1 ? KLOG_WARN : KLOG_INFO,
              "iwl: interrupt storm: %u rounds in a second found nothing to do; CSR_INT %08x, "
@@ -1403,9 +1431,50 @@ static void storm_trip(struct iwl *d, uint32_t pending, uint64_t now_ms)
              backoff / 1000, d->storm_trips);
 }
 
+/* Polled after a trip, the mask off - yet messages keep coming: a storm
+ * the mask does not gate. The message itself is switched off (MSI
+ * disabled at the PCI device) until the retry, which switches it on. */
+static void storm_masked_messages(struct iwl *d, uint64_t messages)
+{
+    if (d->pci != NULL)
+        pci_msi_disable(&d->msi);
+    d->irq = false;
+    d->storm_msi_off = true;
+    d->hw.interrupts = false;
+    wifi_log(KLOG_WARN, "iwl: interrupt storm: %lu messages came with the card's mask off; its "
+             "message interrupt is switched off until the retry", (unsigned long)messages);
+}
+
+/* The retry after a storm that needed the message off: switched on again
+ * (the vector proved itself by the ALIVE earlier this boot, so no new
+ * proof is asked). False: it could not be; polled for another back-off. */
+static bool storm_msi_back_on(struct iwl *d, uint64_t now_ms)
+{
+    if (d->pci != NULL && !iwl_irq_setup(d)) {
+        uint32_t backoff = storm_next_backoff(d, now_ms);
+        d->storm_retry_ms = now_ms + backoff;
+        wifi_log(KLOG_INFO, "iwl: the message interrupt could not be switched on again; "
+                 "polled, tried again in %u s", backoff / 1000);
+        return false;
+    }
+    d->irq = true;
+    d->irq_proven = true;
+    d->storm_msi_off = false;
+    wifi_log(KLOG_INFO, "iwl: the message interrupt is switched on again");
+    return true;
+}
+
 void iwl_irq_rearm(struct iwl *d, bool worked, uint64_t now_ms)
 {
-    if (!d->irq || !d->irq_proven || !d->alive || d->dead)
+    if (!d->alive || d->dead)
+        return;
+    if (d->storm_msi_off) {
+        if (now_ms < d->storm_retry_ms || !storm_msi_back_on(d, now_ms)) {
+            d->hw.interrupts = false;
+            return;
+        }
+    }
+    if (!d->irq || !d->irq_proven)
         return;
     if (d->storm_retry_ms != 0) {
         if (now_ms < d->storm_retry_ms) {
@@ -1413,11 +1482,16 @@ void iwl_irq_rearm(struct iwl *d, bool worked, uint64_t now_ms)
              * ALIVE and irq_check_proof sets hw.interrupts: undone here. */
             iwl_write32(d, CSR_INT_MASK, 0);
             d->hw.interrupts = false;
+            uint64_t messages = __atomic_load_n(&d->irq_count, __ATOMIC_RELAXED) -
+                                d->storm_irq_seen;
+            if (messages >= IWL_STORM_MASKED_MESSAGES)
+                storm_masked_messages(d, messages);
             return;
         }
         d->storm_retry_ms = 0;
         d->storm_window_ms = now_ms;
         d->storm_empty = 0;
+        d->storm_prev_empty = false;
         d->storm_irq_seen = __atomic_load_n(&d->irq_count, __ATOMIC_RELAXED);
         d->hw.interrupts = true;
         wifi_log(KLOG_INFO, "iwl: trying interrupts again after the storm");
@@ -1426,18 +1500,38 @@ void iwl_irq_rearm(struct iwl *d, bool worked, uint64_t now_ms)
     uint64_t irqs = __atomic_load_n(&d->irq_count, __ATOMIC_RELAXED);
     bool messaged = irqs != d->storm_irq_seen;
     d->storm_irq_seen = irqs;
+    /* The window is fixed, not sliding: counted from its first round,
+     * cleared after IWL_STORM_WINDOW_MS. */
+    if (now_ms - d->storm_window_ms >= IWL_STORM_WINDOW_MS) {
+        d->storm_window_ms = now_ms;
+        d->storm_empty = 0;
+    }
+    /* The round that may trip reads the mask before this write, for the
+     * log (one register read, only then). */
+    bool may_trip = !worked && d->storm_prev_empty &&
+                    d->storm_empty + 1 >= IWL_STORM_EMPTY_ROUNDS;
+    uint32_t mask_before = may_trip ? iwl_read32(d, CSR_INT_MASK) : 0;
     iwl_write32(d, CSR_INT_MASK, IWL_INT_WANTED);
     /* A cause that came after iwl_irq_ack: its message may never be sent
      * (the mask was clear when it arrived). Look once more. */
     uint32_t pending = iwl_read32(d, CSR_INT);
     bool wanted = pending != 0xFFFFFFFFu && (pending & IWL_INT_WANTED);
-    if (now_ms - d->storm_window_ms >= IWL_STORM_WINDOW_MS) {
-        d->storm_window_ms = now_ms;
-        d->storm_empty = 0;
-    }
-    if (!worked && (messaged || wanted) && ++d->storm_empty >= IWL_STORM_EMPTY_ROUNDS) {
-        storm_trip(d, pending, now_ms);
-        return;
+    bool empty = !worked && (messaged || wanted);
+    /* Only an empty round right after another counts: a frame that lands
+     * between the ack and the RX read leaves its cause set, so the round
+     * after a working one may well be empty (one for each working round,
+     * and the high-priority RX cause is not coalesced) - but two empty
+     * rounds in a row need a cause with nothing behind it. */
+    bool counted = empty && d->storm_prev_empty;
+    d->storm_prev_empty = empty;
+    if (counted) {
+        d->storm_empty++;
+        if (d->storm_empty > __atomic_load_n(&d->hw.empty_rounds_peak, __ATOMIC_RELAXED))
+            __atomic_store_n(&d->hw.empty_rounds_peak, d->storm_empty, __ATOMIC_RELAXED);
+        if (d->storm_empty >= IWL_STORM_EMPTY_ROUNDS) {
+            storm_trip(d, pending, mask_before, now_ms);
+            return;
+        }
     }
     if (wanted)
         wifi_hw_kick(&d->hw);

@@ -290,6 +290,9 @@ struct iwl {
     uint32_t    storm_backoff_ms; /* the next back-off (grows)             */
     uint64_t    storm_last_trip_ms;
     uint32_t    storm_trips;      /* times the guard stopped interrupts    */
+    bool        storm_prev_empty; /* the last round was empty              */
+    bool        storm_msi_off;    /* messages came with the mask off: the
+                                     MSI itself is off until the retry    */
 
     /* state */
     bool        alive;
@@ -390,7 +393,8 @@ void     iwl_trans_firmware_fault(struct iwl *d, const char *what);
 #define IWL_STORM_WINDOW_MS      1000
 #define IWL_STORM_BACKOFF_MS     10000  /* the first back-off, doubled ... */
 #define IWL_STORM_BACKOFF_MAX_MS 600000 /* ... up to 10 minutes            */
-#define IWL_STORM_FORGET_MS      3600000 /* an hour clean: back to 10 s    */
+#define IWL_STORM_FORGET_MS      3600000 /* last trip an hour ago: 10 s    */
+#define IWL_STORM_MASKED_MESSAGES 1000  /* while polled, mask off: MSI off */
 bool     iwl_irq_setup(struct iwl *d);
 void     iwl_irq_rearm(struct iwl *d, bool worked, uint64_t now_ms);
 uint32_t iwl_irq_ack(struct iwl *d);
