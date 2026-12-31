@@ -830,6 +830,18 @@ int command_path(struct command *c, const char *typed, char *out)
     return err;
 }
 
+/* Does the volume `path` is on keep a mode per file? (Can't tell: yes.) */
+static bool command_keeps_modes(const char *path)
+{
+    struct fs_info fs;
+    if (fs_info(path, &fs) < 0)
+        return true;
+    char type[sizeof fs.type + 1];
+    snprintf(type, sizeof type, "%.*s", (int)sizeof fs.type, fs.type);
+    return strncmp(type, "fat", 3) != 0 && strcmp(type, "exfat") != 0 &&
+           strcmp(type, "ntfs") != 0;
+}
+
 int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
 {
     enum { CHUNK = 64 * 1024 };
@@ -839,12 +851,30 @@ int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *
     if (in < 0)
         return in;
     *reading = false;
+    struct file_info source;
+    int err = file_fstat(in, &source);
+    if (err < 0) {
+        *reading = true;
+        handle_close(in);
+        return err;
+    }
     struct file_save save;
-    int err = file_save_begin(&save, to);
+    err = file_save_begin(&save, to);
     if (err < 0) {
         handle_close(in);
         return err;
     }
+    /* A NEW file gets the source's permission bits, not file_save's 0644
+     * for a file that wasn't there (audit 16, r4 M2: cp or mv of a 0600
+     * file to another volume made it readable by every account). The
+     * temporary is private (0600) until the save sets this, after the
+     * data. A file that was there keeps its own mode, as file_save does.
+     * (Mode 0 means "keep the temporary's" to file_save: a 0000 source
+     * gives a 0600 copy, still the owner's alone.) From a volume that
+     * keeps no modes (FAT, exFAT, NTFS: every file there says 0755 or
+     * 0444, from where it is) the copy keeps file_save's ordinary 0644. */
+    if (!save.replacing && command_keeps_modes(from))
+        save.mode = source.mode & 0777u;
     char *buffer = malloc(CHUNK);
     if (buffer == NULL)
         err = -ENOMEM;

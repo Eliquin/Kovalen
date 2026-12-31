@@ -57,7 +57,7 @@ job, and the job goes on:
 | A name already taken at the destination (a conflict) | Set aside, unless the job was started with a rule for conflicts: "keep both" (today's "x (2)"), "replace if older", "replace", or "skip". The default is "ask at the end". |
 | A passing error: the disk dropped and came back, a time-out | Tried again 3 times, after 1, 4 and 16 s. If it still fails, it is set aside. |
 | A lasting error: no permission, a file that can't be read, a name the destination's file system can't hold | Set aside at once, with the reason. |
-| A problem with the **whole job**: the destination is full, or the disk is gone | The job **pauses**, because every file after this one would fail too. It says what is needed ("Free 1.2 GB on usb0"). It goes on by itself when the same disk comes back (diskk already recognises a returning disk), or when the person presses Resume. |
+| A problem with the **whole job**: the destination is full, or the disk is gone | The job **pauses**, because every file after this one would fail too. It says what is needed ("Free 1.2 GB on usb0"). It goes on by itself when the same disk comes back, or when the destination has more room than when it paused (transferk looks every 3 s, with opens and volume questions only, so a job that stays paused doesn't flicker; a job the person paused never goes on by itself), or when the person presses Resume. The same disk is the same volume: type, label, size and serial number, whatever device name it comes back under (audit 16). |
 
 When everything else is done, the job is "waiting for you (N)". The window
 lists the N files, each with its reason and the choices that fit it:
@@ -86,7 +86,12 @@ so a name taken in the meantime becomes a conflict, never an overwrite.
 "Replace" is the one place that replaces: it uses `SYS_FILE_REPLACE`,
 which is atomic. The file's times and permissions are copied (where
 the destination can keep them: FAT has no permissions, and NTFS stays
-read-only). Links are copied as links, never followed.
+read-only). The `.kpart` is private (0600, FILE_PRIVATE) from the step
+that creates it and gets the source's mode only after its data is
+written and synced; a folder the job makes is private (0700) while it
+fills and gets its source folder's mode after its contents: a copy is
+never readable by more accounts than the original, at any moment
+(audit 16). Links are copied as links, never followed.
 
 **Fast.**
 - A reader thread and a writer thread share a pipeline of 4 buffers of
@@ -961,7 +966,11 @@ fix has a test that fails without it.
    has at most 8 connections (`TX_CONNS_PER_PROGRAM`), an agent's at
    most 2 (`TX_CONNS_PER_AGENT`); at the limit transferk first probes
    that program's places (`TX_EV_ALIVE`) and frees the dead, then
-   refuses with `TX_RULE_TOO_MANY`. Test: service host test.
+   refuses with `TX_RULE_TOO_MANY`. Test: service host test. (Audit 16
+   added: one agent's programs together at most `TX_CONNS_AGENT_ALL`
+   (4), every agent's together `TX_CONNS_AGENTS` (8), and a program of
+   the person's that finds the table full takes the oldest agent's
+   place.)
 3. **Two writers in the Trash.** The desktop's Delete and Photos' Delete
    used fileops' `trash_put`, beside transferk's Trash jobs; both could
    pick one free name, and `trash_put`'s rename replaces, so an item in
@@ -1518,3 +1527,48 @@ good). Nothing changes for a person who doesn't choose them.
   (nothing). Settings' self-test: the choices written and read back,
   hand-edited values read as off, out-of-range ones refused, both rows
   refusing an agent, and the page's picture (golden "trash").
+
+## 18. Audit 16 (31 December 2026)
+
+A fresh review of transferk, user/transfer and user/fileops (seven medium
+and fourteen low findings, none critical or high) and the shell review's
+cp/mv permissions point. Every point was checked against the code first;
+all seven mediums were true (M7 needs the owner: K1452). Fixed with tests
+(PLAN.md K1450):
+
+- **Permissions, and private while written.** The engine's `.kpart`, and
+  every copy fileops makes (Files, the desktop, `cp -r`, `mv` of a folder,
+  the Trash across volumes), is created private (FILE_PRIVATE, 0600) and
+  gets the source's permission bits only after its data is in; folders
+  are 0700 while they fill and get the source folder's mode after their
+  contents. `cp` and `mv` of one file give a new file the source's bits
+  (an existing one keeps its own). Before, every copy was 0644 and every
+  folder the default: a 0600 file moved to another disk became readable
+  by every account. From FAT, exFAT or NTFS, which keep no modes (every
+  file there says 0755 or 0444, from where it is), copies get the
+  ordinary 0644 and 0755. FAT12 and FAT16 follow FAT32's rules in the
+  engine (they had been taken for a volume with links and modes).
+- **Jobs that go on by themselves.** A job paused because its disk went
+  away goes on once the same volume is back; one paused for a full disk
+  once there is more room (section 3). Its engine is closed at such a
+  pause, so the next run opens its folders afresh.
+- **The same stick under another name.** With a serial number, the
+  volume id leaves the device name out ("*"); ids recorded before still
+  match (te_volume_match).
+- **A delete job's busy folder** is tried again on time (it used to end
+  "waiting for you (0)").
+- **Agents' connections** are capped per agent and for all agents; the
+  person's programs always get in.
+- **A job that can never run** (a move onto its own folder, from a
+  journal) ends FAILED with that reason.
+- Smaller: a part-copy of an incomplete move is removed (only what the
+  move made); a cross-volume move syncs each file before the original is
+  deleted; copies open their source without following a link; the
+  Trash's size walk opens folders beneath their parent; long names get a
+  shortened " - Copy" name; volume_same no longer compares free space.
+
+Left as debt rows: K1451 (a Replace's failed rename after the Trash),
+K1452 (what agents may list: the owner decides), K1453 (a link replaced
+by a plain unlink: needs a kernel call), K1454, K1455, K1456, K1457,
+K1458 (a program under a picture's name), K1459 (a private folder made
+in one step; folder times).

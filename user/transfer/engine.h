@@ -71,8 +71,11 @@ struct te_stat {
 
 /* What a volume is and can hold. */
 struct te_volume {
-    char     id[TJ_VOLUME_MAX];             /* its identity (device, kind, label, size,
-                                             * serial number: K812) */
+    /* Its identity: "PLACE:TYPE:LABEL:SIZE:SERIAL" on Kovalen (K812). With
+     * a serial number (8 hex digits, not 0) PLACE is "*" and is never
+     * compared (te_volume_match: a stick may come back as usb1 for usb0,
+     * audit 16); without one it is the device ("ram" for none). */
+    char     id[TJ_VOLUME_MAX];
     uint64_t free_bytes;
     uint64_t max_file;                      /* the largest file (FAT: 4 GiB - 1) */
     uint32_t time_step;                     /* seconds its times keep (2 on FAT) */
@@ -99,7 +102,9 @@ struct te_fs {
      * file `same_as` (a handle this backend gave) is open on: -ESTALE if
      * the name now holds another file (K811). */
     int  (*open_read_same)(void *ctx, int base, const char *rel, int same_as, int *out);
-    /* A new file for writing (exclusive: -EEXIST if the name is taken). */
+    /* A new file for writing (exclusive: -EEXIST if the name is taken),
+     * private from its creation (0600 where the volume keeps modes: no
+     * other account may open it while it is written, audit 16). */
     int  (*create)(void *ctx, int base, const char *rel, int *out);
     /* A folder, to list it (read_dir) or to sync it. `rel` NULL: `base`. */
     int  (*open_dir)(void *ctx, int base, const char *rel, int *out);
@@ -296,6 +301,12 @@ uint32_t te_item_now(const struct te_engine *e);
  * (tj_set_later, K816: te_open sends it there again after a restart).
  * 0, -EINVAL (no such waiting file or link), -ENOMEM. */
 int  te_set_later(struct te_engine *e, uint32_t id);
+
+/* Is the volume a job recorded (`recorded`) the one seen now (`now_id`)?
+ * The same id; or, when both end in a real serial number, the same after
+ * the first ':' (the place part, which a returning stick may not get back,
+ * and which ids recorded before audit 16 still hold). */
+bool te_volume_match(const char *recorded, const char *now_id);
 
 /* The temporary name of item `id` of job `job_id` (".kt-JOB-ITEM.kpart"). */
 void te_temp_name(uint64_t job_id, uint32_t id, char *out, size_t size);

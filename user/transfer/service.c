@@ -40,6 +40,10 @@
 #define INBOX_SLACK     256             /* decisions queued beyond the files
                                          * waiting, before a pass takes them */
 #define TICK_MS         (1000u / TX_PROGRESS_HZ)
+/* A job that paused itself because its disk was gone or full is looked at
+ * this often, and queued again once the disk is back or has more room
+ * (audit 16, r3 M4: "the job goes on" had been promised, never done). */
+#define AUTO_RESUME_MS  3000u
 
 /* The inbox: the person's choices for the job's thread to take at its
  * next pass or item. action 0: a decision for a waiting file; else an
@@ -130,6 +134,9 @@ struct ts_job {
     bool     person_paused;             /* paused by the person, or held
                                          * with its agent: an agent may
                                          * not resume it                  */
+    uint64_t paused_free;               /* paused for a full disk: the free
+                                         * bytes then (UINT64_MAX: unknown,
+                                         * no going on by itself)          */
     char     dest[TJ_PATH_MAX];
     char   (*sources)[TJ_PATH_MAX];
     uint32_t source_count;
@@ -882,9 +889,9 @@ static void job_ended(struct ts_service *s, struct ts_job *job)
     job->engine_ready = false;
     unlock(s);
     if (job->opened) {
-        job->kept = job->e.kept_sources;
-        job->warnings = job->e.warnings;
-        job->specials = job->e.specials;
+        job->kept += job->e.kept_sources;       /* (+ an earlier engine's: */
+        job->warnings += job->e.warnings;       /* closed_for_place)      */
+        job->specials += job->e.specials;
         te_close(&job->e);
         job->opened = false;
     }
@@ -1021,6 +1028,127 @@ static void settle(struct ts_service *s, struct ts_job *job)
         reap(s, job);
 }
 
+/* The engine of a job paused for a gone disk, closed (its counts kept):
+ * the next start opens it again. Main thread, the job not running. */
+static void closed_for_place(struct ts_service *s, struct ts_job *job)
+{
+    if (!job->opened)
+        return;
+    lock(s);
+    job->engine_ready = false;
+    unlock(s);
+    job->kept += job->e.kept_sources;
+    job->warnings += job->e.warnings;
+    job->specials += job->e.specials;
+    te_close(&job->e);
+    job->opened = false;
+}
+
+/* The first folder of `path` or above it that opens: its handle, or -1. */
+static int open_up(const struct te_fs *fs, const char *path)
+{
+    char at[TJ_PATH_MAX];
+    copy_text(at, sizeof at, path);
+    for (;;) {
+        int base;
+        int err = fs->open_base(fs->ctx, at, &base);
+        if (err == 0)
+            return base;
+        if (err != -ENOENT || strcmp(at, "/") == 0)
+            return -1;
+        char *slash = strrchr(at, '/');
+        if (slash == NULL)
+            return -1;
+        if (slash == at)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+    }
+}
+
+/* The destination's free bytes (UINT64_MAX: can't tell). */
+static uint64_t dest_free(struct ts_job *job)
+{
+    if (job->fs == NULL || !job->job_live)
+        return UINT64_MAX;
+    int base = open_up(job->fs, job->job.dest);
+    if (base < 0)
+        return UINT64_MAX;
+    struct te_volume v;
+    int err = job->fs->volume(job->fs->ctx, base, &v);
+    job->fs->close(job->fs->ctx, base);
+    return err < 0 ? UINT64_MAX : v.free_bytes;
+}
+
+/* Is folder `path` there - or with `walk_up`, the first folder above it
+ * that is (a Restore makes its destination again) - and on the volume the
+ * job recorded ("": not recorded yet, any)? As te_open will judge it. */
+static bool place_is_back(const struct te_fs *fs, const char *path, const char *recorded,
+                          bool walk_up)
+{
+    int base;
+    if (walk_up) {
+        if ((base = open_up(fs, path)) < 0)
+            return false;
+    } else if (fs->open_base(fs->ctx, path, &base) < 0) {
+        return false;
+    }
+    struct te_volume v;
+    int err = fs->volume(fs->ctx, base, &v);
+    fs->close(fs->ctx, base);
+    if (err < 0)
+        return false;
+    v.id[TJ_VOLUME_MAX - 1] = '\0';
+    return recorded[0] == '\0' || te_volume_match(recorded, v.id);
+}
+
+static void folder_of(const char *path, char *out, size_t size);
+
+/*
+ * A job that paused itself for its disk (gone: ENODEV, or a folder of it
+ * not there: ENOENT; full: ENOSPC) - never one the person (or an agent's
+ * hold) paused - goes back in the queue once that has changed: every
+ * disk of it back as the volume the job recorded, or more free room than
+ * when it paused (te_run then checks that what is left fits, and pauses
+ * again if not). Looked at every AUTO_RESUME_MS; only cheap opens and
+ * volume questions, no thread, so a job that stays paused doesn't flicker
+ * between states (audit 16, r3 M4; docs/TRANSFERS.md section 3).
+ */
+static void resume_when_back(struct ts_service *s)
+{
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        if (job->state != TX_PAUSED || job->person_paused || job->asked || !job->job_live ||
+            job->fs == NULL || running(s, job))
+            continue;
+        bool back = false;
+        if (job->pause_error == ENOSPC) {
+            uint64_t now_free = dest_free(job);
+            back = job->paused_free != UINT64_MAX && now_free != UINT64_MAX &&
+                   now_free > job->paused_free;
+        } else if (job->pause_error == ENODEV || job->pause_error == ENOENT) {
+            const struct tj_job *j = &job->job;
+            char at[TJ_PATH_MAX];
+            if (j->op == TJ_CHECK)
+                folder_of(j->dest, at, sizeof at);     /* a check's dest is its list */
+            else
+                copy_text(at, sizeof at, j->dest);
+            back = j->op == TJ_DELETE ||
+                   place_is_back(job->fs, at, j->dest_volume, (j->flags & TJ_RESTORE) != 0);
+            for (uint32_t k = 0; back && k < j->source_count; k++) {
+                folder_of(j->sources[k], at, sizeof at);
+                back = place_is_back(job->fs, at, j->source_volumes[k], false);
+            }
+        }
+        if (!back)
+            continue;
+        job->state = TX_QUEUED;
+        job->text[0] = '\0';
+        job->pause_error = 0;
+        s->os->mark_paused(s->os->ctx, job->id, false);
+    }
+}
+
 static void reap(struct ts_service *s, struct ts_job *job)
 {
     s->os->thread_join(s->os->ctx, job->thread);
@@ -1044,6 +1172,19 @@ static void reap(struct ts_service *s, struct ts_job *job)
                 job->fs->journal_replace(job->fs->ctx, job->job.out.data, job->job.out.size);
             tj_out_clear(&job->job);
             job->state = TX_CANCELLED;
+            job_ended(s, job);
+            return;
+        }
+        if (open_error == -EINVAL) {
+            /* Never runnable (audit 16, r3 L4): a folder into itself or a
+             * move onto itself (the paths changed since the job was
+             * asked for), or a record the engine refuses. A clear end
+             * with its reason, not a pause that can't be resumed. */
+            job->state = TX_FAILED;
+            job->pause_error = EINVAL;
+            copy_text(job->text, sizeof job->text,
+                      "It can't run: a folder can't go into itself, nor a move onto "
+                      "itself.");
             job_ended(s, job);
             return;
         }
@@ -1072,6 +1213,14 @@ static void reap(struct ts_service *s, struct ts_job *job)
         copy_text(job->text, sizeof job->text, job->e.pause_text);
         if (job->e.pause_error != 0)
             s->os->mark_paused(s->os->ctx, job->id, false);
+        if (job->pause_error == ENOSPC)
+            job->paused_free = dest_free(job);
+        /* A disk gone: the engine's folder handles are on a volume that
+         * went away and don't come back with it. Closed now, so the next
+         * run opens the folders afresh and checks it is the same volume
+         * (te_open). */
+        if (job->pause_error == ENODEV)
+            closed_for_place(s, job);
         break;
     case TE_CANCELLED:
         job->state = TX_CANCELLED;
@@ -2474,6 +2623,32 @@ static bool agent_may_send(uint16_t type)
     return type == TX_JOB_NEW || type == TX_PAUSE || type == TX_RESUME || type == TX_CANCEL;
 }
 
+/* Has agent `agent` room for one more connection: fewer than
+ * TX_CONNS_AGENT_ALL of its own and TX_CONNS_AGENTS of all agents'?
+ * Agents' connections whose program is gone give their place back first
+ * (a send to them fails). */
+static bool agent_place(struct ts_service *s, uint32_t agent)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        unsigned own = 0, all = 0;
+        for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+            if (!s->clients[i].used || s->clients[i].agent == 0)
+                continue;
+            all++;
+            own += s->clients[i].agent == agent;
+        }
+        if (own < TX_CONNS_AGENT_ALL && all < TX_CONNS_AGENTS)
+            return true;
+        if (pass == 1)
+            break;
+        struct tx_header alive = { .type = TX_EV_ALIVE, .version = TX_VERSION };
+        for (int i = 0; i < TX_CLIENTS_MAX; i++)
+            if (s->clients[i].used && s->clients[i].agent != 0)
+                send_to(s, &s->clients[i], &alive, sizeof alive, -1);
+    }
+    return false;
+}
+
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
                 int attach)
 {
@@ -2552,6 +2727,17 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                     s->os->close(s->os->ctx, attach);
                 return;
             }
+            /* An agent's programs together, and all agents together, have
+             * a few places only (audit 16, r3 M6): an agent with many
+             * programs can't take the table from the person's Files,
+             * desktop and Transfers window. */
+            if (who->agent != 0 && !agent_place(s, who->agent)) {
+                reply(s, &tmp, h.request, -EBUSY, 0, 0, 0, TX_RULE_TOO_MANY,
+                      "Agents have too many connections to the transfer service.", -1);
+                if (tmp.used)
+                    s->os->close(s->os->ctx, attach);
+                return;
+            }
             for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
                 if (!s->clients[i].used)
                     c = &s->clients[i];
@@ -2566,6 +2752,19 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
             for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
                 if (!s->clients[i].used)
                     c = &s->clients[i];
+            /* Still full, and the person's own program: the oldest
+             * agent's connection makes way (the person always gets in). */
+            if (c == NULL && who->agent == 0) {
+                struct ts_client *oldest = NULL;
+                for (int i = 0; i < TX_CLIENTS_MAX; i++)
+                    if (s->clients[i].used && s->clients[i].agent != 0 &&
+                        (oldest == NULL || s->clients[i].since < oldest->since))
+                        oldest = &s->clients[i];
+                if (oldest != NULL) {
+                    client_drop(s, oldest);
+                    c = oldest;
+                }
+            }
         }
         if (c == NULL) {
             reply(s, &tmp, h.request, -EBUSY, 0, 0, 0, TX_RULE_TOO_MANY,
@@ -2574,7 +2773,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                 s->os->close(s->os->ctx, attach);
             return;
         }
-        *c = (struct ts_client){ .used = true, .pid = who->pid, .conn = h.conn, .port = attach };
+        *c = (struct ts_client){ .used = true, .pid = who->pid, .conn = h.conn, .port = attach,
+                                 .agent = who->agent, .since = ++s->hellos };
         reply(s, c, h.request, 0, TX_VERSION, 0, 0, TX_RULE_NONE, NULL, -1);
         return;
     }
@@ -2772,6 +2972,11 @@ void ts_tick(struct ts_service *s)
             /* reap may have dropped older ended jobs: start over. */
             i = (uint32_t)-1;
         }
+    }
+    /* Self-paused jobs whose disk is back or has room again. */
+    if (now - s->last_resume_ms >= AUTO_RESUME_MS) {
+        s->last_resume_ms = now;
+        resume_when_back(s);
     }
     /* Queued jobs whose disks are free, oldest first. */
     for (uint32_t i = 0; i < s->job_count; i++) {

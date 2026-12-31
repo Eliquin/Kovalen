@@ -71,6 +71,9 @@
  *                                          the end of the queue (the Transfers
  *                                          window's Last, K816): it runs once
  *                                          nothing else can, also after a restart
+ *   unskip ID                              the person took back their Skip of
+ *                                          this file (done SKIPPED|BY_YOU, not a
+ *                                          folder): it waits again (tj_unskip)
  *   left ID REASON ERROR                   an undo job left this item as it is
  *                                          (changed since, gone, its old name
  *                                          taken, an error): done, skipped, and

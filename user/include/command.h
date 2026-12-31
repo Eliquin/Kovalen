@@ -123,8 +123,10 @@ int  command_path(struct command *c, const char *typed, char *out);
 /* Copy the file `from` to `to` safely (file_save: a new file next to
  * `to`, synced, then put in its place in one step): a failure or a power
  * cut leaves `to` as it was, and `from` can't be emptied even when the
- * two names are one file. `copied` gets the bytes; `reading` is set when
- * the error came from reading `from`. 0 or the error. */
+ * two names are one file. A new `to` gets `from`'s permission bits (it
+ * is private until then); an existing one keeps its own (audit 16).
+ * `copied` gets the bytes; `reading` is set when the error came from
+ * reading `from`. 0 or the error. */
 int  command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading);
 
 /* Where `from` goes when the person typed `typed_to`: that path, or,

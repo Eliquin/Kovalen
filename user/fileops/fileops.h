@@ -332,8 +332,14 @@ int  tree_count(const char *path, struct tree_count *out, struct op_context *ctx
  * nothing is ever overwritten). Folders are copied with everything in
  * them. Carries on after a failure (one unreadable file doesn't stop the
  * rest) and records it; a file that failed half-way is removed, so no
- * truncated copy is left looking like a good one. Returns 0 if
- * everything was copied, else the first error. */
+ * truncated copy is left looking like a good one. Permissions are kept
+ * (audit 16): each file is made private (0600) in the step that creates
+ * it and gets the source's permission bits once its data is in; each
+ * folder is private (0700) while it fills and gets the source folder's
+ * mode after its contents - a copy is never readable by more accounts
+ * than the original, at any moment. (FAT and exFAT keep no modes.)
+ * Links in the source are never followed. Returns 0 if everything was
+ * copied, else the first error. */
 int  copy_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
 
 /* Delete a file, or a folder with everything in it (deepest first).
@@ -369,7 +375,10 @@ int  tree_remove(const char *path, struct tree_remove *t);
 
 /* Move `from` to the new name `to`: a rename when both are on the same
  * volume (instant, nothing copied); otherwise a copy, and the original
- * is deleted ONLY if every single file was copied. 0 or an error. */
+ * is deleted ONLY if every single file was copied (and synced: on the
+ * disk, not in a cache). A copy that didn't complete is removed again
+ * (only what this move made), so the original is the one thing left.
+ * 0 or an error. */
 int  move_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
 
 /* Can new things be put into folder `dir`? NULL if so, else why not:

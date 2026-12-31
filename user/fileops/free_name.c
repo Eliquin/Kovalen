@@ -23,20 +23,38 @@ int free_destination(const char *dir, const char *name, bool is_folder, bool sam
             base_length = (size_t)(ext - name) - 1;
     }
     char candidate[FILE_NAME_MAX];
+    size_t tail = n - base_length;          /* ".txt", or 0 */
     for (int attempt = 0; attempt < 1000; attempt++) {
         int number = attempt + 1;          /* 1 = no number */
         const char *copy = same_folder ? " - Copy" : "";
-        size_t length;
-        if (attempt == 0 && !same_folder)
-            length = snprintf(candidate, sizeof candidate, "%s", name);
-        else if (number == 1)
-            length = snprintf(candidate, sizeof candidate, "%.*s%s%s", (int)base_length, name,
-                              copy, name + base_length);
-        else
-            length = snprintf(candidate, sizeof candidate, "%.*s%s (%d)%s", (int)base_length,
-                              name, copy, number, name + base_length);
-        if (length >= sizeof candidate)
-            return -ENAMETOOLONG;
+        if (attempt == 0 && !same_folder) {
+            if (n >= sizeof candidate)
+                return -ENAMETOOLONG;
+            memcpy(candidate, name, n + 1);
+        } else {
+            char suffix[32];
+            if (number == 1)
+                snprintf(suffix, sizeof suffix, "%s", copy);
+            else
+                snprintf(suffix, sizeof suffix, "%s (%d)", copy, number);
+            /* A name too long for the words: its base is shortened to fit
+             * (audit 16, r3 L14: a 250-byte name couldn't be duplicated),
+             * never inside a UTF-8 character; the extension is kept. */
+            size_t room = sizeof candidate - 1;
+            size_t fixed = strlen(suffix) + tail;
+            if (fixed >= room)
+                return -ENAMETOOLONG;
+            size_t keep = base_length;
+            if (keep > room - fixed) {
+                keep = room - fixed;
+                while (keep > 0 && ((unsigned char)name[keep] & 0xC0) == 0x80)
+                    keep--;
+            }
+            if (keep == 0)
+                return -ENAMETOOLONG;
+            snprintf(candidate, sizeof candidate, "%.*s%s%s", (int)keep, name, suffix,
+                     name + base_length);
+        }
         int err = path_join(dir, candidate, out);
         if (err < 0)
             return err;

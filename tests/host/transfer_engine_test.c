@@ -74,6 +74,9 @@ struct handle {
     bool     media;
     int      cursor;
     uint64_t serial;    /* the file it was opened on (K811)             */
+    bool     stale;     /* opened on a disk that went away (audit 16):
+                         * every call through it fails, even once the
+                         * disk is back - as the kernel's handles do   */
 };
 
 struct volume_conf {
@@ -109,6 +112,10 @@ static unsigned journal_syncs, trashed;
 static bool corrupt_media;          /* reads FROM_MEDIA see a flipped byte */
 static const char *grows_on_read;   /* a file that grows each time it is read */
 static uint64_t next_serial;
+static const char *gone_prefix;     /* audit 16: a disk pulled out: every path
+                                     * below it fails -ENODEV (disk_gone)   */
+static const char *mode_watch;      /* audit 16: a folder whose mode is noted */
+static uint32_t mode_seen;          /* ... as a file is created inside it    */
 static bool swap_before_verify;     /* K811: the copy's temporary name gets an
                                      * identical file of someone else's just
                                      * before the verify reads it back */
@@ -143,6 +150,9 @@ static void fs_reset(void)
     touch_after_media_read = NULL;
     edit_before_act = NULL;
     edit_on_open = NULL;
+    mode_watch = NULL;
+    mode_seen = 0;
+    gone_prefix = NULL;
     known_calls = 0;
 }
 
@@ -194,8 +204,16 @@ static struct volume_conf *volume_of(const char *path)
     return best;
 }
 
+static bool below(const char *path, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return strncmp(path, prefix, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
 static int fault(enum op op, const char *path)
 {
+    if (gone_prefix != NULL && below(path, gone_prefix))
+        return -ENODEV;
     for (int i = 0; i < FAULTS; i++) {
         struct fault *f = &faults[i];
         if (f->op != op || f->times == 0 || (f->match != NULL && strstr(path, f->match) == NULL))
@@ -209,6 +227,18 @@ static int fault(enum op op, const char *path)
         return f->err;
     }
     return 0;
+}
+
+/* The disk under `prefix` pulled out (NULL: put back): its paths fail
+ * -ENODEV, and every handle opened on it stays dead for good. */
+__attribute__((unused)) static void disk_gone(const char *prefix)
+{
+    pthread_mutex_lock(&fs_mutex);
+    gone_prefix = prefix;
+    for (int i = 0; prefix != NULL && i < HANDLES; i++)
+        if (handles[i].used && below(handles[i].path, prefix))
+            handles[i].stale = true;
+    pthread_mutex_unlock(&fs_mutex);
 }
 
 static void add_fault(enum op op, const char *match, int err, int skip, int times)
@@ -336,6 +366,8 @@ static int full(int base, const char *rel, char *out)
 {
     if (base < 0 || base >= HANDLES || !handles[base].used || handles[base].kind == H_FILE)
         return -EBADF;
+    if (handles[base].stale)
+        return -ENODEV;
     if (rel == NULL || rel[0] == '\0') {
         snprintf(out, TJ_PATH_MAX, "%s", handles[base].path);
         return 0;
@@ -528,11 +560,16 @@ static int m_create_(int base, const char *rel, int *out)
         return err;
     if (find(p) != NULL)
         return -EEXIST;
+    /* Audit 16: the mode the watched folder has as a file is made in it. */
+    if (mode_watch != NULL && find(mode_watch) != NULL &&
+        strncmp(p, mode_watch, strlen(mode_watch)) == 0 && p[strlen(mode_watch)] == '/')
+        mode_seen = find(mode_watch)->mode;
     struct node *n = make(p, TJ_FILE);
     if (n == NULL)
         return -ENOENT;
     n->mtime = 1;
     n->ns = 0;
+    n->mode = 0600;                     /* te_fs.create: private (audit 16) */
     int h = new_handle(H_FILE, p);
     if (h < 0)
         return h;
@@ -586,6 +623,8 @@ static int m_read_dir(void *c, int d, char *n) { (void)c; return LOCKED(m_read_d
 static long m_read_(int handle, uint64_t offset, void *buffer, size_t size)
 {
     struct handle *h = &handles[handle];
+    if (h->stale)
+        return -ENODEV;
     int err = fault(F_READ, h->path);
     if (err < 0)
         return err;
@@ -609,6 +648,8 @@ static long m_read(void *c, int h, uint64_t o, void *b, size_t s) { (void)c; ret
 static long m_write_(int handle, uint64_t offset, const void *data, size_t size)
 {
     struct handle *h = &handles[handle];
+    if (h->stale)
+        return -ENODEV;
     int err = fault(F_WRITE, h->path);
     if (err < 0)
         return err;
@@ -637,6 +678,8 @@ static long m_write(void *c, int h, uint64_t o, const void *d, size_t s) { (void
 static int m_sync(void *ctx, int handle)
 {
     (void)ctx;
+    if (handles[handle].stale)
+        return -ENODEV;
     return LOCKED(fault(handles[handle].kind == H_DIR ? F_SYNC_DIR : F_SYNC,
                         handles[handle].path));
 }
@@ -685,7 +728,11 @@ static int m_mkdir_(int base, const char *rel)
         return err;
     if (find(p) != NULL)
         return -EEXIST;
-    return make(p, TJ_DIR) != NULL ? 0 : -ENOENT;
+    struct node *n = make(p, TJ_DIR);
+    if (n == NULL)
+        return -ENOENT;
+    n->mode = 0755;                     /* a new folder's default, as ext4 */
+    return 0;
 }
 static int m_mkdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_mkdir_(b, r)); }
 
@@ -922,6 +969,8 @@ static int m_volume_(int base, struct te_volume *out)
 {
     if (base < 0 || base >= HANDLES || !handles[base].used)
         return -EBADF;
+    if (handles[base].stale)
+        return -ENODEV;
     int err = fault(F_VOLUME, handles[base].path);
     if (err < 0)
         return err;
@@ -2092,6 +2141,109 @@ static void test_move_folder_sync_fails(void)
 }
 
 /* I-4: a delete job keeps a folder that holds what the person skipped. */
+/* Audit 16, r3 M3: a delete job whose folder removal meets a passing
+ * error (EBUSY: a program has it open) tries it again on time and
+ * finishes - it used to end "waiting for you" with nothing to decide. */
+static void test_delete_folder_retried(void)
+{
+    world(false);
+    struct run r;
+    memset(&r, 0, sizeof r);
+    CHECK(tj_init(&r.job, TJ_DELETE, TJ_ASK, 0, 5, "/", true) == 0);
+    CHECK(tj_add_source(&r.job, "/src/photos") == 0);
+    CHECK(te_open(&r.e, &r.job, &memfs) == 0);
+    r.e.retry_base_ms = 1000;
+    add_fault(F_RMDIR, "/src/photos/sub", -EBUSY, 0, 1);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/src/photos") && exists("/src/x.txt"));
+    CHECK(r.job.aside == 0 && r.job.waiting == 0 && r.job.ended == TJ_END_FINISHED);
+    CHECK(slept_ms >= 1000);            /* it waited for the retry time */
+    finish(&r);
+    /* A folder that stays busy: set aside after its tries, with its reason
+     * - something for the person to decide. */
+    world(false);
+    memset(&r, 0, sizeof r);
+    CHECK(tj_init(&r.job, TJ_DELETE, TJ_ASK, 0, 5, "/", true) == 0);
+    CHECK(tj_add_source(&r.job, "/src/photos") == 0);
+    CHECK(te_open(&r.e, &r.job, &memfs) == 0);
+    r.e.retry_base_ms = 1000;
+    add_fault(F_RMDIR, "/src/photos/sub", -EBUSY, 0, -1);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.aside >= 1);
+    finish(&r);
+}
+
+/* Audit 16, r3 L3 (and M1's rule for folders): a folder the job makes is
+ * private (0700) while its contents go in, then gets its source folder's
+ * mode; a move settles it before the source folder goes. A folder that
+ * was there already (merged) keeps its own mode. */
+static void test_folder_modes(const struct te_fs *fs)
+{
+    for (int move = 0; move < 2; move++) {
+        world(true);
+        find("/src/photos")->mode = 0750;
+        find("/src/photos/sub")->mode = 0700;
+        mode_watch = "/dst/photos";
+        struct run r;
+        CHECK(start(&r, move ? TJ_MOVE : TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED);
+        CHECK(mode_seen == 0700);       /* private while a file went in */
+        CHECK(find("/dst/photos") != NULL && find("/dst/photos")->mode == 0750);
+        CHECK(find("/dst/photos/sub") != NULL && find("/dst/photos/sub")->mode == 0700);
+        CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->mode == 0600);
+        CHECK(move ? !exists("/src/photos") : exists("/src/photos"));
+        finish(&r);
+    }
+    /* From a volume that keeps no modes (FAT: every file says 0755): the
+     * ordinary 0644 and 0755, not those. */
+    world(true);
+    for (int i = 0; i < VOLUMES; i++)
+        if (strcmp(volumes[i].prefix, "/src") == 0)
+            volumes[i].v.modes = false;
+    find("/src/x.txt")->mode = 0755;
+    find("/src/photos")->mode = 0700;
+    {
+        struct run r;
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED);
+        CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->mode == 0644);
+        CHECK(find("/dst/photos") != NULL && find("/dst/photos")->mode == 0755);
+        finish(&r);
+    }
+    /* Merged into a folder that was there: its mode stays. */
+    world(true);
+    put_dir("/dst/photos");
+    find("/dst/photos")->mode = 0777;
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, both, fs) == 0);
+    enum te_result res = te_run(&r.e);
+    CHECK(res == TE_FINISHED || res == TE_WAITING_FOR_YOU);
+    CHECK(find("/dst/photos")->mode == 0777);
+    finish(&r);
+}
+
+/* Audit 16, r3 M5: a volume with a serial number is the same volume
+ * under another device name; an id recorded before (with the name) still
+ * matches; without a serial (or with different ones) they stay apart. */
+static void test_volume_match(void)
+{
+    CHECK(te_volume_match("A", "A") && !te_volume_match("A", "B"));
+    CHECK(te_volume_match("usb0:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:1000:1a2b3c4d"));
+    CHECK(te_volume_match("usb0:fat32:STICK:1000:1a2b3c4d", "usb1:fat32:STICK:1000:1a2b3c4d"));
+    CHECK(te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:1000:1a2b3c4d"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:1000:1a2b3c4e"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:OTHER:1000:1a2b3c4d"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:exfat:STICK:1000:1a2b3c4d"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:2000:1a2b3c4d"));
+    /* No serial: the device decides. */
+    CHECK(!te_volume_match("usb0:fat32:STICK:1000:00000000", "usb1:fat32:STICK:1000:00000000"));
+    CHECK(te_volume_match("usb0:fat32:STICK:1000:00000000", "usb0:fat32:STICK:1000:00000000"));
+    CHECK(!te_volume_match("usb0:fat32:STICK:1000:1a2b3c4d", "usb1:fat32:STICK:1000:00000000"));
+    /* Not a serial at all: compared whole. */
+    CHECK(!te_volume_match("a:x:y:1:zzzzzzzz", "b:x:y:1:zzzzzzzz"));
+    CHECK(!te_volume_match("a:1a2b3c4d", "b:1a2b3c4"));
+}
+
 static void test_delete_keeps_skipped(void)
 {
     world(false);
@@ -3772,6 +3924,10 @@ int main(void)
     test_check(&memfs_threads);
     test_counts_while_a_big_file_copies(&memfs);
     test_counts_while_a_big_file_copies(&memfs_threads);
+    test_delete_folder_retried();
+    test_volume_match();
+    test_folder_modes(&memfs);
+    test_folder_modes(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",
