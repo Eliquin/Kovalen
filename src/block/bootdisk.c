@@ -63,7 +63,11 @@ uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
                       const uint8_t *gpt_header, const uint8_t *pvd,
                       const struct ptable *t, uint64_t disk_sectors)
 {
-    if (m == NULL || sector0 == NULL || m->media_type == 2)
+    /* Only a boot from a DISK names a disk: after a CD/DVD or network
+     * boot, a stick written from the same ISO (the same id) is just a
+     * stick (K1410 review L2: keepfiles would offer it, and the system
+     * disk rule would disagree). */
+    if (m == NULL || sector0 == NULL || m->media_type != 0)
         return 0;
     bool same = false;
     if (m->mbr_disk_id != 0 && sector0[510] == 0x55 && sector0[511] == 0xAA &&
@@ -114,11 +118,12 @@ uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
  * table a GPT with a good main copy saying the same GUID; then the first
  * whole MiB after the boot partitions - the disk manager's rule (K176).
  */
-static uint64_t own_start(const struct block_device *disk, const struct bootdisk_media *m,
-                          const uint8_t *gpt_header, const struct ptable *t)
+static uint64_t own_start(const struct block_device *disk, uint64_t boot_end,
+                          const struct bootdisk_media *m, const uint8_t *gpt_header,
+                          const struct ptable *t)
 {
     if (!disk->boot_gate || disk->bus != BLOCK_BUS_USB || disk->parent != NULL ||
-        m->media_type != 0 || disk->boot_end == 0 || t == NULL)
+        m->media_type != 0 || boot_end == 0 || t == NULL)
         return 0;
     if (all_zero(m->gpt_disk_uuid, 16) || memcmp(gpt_header, "EFI PART", 8) != 0 ||
         memcmp(gpt_header + 56, m->gpt_disk_uuid, 16) != 0)
@@ -126,8 +131,8 @@ static uint64_t own_start(const struct block_device *disk, const struct bootdisk
     if (t->kind != PT_GPT || (t->state != PT_OK && t->state != PT_BACKUP_BAD) ||
         memcmp(t->disk_guid, m->gpt_disk_uuid, 16) != 0)
         return 0;
-    uint64_t from = (disk->boot_end + PT_ALIGN - 1) / PT_ALIGN * PT_ALIGN;
-    return from >= disk->boot_end && from < disk->sectors ? from : 0;
+    uint64_t from = (boot_end + PT_ALIGN - 1) / PT_ALIGN * PT_ALIGN;
+    return from >= boot_end && from < disk->sectors ? from : 0;
 }
 
 static const struct bootdisk_media *test_media;
@@ -191,40 +196,64 @@ const char *bootdisk_origin_name(enum bootdisk_origin origin)
     }
 }
 
+/*
+ * The answer is worked out first and stored at the end, never cleared
+ * before it: a rescan (after the disk manager changed the table) must not
+ * leave the real stick looking unmarked for a moment, or a twin unseen
+ * (K1410 review M1). Logged when it changes, not at every rescan.
+ */
 void bootdisk_mark(struct block_device *disk, const struct ptable *t)
 {
-    disk->boot_end = 0;
-    disk->own_start = 0;
+    uint64_t end = 0, own = 0;
     struct bootdisk_media m;
-    if (!media_now(&m) || (m.mbr_disk_id == 0 && all_zero(m.gpt_disk_uuid, 16)))
-        return;
-
-    uint8_t *buf = kmalloc(1024 + 2048);
-    if (buf == NULL)
-        return;
-    bool have_pvd = disk->sectors > 68;
-    if (block_read(disk, 0, 2, buf) < 0) {
-        kfree(buf);
-        return;
+    uint8_t *buf = NULL;
+    if (media_now(&m) && (m.mbr_disk_id != 0 || !all_zero(m.gpt_disk_uuid, 16)) &&
+        (buf = kmalloc(1024 + 2048)) != NULL && block_read(disk, 0, 2, buf) == 0) {
+        bool have_pvd = disk->sectors > 68 && block_read(disk, 64, 4, buf + 1024) == 0;
+        end = bootdisk_end(&m, buf, buf + 512, have_pvd ? buf + 1024 : NULL, t,
+                           disk->sectors);
+        if (end != 0)
+            own = own_start(disk, end, &m, buf + 512, t);
     }
-    if (have_pvd && block_read(disk, 64, 4, buf + 1024) < 0)
-        have_pvd = false;
-    disk->boot_end = bootdisk_end(&m, buf, buf + 512, have_pvd ? buf + 1024 : NULL, t,
-                                  disk->sectors);
-    if (disk->boot_end != 0)
-        disk->own_start = own_start(disk, &m, buf + 512, t);
     kfree(buf);
-    if (disk->boot_end != 0)
+    bool changed = end != disk->boot_end || own != disk->own_start;
+    __atomic_store_n(&disk->own_start, own, __ATOMIC_RELEASE);
+    __atomic_store_n(&disk->boot_end, end, __ATOMIC_RELEASE);
+    if (end != 0)
+        block_boot_mark_check(disk);    /* a second disk with the id: K1410 */
+    if (!changed)
+        return;
+    if (end != 0)
         klog_info("%s: the stick Kovalen started from: its boot partitions (the first "
-                  "%lu MiB) stay read-only", disk->name,
-                  (unsigned long)((disk->boot_end + 2047) / 2048));
-    if (disk->own_start != 0 && block_own_space_active(disk))
+                  "%lu MiB) stay read-only", disk->name, (unsigned long)((end + 2047) / 2048));
+    if (own != 0 && block_own_space_active(disk))
         klog_info("%s: its own space, from %lu MiB to its end, may be written (the rest of "
                   "it, and every other disk, stays read-only)", disk->name,
-                  (unsigned long)(disk->own_start / 2048));
-    else if (disk->own_start != 0)
+                  (unsigned long)(own / 2048));
+    else if (own != 0)
         klog_warn("%s: another disk looks like the stick Kovalen started from: neither is "
                   "written", disk->name);
+}
+
+/*
+ * Before a real disk goes on the device list (block_register): marked
+ * from the start, so no one ever sees it registered but not yet checked
+ * - a twin of the boot stick in that moment would not count (K1410
+ * review M1). block_scan_partitions marks it again with the same table.
+ */
+void bootdisk_premark(struct block_device *disk)
+{
+    struct bootdisk_media m;
+    if (disk->parent != NULL || !media_now(&m) || m.media_type != 0 ||
+        (m.mbr_disk_id == 0 && all_zero(m.gpt_disk_uuid, 16)))
+        return;
+    struct ptable *t = kzalloc(sizeof *t);
+    if (t == NULL)
+        return;
+    if (ptable_read(disk, t) == 0)
+        bootdisk_mark(disk, t);
+    ptable_free(t);
+    kfree(t);
 }
 
 static bool same_entry(const struct pt_entry *a, const struct pt_entry *b)

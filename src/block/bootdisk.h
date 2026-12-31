@@ -34,6 +34,10 @@ uint64_t bootdisk_end(const struct bootdisk_media *m, const uint8_t *sector0,
  * (called when its partitions are scanned; `t` read from it). */
 void bootdisk_mark(struct block_device *disk, const struct ptable *t);
 
+/* The same before `disk` goes on the device list (block_register reads
+ * its table for it): a disk is never seen registered but unmarked. */
+void bootdisk_premark(struct block_device *disk);
+
 /* May table `t` be written on `disk`? It must keep the boot partitions
  * and the boot code exactly as they are. 0, or -EROFS with the reason in
  * `what` (may be NULL). */

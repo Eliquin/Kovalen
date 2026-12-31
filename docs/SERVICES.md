@@ -1100,12 +1100,35 @@ decides from that alone:
 | a CD or DVD (or an ISO a VM gives as one: the tests) | only a disk inside the computer - SATA, NVMe (RAM disks, which only tests make) - never a USB disk or a stacked device |
 | the network, or not said | none: `[FAILED] System disk: ... nothing is mounted at /disk and the accounts stay in memory` |
 
+Three more guards (the K1410 review):
+
+- *Twins, for the whole boot.* A real disk is checked for the boot id
+  before it goes on the device list (`bootdisk_premark`), so it is never
+  seen registered but unchecked. Once two present disks carry the id in
+  one boot, no disk is the system disk for the rest of that boot, even
+  after one is pulled (`[FAILED] usbN: a second disk carries the id ...
+  Remove the other Kovalen stick and restart`); homes already on the boot
+  stick leave it at the next point nobody is logged in, and account
+  changes are refused as unsaved.
+- *The pin.* The first volume taken for the system disk in a boot is
+  remembered by the disk's size and model, the volume's place and size and
+  its FAT32 serial number; from then on only a match is the system disk.
+  The real stick pulled and put back is taken again; another stick with
+  the same id put in its place is not (nor a SATA disk plugged in later
+  after a CD/DVD boot). A clone made from the real stick matches.
+- *Late boot sticks.* A USB stick can come after the boot's mounting step
+  (on the Legion about 2 s after it). Its automatic mount (`diskk`'s, or
+  the fallback's) takes `/disk` when `/disk` is free and the volume is a
+  writable FAT32 one the rule allows; the homes then move onto it between
+  sessions. Only FAT32 can be at `/disk`.
+
 Every other volume is mounted at `/disk1`, `/disk2`, ... however early it
 turns up: `/disk` is never "the next free name". A writable FAT32 volume
 the rule refuses is logged (`usb1p1: a writable FAT32 volume, but never
 the system disk: it is not on the disk Kovalen started from`); a mount
 at `/disk` by hand of such a volume is refused (`-EPERM`), and the homes
-never choose it at a `/diskN` folder either. The encrypted homes'
+never choose it at a `/diskN` folder either; only the system disk's
+`Kovalen/ENCRYPTED` note counts for `vault_known`. The encrypted homes'
 volume is found by its own header, not by this rule (K1411).
 
 What doesn't move: the file systems themselves. A stick's FAT32, NTFS

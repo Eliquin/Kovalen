@@ -945,7 +945,10 @@ bool vault_noted_missing(void)
     struct filesystem *fs;
     for (size_t i = 0; vfs_mount_at_index(i, path, &fs); i++) {
         bool disk_path = strncmp(path, "/disk", 5) == 0 && strchr(path + 1, '/') == NULL;
-        if (disk_path && strcmp(fs->type, "fat32") == 0 && vault_noted_on(path))
+        /* Only the system disk's note counts: a stick carrying one is not
+         * this computer's (K1410 review L1). */
+        if (disk_path && strcmp(fs->type, "fat32") == 0 && fs->device != NULL &&
+            storage_system_disk_allowed(fs->device, NULL) && vault_noted_on(path))
             return true;
     }
     return false;

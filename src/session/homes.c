@@ -124,8 +124,8 @@ static struct filesystem *find_disk(char *path_out)
          * SYSTEM DISK"): a stick at /diskN that is not on the disk Kovalen
          * started from never gets the accounts, however early it came. */
         if (disk_path && !fs->read_only && strcmp(fs->type, "fat32") == 0 &&
-            fs->device != NULL && storage_system_disk_allowed(fs->device, NULL) &&
-            vault_fat_usable(path)) {
+            fs->device != NULL && vault_fat_usable(path) &&
+            storage_system_disk_take(fs->device, NULL)) {
             strlcpy(path_out, path, FILE_PATH_MAX);
             return fs;
         }
@@ -532,6 +532,23 @@ static void choose_locked(void)
                       disk_mount, error_name(err));
             return;
         }
+    }
+    /* The disk the homes are on no longer passes the system disk rule (a
+     * twin of the boot stick turned up: block.c, TWINS OF THE BOOT DISK):
+     * they leave it now, between sessions, and stay in memory. */
+    const char *why = NULL;
+    if (disk != NULL && !owned && disk->device != NULL &&
+        !storage_system_disk_allowed(disk->device, &why)) {
+        klog_fail("Homes: %s is no longer taken for the system disk (%s): /home and the "
+                  "accounts go into memory", disk_mount, why);
+        int err = leave_locked();
+        if (err < 0) {
+            klog_warn("Homes: /home can't leave %s yet (%s)", disk_mount, error_name(err));
+            return;
+        }
+        use_ram();
+        accounts_store_refused(true);
+        return;
     }
     if (disk != NULL)
         return;
