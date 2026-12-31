@@ -282,6 +282,14 @@ void hda_test_controller_free(struct hda_controller *c);
 bool hda_test_ring_command(struct hda_controller *c, uint32_t command, uint32_t *response);
 void hda_test_rirb_push(struct hda_controller *c, uint32_t value, uint32_t extra);
 uint64_t hda_test_stray_answers(const struct hda_controller *c);
+/* K1193 tests: commands made slow (every one, or only the 12-bit verb
+ * `verb_id`; 0 ms: off), the most inside the driver at once since, and a
+ * harmless command to the playing codec (true: the right answer). */
+void     hda_test_slow_verbs(uint32_t ms, uint32_t verb_id);
+bool     hda_test_slow_verbs_disarm(void);          /* ktest_knobs.c */
+int      hda_test_most_verbs_at_once(void);
+struct audio_device;
+bool     hda_test_ask_vendor(struct audio_device *d);
 
 /* Read the codec's widget graph (and name). False: not an audio codec, or
  * it stopped answering. */

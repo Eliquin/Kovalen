@@ -1452,8 +1452,12 @@ size_t audio_bench_lateness_take(uint64_t *out, size_t max)
  * driver's codec commands have their own lock, hda.c `verb_lock`), and takes
  * the lock again only to apply the answer - switching the speakers - if
  * the device and generation are still the same (else the answer is
- * dropped and asked again next time). The mixer thread no longer sends a
- * codec command in its steady state. Normal priority: it is not urgent.
+ * dropped and asked again next time). While recording it looks at the
+ * microphone jack the same way (capture.c, K1301). The mixer thread sends
+ * no codec command in its steady state, recording or not, so its passes
+ * never wait behind a slow jack answer on `verb_lock` either (only a
+ * stream's start and stop, and a volume change, send commands under the
+ * audio lock: K1302). Normal priority: it is not urgent.
  */
 static uint32_t test_slow_jack_ms;      /* tests: a codec this slow to answer */
 
@@ -1468,7 +1472,17 @@ static int jack_thread(void *argument)
         bool ready = state() == READY && d == audio.hardware;
         if (state() == READY && d != audio.hardware)
             audio.headphones = false;   /* the null output has no jack */
+        /* The microphone jack too, while recording (K1301). */
+        struct audio_device *hw = audio.hardware;
+        uint64_t mic_generation = 0;
+        bool mic = hw != NULL && capture_jack_watch_locked(&mic_generation);
         mutex_unlock(&audio.lock);
+        if (mic) {
+            bool jack = capture_jack_sense(hw);
+            mutex_lock(&audio.lock);
+            capture_jack_apply_locked(mic_generation, jack);
+            mutex_unlock(&audio.lock);
+        }
         if (!ready)
             continue;
         uint32_t slow = __atomic_load_n(&test_slow_jack_ms, __ATOMIC_ACQUIRE);
@@ -1501,6 +1515,14 @@ void audio_test_slow_jack_sense(uint32_t ms)
 bool audio_test_slow_jack_sense_disarm(void)
 {
     return __atomic_exchange_n(&test_slow_jack_ms, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+struct audio_device *audio_test_hardware(void)
+{
+    mutex_lock(&audio.lock);
+    struct audio_device *d = audio.hardware;
+    mutex_unlock(&audio.lock);
+    return d;
 }
 
 uint64_t audio_test_passes(void)
@@ -1559,7 +1581,7 @@ static int audio_thread(void *argument)
         uint64_t now = timer_uptime_ms();
         mix_pass(now);
         sweep();
-        bool capturing = capture_pass_locked(now);     /* the microphone (capture.c) */
+        bool capturing = capture_pass_locked();     /* the microphone (capture.c) */
         if (now >= next_forget) {
             forget_ended_programs();
             next_forget = now + FORGET_CHECK_MS;

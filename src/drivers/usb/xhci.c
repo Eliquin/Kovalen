@@ -577,8 +577,15 @@ struct usb_storage {
     uint32_t    wait_count;
     phys_addr_t wait_at[MSC_PAGES];     /* the transfer's TRBs              */
     struct trb  event;
-    /* Upped when the event came, or the device broke or was forgotten. */
+    /* Upped when the event came, or the device broke or was forgotten.
+     * Emptied by bulk() before each transfer: an up for a transfer that
+     * ended while its thread was not asleep (most: it reads the event
+     * ring itself) is never taken, and a later long wait would otherwise
+     * use the pile up in quick wake-ups for nothing (the fresh review of
+     * K1190, F1). */
     struct semaphore wake;
+    uint32_t    empty_wakes;            /* the last wait's wake-ups for
+                                           nothing (tests)                  */
 };
 
 /* A camera, as uvc.c holds it (usb_video.h). Outlives the device: freed
@@ -1785,6 +1792,8 @@ static void storage_wait(struct xhci *x, struct usb_device *d, struct usb_storag
 {
     uint32_t nap = x->irq ? 5 : 1;
     uint32_t spins = 0;
+    bool woken = false;
+    s->empty_wakes = 0;
     mutex_unlock(&x->lock);
     for (;;) {
         if (mutex_trylock(&x->lock)) {
@@ -1793,6 +1802,9 @@ static void storage_wait(struct xhci *x, struct usb_device *d, struct usb_storag
                 handle_event(x, &ev);
             if (storage_wait_over(x, d, s) || timer_ticks() >= deadline)
                 return;
+            if (woken)
+                s->empty_wakes++;       /* a stale up: none expected */
+            woken = false;
             /* About to sleep: is the controller still well? (As in
              * wait_event: once per sleep, a register read is a round trip
              * over PCIe.) A failed one is reset by its thread. */
@@ -1809,7 +1821,8 @@ static void storage_wait(struct xhci *x, struct usb_device *d, struct usb_storag
             cpu_relax();
             continue;
         }
-        (void)semaphore_down_timeout(&s->wake, nap);
+        if (semaphore_down_timeout(&s->wake, nap) == 0)
+            woken = true;
     }
 }
 
@@ -1846,6 +1859,8 @@ static uint32_t bulk(struct xhci *x, struct usb_device *d, struct bulk_endpoint 
     s->wait_count = count;
     s->wait_dci = e->dci;
     s->done = false;
+    while (semaphore_trydown(&s->wake))
+        ;                               /* earlier transfers' ups (F1) */
     s->waiting = true;
     doorbell(x, d->slot, e->dci);
 
@@ -4097,6 +4112,15 @@ uint32_t xhci_test_fake_bulk_in(struct xhci *x, uint32_t length, uint32_t *actua
         code = bulk(x, d, &d->bulk_in, d->pages_phys, length, actual);
     mutex_unlock(&x->lock);
     return code;
+}
+
+uint32_t xhci_test_fake_storage_empty_wakes(struct xhci *x)
+{
+    mutex_lock(&x->lock);
+    struct usb_device *d = &x->devices[0];
+    uint32_t n = d->used && d->storage != NULL ? d->storage->empty_wakes : 0;
+    mutex_unlock(&x->lock);
+    return n;
 }
 
 void xhci_test_fake_bulk_timeout(struct xhci *x, uint32_t ms)

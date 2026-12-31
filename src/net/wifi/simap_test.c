@@ -144,6 +144,13 @@ static struct sim {
      * RF-kill interrupt does. */
     volatile bool switch_off, switch_report;
     unsigned starts;
+    /* The review's F5: with `frame_on_report` the poll that reports the
+     * switch off also hands the station a frame to send (a program's,
+     * just then); `tx_while_off` counts what was sent after a report of
+     * off, before the station stopped the card. */
+    volatile bool frame_on_report;
+    bool reported_off;
+    unsigned tx_while_off;
 } sim = { .lock = SPINLOCK_INIT("simap") };
 
 /* ------------------------------------------------------- the pretend air -- */
@@ -569,9 +576,12 @@ static void router_rx(const uint8_t *dest, uint16_t type, const uint8_t *p, size
 static int sim_start(struct wifi_hw *hw)
 {
     sim.starts++;
+    sim.reported_off = false;
     if (sim.switch_off) {
-        /* As the Intel driver: refused, the switch told (K1194). */
+        /* As the Intel driver: refused, the switch told (K1194), and its
+         * "can't start" status (iwl_pcie.c fail()). */
         wifi_hw_radio_switch(hw, true);
+        wifi_hw_status(hw, true, false, "Wi-Fi firmware: the radio is switched off");
         return -EPERM;
     }
     if (sim.fail_start) {
@@ -586,6 +596,7 @@ static void sim_stop(struct wifi_hw *hw)
 {
     (void)hw;
     sim.started = false;
+    sim.reported_off = false;
 }
 
 static int sim_scan(struct wifi_hw *hw, const uint8_t *ssid, size_t ssid_len)
@@ -644,6 +655,8 @@ static void sim_leave(struct wifi_hw *hw)
 static int sim_tx(struct wifi_hw *hw, const uint8_t *f, size_t length)
 {
     (void)hw;
+    if (sim.reported_off)
+        sim.tx_while_off++;
     if (length < WLAN_HDR_LEN || sim.joined < 0)
         return 0;
     int ap = sim.joined;
@@ -790,8 +803,25 @@ static void sim_poll(struct wifi_hw *hw)
     bool report = sim.switch_report;
     sim.switch_report = false;
     spin_unlock_irqrestore(&sim.lock, flags);
-    if (report)
+    if (report) {
         wifi_hw_radio_switch(hw, sim.switch_off);
+        if (sim.switch_off)
+            sim.reported_off = true;
+        if (sim.switch_off && sim.frame_on_report) {
+            /* A program's frame, just now: to the gateway, an EtherType
+             * nobody reads. */
+            sim.frame_on_report = false;
+            struct netdev *dev = netdev_at((size_t)wifi_netdev_index());
+            uint8_t e[60];
+            memset(e, 0, sizeof e);
+            memcpy(e, ap_bssid[sim.joined >= 0 ? sim.joined : 0], 6);
+            memcpy(e + 6, hw->mac, 6);
+            e[12] = 0x88;
+            e[13] = 0xB5;
+            if (dev != NULL)
+                (void)dev->ops->transmit(dev, e, sizeof e);
+        }
+    }
     if (done)
         wifi_hw_scan_done(hw, false);
     if (lose) {
@@ -2357,11 +2387,17 @@ KTEST_WITH_NETK(wifi_sim_ap_radio_switch_off_stops_and_resumes)
     KCHECK(WAIT_UNTIL(store_has_a_network(), 8000));
     KCHECK(WAIT_UNTIL(wlan_link_up(), 2000));
 
-    /* Off, as the card's interrupt says it. */
+    /* Off, as the card's interrupt says it - with a program's frame
+     * handed over just then: not sent (F5: the station acts on the report
+     * before its round sends anything). */
     unsigned deauths = sim.deauth_rx;
+    sim.tx_while_off = 0;
+    sim.frame_on_report = true;
     sim.switch_off = true;
     sim.switch_report = true;
     KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    KCHECK(!sim.frame_on_report);               /* (the frame was handed over) */
+    KCHECK_EQ(sim.tx_while_off, 0u);
     KCHECK(WAIT_UNTIL(!wlan_link_up(), 2000));
     KCHECK(!sim.started);                       /* the device stopped   */
     KCHECK_EQ(sim.deauth_rx, deauths);          /* nothing went out     */
@@ -2419,6 +2455,50 @@ KTEST_WITH_NETK(wifi_sim_ap_radio_switch_off_stops_and_resumes)
     thread_sleep_ms(1500);
     KCHECK_EQ(status_now().state, NET_WIFI_DISCONNECTED);
     KCHECK_EQ(sim.auth_rx, auths);
+
+    /* F4: the radio switched on by the person while the switch is off
+     * unnoticed (the card stopped: no interrupt) - the start is refused,
+     * the driver says it can't start; then left off by the person while
+     * the switch is off. When the switch comes on: off, as chosen - not
+     * "unavailable" with the driver's stale reason. */
+    KCHECK_EQ(wifi_enable(false), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_OFF, 3000));
+    sim.switch_off = true;                      /* no report: the card is off */
+    KCHECK_EQ(wifi_enable(true), 0);
+    KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    KCHECK_EQ(wifi_enable(false), 0);
+    sim.switch_off = false;
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_RFKILL), 3000));
+    thread_sleep_ms(500);
+    KCHECK_EQ(status_now().state, NET_WIFI_OFF);
+    KCHECK_EQ(wifi_scan(), -ENETDOWN);
+    KCHECK_EQ(wifi_enable(true), 0);
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_DISCONNECTED, 5000));
+
+    /* F7: the switch off at attach, the radio left off (saved): when the
+     * switch comes on the card is NOT started (nor the radio brought up
+     * against the person's choice); it starts when they switch it on. */
+    KCHECK_EQ(wifi_enable(false), 0);
+    KCHECK(WAIT_UNTIL(store_contains("\nradio off\n"), 5000));
+    wifi_detach(&sim.hw);
+    KCHECK(!wifi_present());
+    wifi_set_store_path(SIM_STORE);
+    sim.switch_off = true;
+    KCHECK(sim_attach(false));
+    KCHECK(WAIT_UNTIL(switched_off_shown(), 3000));
+    static struct net_wifi_known known[4];
+    KCHECK(WAIT_UNTIL(wifi_known(known, 4) > 0, 3000));    /* the file read */
+    starts = sim.starts;
+    sim.switch_off = false;
+    KCHECK(WAIT_UNTIL(!(status_now().flags & NET_WIFI_FLAG_RFKILL), 3000));
+    thread_sleep_ms(1000);
+    KCHECK_EQ(sim.starts, starts);              /* not started */
+    KCHECK_EQ(status_now().state, NET_WIFI_OFF);
+    KCHECK_EQ(wifi_scan(), -ENETDOWN);
+    KCHECK_EQ(wifi_enable(true), 0);
+    KCHECK(WAIT_UNTIL(sim.started, 3000));
+    KCHECK(WAIT_UNTIL(status_now().state == NET_WIFI_CONNECTED ||
+                      status_now().state == NET_WIFI_DISCONNECTED, 5000));
 
     sim.switch_off = false;
     KCHECK_EQ(wifi_disconnect(), 0);

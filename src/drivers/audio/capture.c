@@ -34,10 +34,15 @@
  * RECOVER_WINDOW_MS means it is broken until the next boot: every stream
  * reads what it had, then -EIO, and new streams are refused with -EIO.
  *
- * THE JACK: while recording, every JACK_CHECK_MS the driver is asked
- * whether a microphone jack has a plug in it; when that changes the input
- * is restarted, so it records from the jack's microphone (plugged in) or
- * the built-in one again (unplugged), and the log says so.
+ * THE JACK: while recording, every 500 ms the driver is asked whether a
+ * microphone jack has a plug in it; when that changes the input is
+ * restarted, so it records from the jack's microphone (plugged in) or
+ * the built-in one again (unplugged), and the log says so. The asking -
+ * the codec's commands, slow on a slow codec - is done by audio.c's jack
+ * thread WITHOUT the audio lock (capture_jack_watch_locked, then
+ * capture_jack_sense, then capture_jack_apply_locked; K1301): before, the
+ * mixer thread asked holding it, so a slow answer held up the mixing
+ * while recording.
  *
  * WHEN THE PUMP DOESN'T COME (the audio thread held up, or the device
  * shut off as faulty, so there is no input any more): a waiting READ
@@ -93,7 +98,6 @@
 #include "lib/panic.h"
 
 #define RECOVER_WINDOW_MS  10000        /* a second failure this soon: broken */
-#define JACK_CHECK_MS      500
 #define PEAK_HOLD_MS       50           /* the level meter's window           */
 #define PUMP_BLOCK         512          /* frames converted at once           */
 #define FRAMES_PER_MS      (AUDIO_SAMPLE_RATE / 1000)
@@ -137,7 +141,9 @@ static struct {
     bool      jack;                     /* a mic jack had a plug, last look  */
     uint32_t  last_pos;                 /* bytes into the input ring         */
     uint64_t  last_ns;                  /* when it was read                  */
-    uint64_t  next_jack_ms;
+    uint64_t  starts;                   /* input starts and stops: a jack
+                                           answer from before one is stale */
+    uint64_t  jack_looks;               /* answers applied (tests)           */
     uint64_t  recovered_at;             /* ms, the last restart (0: none)    */
     uint64_t  recoveries;
     unsigned  inject_errors;
@@ -208,7 +214,7 @@ static bool input_start(struct audio_device *d)
     cap.last_pos = 0;
     cap.last_ns = timer_uptime_ns();
     cap.jack = in->jack_plugged(d);
-    cap.next_jack_ms = timer_uptime_ms() + JACK_CHECK_MS;
+    cap.starts++;
     cap.pumped_ms = timer_uptime_ms();
     return true;
 }
@@ -219,6 +225,7 @@ static void input_stop(struct audio_device *d)
         return;
     input_of(d)->stop(d);
     cap.running = false;
+    cap.starts++;
 }
 
 static void mark_broken(struct audio_device *d, const char *why)
@@ -388,7 +395,7 @@ static void check_alive_locked(void)
         input_failed(d, "no sound was taken from the input for 3 s");
 }
 
-bool capture_pass_locked(uint64_t now_ms)
+bool capture_pass_locked(void)
 {
     struct audio_device *d = audio_hardware_locked();
     if (cap.hold_pump)
@@ -409,21 +416,67 @@ bool capture_pass_locked(uint64_t now_ms)
         return false;
     }
     pump(d);
-    if (cap.running && now_ms >= cap.next_jack_ms) {
-        cap.next_jack_ms = now_ms + JACK_CHECK_MS;
-        bool jack = input_of(d)->jack_plugged(d);
-        if (jack != cap.jack) {
-            cap.jack = jack;
-            input_stop(d);
-            if (!input_start(d))
-                mark_broken(d, "the input stream does not start again");
-            else
-                klog_info("Microphone: %s %s; now recording from: %s",
-                          "a plug in the microphone jack", jack ? "came" : "went",
-                          input_of(d)->source);
-        }
-    }
     return cap.running;
+}
+
+/* ------------------------------------------------- the jack (K1301) -- */
+
+static uint32_t test_slow_mic_jack_ms;  /* tests: a codec this slow to answer */
+
+bool capture_jack_watch_locked(uint64_t *generation)
+{
+    struct audio_device *d = audio_hardware_locked();
+    *generation = cap.starts;
+    return !cap.hold_pump && input_of(d) != NULL && !cap.broken && cap.running;
+}
+
+/* Without the audio lock: only the codec's commands, which have a lock of
+ * their own (hda.c verb_lock); the input's jack list never changes after
+ * the probe, and the device is never freed. */
+bool capture_jack_sense(struct audio_device *d)
+{
+    uint32_t slow = __atomic_load_n(&test_slow_mic_jack_ms, __ATOMIC_ACQUIRE);
+    if (slow != 0)
+        thread_sleep_ms(slow);
+    return input_of(d)->jack_plugged(d);
+}
+
+void capture_jack_apply_locked(uint64_t generation, bool jack)
+{
+    struct audio_device *d = audio_hardware_locked();
+    /* Stopped, broken or restarted since the look: the answer is stale
+     * (the next look, 500 ms on, asks again). */
+    if (input_of(d) == NULL || cap.broken || !cap.running || cap.starts != generation)
+        return;
+    cap.jack_looks++;
+    if (jack == cap.jack)
+        return;
+    cap.jack = jack;
+    input_stop(d);
+    if (!input_start(d))
+        mark_broken(d, "the input stream does not start again");
+    else
+        klog_info("Microphone: %s %s; now recording from: %s",
+                  "a plug in the microphone jack", jack ? "came" : "went",
+                  input_of(d)->source);
+}
+
+void capture_test_slow_mic_jack(uint32_t ms)
+{
+    __atomic_store_n(&test_slow_mic_jack_ms, ms, __ATOMIC_RELEASE);
+}
+
+bool capture_test_slow_mic_jack_disarm(void)
+{
+    return __atomic_exchange_n(&test_slow_mic_jack_ms, 0, __ATOMIC_ACQ_REL) != 0;
+}
+
+uint64_t capture_test_jack_looks(void)
+{
+    audio_lock();
+    uint64_t n = cap.jack_looks;
+    audio_unlock();
+    return n;
 }
 
 /* ---------------------------------------------------------- streams -- */

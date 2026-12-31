@@ -11,6 +11,7 @@
  */
 #include "test/ktest.h"
 #include "drivers/audio/audio.h"
+#include "drivers/audio/hda.h"
 #include "drivers/timer.h"
 #include "proc/object.h"
 #include "proc/process.h"
@@ -529,4 +530,54 @@ KTEST(a_slow_headphone_jack_answer_does_not_hold_the_mixer)
     KCHECK(worst_lock_ns < 50000000ull);                /* < 50 ms, not 800 */
     KCHECK(worst_gap_ms < 300);
     KCHECK(audio_test_jack_checks() > checks);          /* the answer still counts */
+}
+
+/* K1193's verb_lock: the codec's commands from several threads at once. */
+struct asking {
+    struct audio_device *d;
+    unsigned wrong;
+};
+
+static int asking_main(void *argument)
+{
+    struct asking *a = argument;
+    for (int i = 0; i < 30; i++)
+        if (!hda_test_ask_vendor(a->d))
+            a->wrong++;
+    return 0;
+}
+
+/*
+ * K1193 (the fresh review, F3): the jacks are sensed without the audio
+ * lock, so the codec's commands (one CORB/RIRB exchange at a time) have a
+ * lock of their own, hda.c's verb_lock - and no test showed it. Here
+ * three threads ask the codec at once while every command is made 3 ms
+ * slow: never more than one inside the driver at a time, every answer
+ * the right one.
+ */
+KTEST(codec_commands_from_several_threads_take_turns)
+{
+    struct audio_device *d = audio_test_hardware();
+    if (d == NULL) {
+        kprintf("      (skipped: no sound device)\n");
+        return;
+    }
+    KCHECK(hda_test_ask_vendor(d));
+    hda_test_slow_verbs(3, 0);
+    static struct asking a[3];
+    struct thread *t[2] = { NULL, NULL };
+    for (int i = 0; i < 3; i++)
+        a[i] = (struct asking){ .d = d, .wrong = 0 };
+    t[0] = thread_create("asking 1", asking_main, &a[0]);
+    t[1] = thread_create("asking 2", asking_main, &a[1]);
+    asking_main(&a[2]);
+    for (int i = 0; i < 2; i++)
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    (void)hda_test_slow_verbs_disarm();
+    int most = hda_test_most_verbs_at_once();
+    kprintf("    (at most %d command(s) in the driver at once)\n", most);
+    KCHECK(t[0] != NULL && t[1] != NULL);
+    KCHECK_EQ(most, 1);
+    KCHECK_EQ(a[0].wrong + a[1].wrong + a[2].wrong, 0u);
 }

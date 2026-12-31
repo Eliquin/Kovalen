@@ -205,6 +205,11 @@ struct fake_xhci {
      * the ring at context index late_dci, then names a TRB of no transfer
      * of it with success; 2 a few turns on, completes the real one short. */
     volatile uint32_t late_step, late_dci, late_turns;
+    /* K1190 F1 (answer_script): while set, every transfer queued on the
+     * ring at context index 3 (the disk's bulk IN) from answer_index on
+     * is answered at once, in full. */
+    volatile bool answer_bulk;
+    volatile uint32_t answer_index, answered;
     /* K1141: the controller it runs, and whether the runner stops both at
      * the test's end (ktest_at_end) - a failed check never leaves this
      * thread running on a test's memory. */
@@ -471,6 +476,21 @@ static void late_script(struct fake_xhci *f)
     }
 }
 
+static void answer_script(struct fake_xhci *f)
+{
+    uint64_t ring = f->storm_rings[3];
+    if (ring == 0)
+        return;
+    const volatile struct ftrb *t = phys_to_virt(ring);
+    /* (The cycle bit 1: the test stays inside the ring's first lap.) */
+    while (f->answer_index < 255 && (t[f->answer_index].control & 1) &&
+           ((t[f->answer_index].control >> 10) & 0x3F) == 1) {
+        post_transfer(f, ring + f->answer_index * sizeof(struct ftrb), 1u << 24, 3);
+        f->answer_index++;
+        f->answered++;
+    }
+}
+
 static int fake_xhci_main(void *argument)
 {
     struct fake_xhci *f = argument;
@@ -525,6 +545,8 @@ static int fake_xhci_main(void *argument)
                 storm_post(f);
             if (f->late_step == 1 || f->late_step == 2)
                 late_script(f);
+            if (f->answer_bulk)
+                answer_script(f);
         }
         thread_sleep_ms(1);
     }
@@ -2496,4 +2518,51 @@ KTEST(a_usb_disk_transfer_ends_at_once_when_its_device_goes)
     KCHECK(took < 1000);
     KCHECK(st.gone && !st.device);
     KCHECK_EQ(after.buffers, before.buffers);
+}
+
+/*
+ * K1190, the fresh review's F1: every transfer's end upped the disk's
+ * semaphore, but only a thread asleep on it took the up - most transfers
+ * end while their thread still reads the event ring itself - so the ups
+ * piled up (about 48 000 per GB copied), and every later long wait (a
+ * disk spinning up) ran through them in quick wake-ups for nothing: an
+ * event ring read, a register read and the controller's lock taken each
+ * time. Now bulk() empties the semaphore before each transfer. Here 100
+ * transfers the fake answers at once, then one it never answers (its
+ * limit cut to 300 ms): that wait wakes for nothing not once.
+ */
+KTEST(a_usb_disk_slow_transfer_after_fast_ones_sleeps_quietly)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    f.storm_rings[3] = phys[3];                         /* bulk IN */
+    f.answer_index = 0;
+    f.answer_bulk = true;
+    unsigned fast_ok = 0;
+    for (int i = 0; i < 100; i++) {
+        uint32_t actual = 0;
+        if (xhci_test_fake_bulk_in(x, 4096, &actual) == 1u && actual == 4096)
+            fast_ok++;
+    }
+    f.answer_bulk = false;
+    xhci_test_fake_bulk_timeout(x, 300);
+    uint32_t actual = 0;
+    uint32_t code = xhci_test_fake_bulk_in(x, 4096, &actual);
+    uint32_t empty = xhci_test_fake_storage_empty_wakes(x);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    fake_xhci_stop(&f, x);
+    kprintf("    (%u fast transfers, then %u wake-up(s) for nothing)\n", fast_ok, empty);
+    KCHECK_EQ(fast_ok, 100u);
+    KCHECK_EQ(code, XHCI_TEST_CC_TIMEOUT);
+    KCHECK_EQ(empty, 0u);
+    KCHECK(!st.failed && !st.broken && st.device);
 }
