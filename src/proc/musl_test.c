@@ -452,6 +452,19 @@ KTEST(musl_socket_send_after_shutdown_raises_sigpipe_unless_nosignal)
     run_checks(ktest_ctx, "muslnet", argv, 2);
 }
 
+/* Audit 14 (r1 M3-M7): the socket layer's rules (`muslnet sockets`).
+ * sendfile without an offset on a socket that fills moves the file by
+ * what was sent; recvmmsg's MSG_WAITFORONE returns after the first
+ * datagram and its timeout is looked at per datagram; writev, readv and
+ * sendmsg keep a UDP datagram whole (EMSGSIZE past 65535); MSG_DONTWAIT
+ * is the call's alone (a blocking reader beside it never sees EAGAIN);
+ * recvmsg and epoll_wait work on 16 KiB thread stacks. */
+KTEST(musl_socket_calls_keep_datagrams_whole_and_dontwait_per_call)
+{
+    const char *argv[] = { "muslnet", "sockets" };
+    run_checks(ktest_ctx, "muslnet", argv, 2);
+}
+
 /* K720: musl asks the person's own name servers ([dns] of
  * /config/network.conf, here muslnet's own server on 127.0.0.1:53, which
  * is why it runs as root), with a new random id for every question; set

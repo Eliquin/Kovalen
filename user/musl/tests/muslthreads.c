@@ -274,6 +274,74 @@ static void check_cancel(void)
 	close(cancel_pipe[1]);
 }
 
+/* Audit 14: a cleanup handler of a cancelled thread is no longer inside
+ * the cancellation point - its blocking calls block. Before the fix the
+ * layer's cancellation-point flag stayed set after the cancel was acted
+ * on, so a contended pthread_mutex_lock in the handler returned at once
+ * (ECANCELED from the futex wait) without the lock, and a nanosleep
+ * there did not sleep. The handler locks an error-checking mutex the
+ * main thread holds for 50 ms, sleeps 20 ms, and unlocks it. */
+static pthread_mutex_t held;
+static int handler_lock_rc = -1, handler_unlock_rc = -1;
+static long handler_slept_ms = -1;
+
+static long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+static void lock_in_cleanup(void *arg)
+{
+	(void)arg;
+	handler_lock_rc = pthread_mutex_lock(&held);
+	long start = now_ms();
+	struct timespec nap = { 0, 20 * 1000000L };
+	nanosleep(&nap, NULL);
+	handler_slept_ms = now_ms() - start;
+	handler_unlock_rc = pthread_mutex_unlock(&held);
+}
+
+static void *reader_with_cleanup(void *arg)
+{
+	(void)arg;
+	char c;
+	pthread_cleanup_push(lock_in_cleanup, NULL);
+	for (;;)
+		read(cancel_pipe[0], &c, 1);
+	pthread_cleanup_pop(0);
+	return NULL;
+}
+
+static void check_cancel_cleanup_blocks(void)
+{
+	pthread_mutexattr_t a;
+	pthread_mutexattr_init(&a);
+	pthread_mutexattr_settype(&a, PTHREAD_MUTEX_ERRORCHECK);
+	CHECK(pthread_mutex_init(&held, &a) == 0);
+	pthread_mutexattr_destroy(&a);
+	CHECK(pipe(cancel_pipe) == 0);
+	CHECK(pthread_mutex_lock(&held) == 0);
+	pthread_t t;
+	void *r = NULL;
+	CHECK(pthread_create(&t, NULL, reader_with_cleanup, NULL) == 0);
+	usleep(20000);
+	CHECK(pthread_cancel(t) == 0);
+	usleep(50000);                      /* the handler waits for the lock */
+	CHECK(pthread_mutex_unlock(&held) == 0);
+	CHECK(pthread_join(t, &r) == 0);
+	CHECK(r == PTHREAD_CANCELED);
+	CHECK(handler_lock_rc == 0);        /* it got the lock ... */
+	CHECK(handler_unlock_rc == 0);      /* ... and owned it */
+	CHECK(handler_slept_ms >= 15);      /* its nanosleep slept */
+	CHECK(pthread_mutex_trylock(&held) == 0);
+	pthread_mutex_unlock(&held);
+	pthread_mutex_destroy(&held);
+	close(cancel_pipe[0]);
+	close(cancel_pipe[1]);
+}
+
 /* ------------------------------------ barriers, semaphores, once, rw -- */
 
 static pthread_barrier_t barrier;
@@ -480,6 +548,7 @@ int main(void)
 	check_timed_wait();
 	check_detached();
 	check_cancel();
+	check_cancel_cleanup_blocks();
 	check_sync();
 	check_pthread_kill();
 	check_robust();

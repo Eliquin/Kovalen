@@ -816,10 +816,10 @@ static short armed_events(struct interest *t, int *skip)
  * descriptor is gone (or names another file now) are dropped. Returns
  * how many; serial[] says which ADD made each, so a report after the
  * wait goes to the same entry, not one that took its place. */
-static int snapshot(struct obj *o, struct kv_pollfd *pfd, int *index, unsigned *serial)
+static int snapshot(struct obj *o, struct kv_pollfd *pfd, int *index, unsigned *serial, int max)
 {
 	int n = 0;
-	for (int k = 0; k < o->n; ) {
+	for (int k = 0; k < o->n && n < max; ) {
 		struct interest *t = &o->list[k];
 		if (!same_file(__kv_fd_get(t->fd), t->entry)) {
 			*t = o->list[--o->n];       /* closed or reused: dropped */
@@ -853,20 +853,35 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 	unsigned long long deadline = 0;
 	if (timeout > 0)
 		deadline = __kv_monotonic_ns() + (unsigned long long)timeout * 1000000ull;
-	struct kv_pollfd pfd[INTEREST_MAX];
-	int index[INTEREST_MAX];
-	unsigned serial[INTEREST_MAX];
 	long got = 0;
 	for (;;) {
+		/* The look's arrays, as long as the list is now (audit 14: not
+		 * INTEREST_MAX entries - 16 KiB of a thread's stack for every
+		 * wait, four times over for nested epolls); a list that grew
+		 * between the two looks is measured again. */
 		uint64_t saved;
 		lock_obj(o, &saved);
+		int room = o->list ? o->n : 0;
+		unlock_obj(o, &saved);
+		struct kv_pollfd pfd[room > 0 ? room : 1];
+		int index[room > 0 ? room : 1];
+		unsigned serial[room > 0 ? room : 1];
+		lock_obj(o, &saved);
+		if (o->list && o->n > room) {
+			unlock_obj(o, &saved);  /* grew meanwhile: again, with room */
+			if (timeout > 0) {
+				unsigned long long now = __kv_monotonic_ns();
+				timeout = now >= deadline ? 0 : (long)((deadline - now + 999999) / 1000000);
+			}
+			continue;
+		}
 		/* The change is seen by this look: the byte is taken. */
 		if (o->changed && !peek) {
 			char byte;
 			KV3(SYS_FILE_READ, o->rd, &byte, 1);
 			o->changed = 0;
 		}
-		int n = o->list ? snapshot(o, pfd, index, serial) : 0;
+		int n = o->list ? snapshot(o, pfd, index, serial, room) : 0;
 		int waits = !peek && timeout != 0;
 		o->waiters += waits;
 		unlock_obj(o, &saved);
@@ -939,7 +954,10 @@ static long epoll_wait_obj(struct obj *o, struct kv_epoll_event *out, long max, 
 hidden long __kv_epoll_pwait(long epfd, void *events_out, long max, long timeout,
                              const void *mask, long mask_size)
 {
-	if (max <= 0 || max > INTEREST_MAX || epoll_depth > 4 || (mask && mask_size != 8))
+	/* maxevents: any positive count Linux takes (up to INT_MAX / the
+	 * event's 12 bytes; audit 14 - 4096, common in servers, was EINVAL
+	 * here); no more than the list holds is ever written. */
+	if (max <= 0 || max > 0x7fffffffL / 12 || epoll_depth > 4 || (mask && mask_size != 8))
 		return -KE_INVAL;       /* (Linux looks at the count first too) */
 	int i = epoll_hold(epfd);       /* held: a close meanwhile frees nothing */
 	if (i < 0)

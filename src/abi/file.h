@@ -213,6 +213,11 @@ struct file_replace_expect {
  *   CHMOD    a = the FILE_MODE_* bits, b = 0 (a link: -ELOOP) -> 0
  *   DETAILS  a = struct file_details *, b = 1 follow / 0 not: STAT with
  *            every time to the nanosecond (as FILE_TIMES_STAT) -> 0
+ *   CHOWN    a = uid, b = gid: SYS_CHOWN on the name itself, never
+ *            followed (a link: -ELOOP; root only, -EPERM; an unknown
+ *            account or group: -EINVAL) - lchown and fchownat's
+ *            AT_SYMLINK_NOFOLLOW without a moment in which another
+ *            program could put a link there (audit 14) -> 0
  * Arguments an op doesn't use must be 0 (-EINVAL).
  */
 #define FILE_BENEATH_OPEN     1u
@@ -228,6 +233,7 @@ struct file_replace_expect {
 #define FILE_BENEATH_READLINK 9u
 #define FILE_BENEATH_CHMOD    10u
 #define FILE_BENEATH_DETAILS  11u
+#define FILE_BENEATH_CHOWN    12u   /* added for app interface v1, audit 14 */
 
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of

@@ -286,6 +286,27 @@ def kernel_minor():
     return int(m.group(1)) if m else None
 
 
+# The start files carry the minor in their KOVALEN_NOTE_MINOR note, written
+# by hand (an assembler file and an asm block): checked against program.h
+# here, so one forgotten when the number is raised fails the build instead
+# of making that runtime's programs under-report it (audit 14, R4-L10).
+START_FILES = [
+    ("user/lib/crt0.asm", r"dd\s+(\d+)\s*;\s*KOVALEN_NOTE_ABI_MINOR"),
+    ("user/musl/overlay/arch/x86_64/crt_arch.h",
+     r"\.long\s+(\d+)\s*\\n\"\s*/\*\s*KOVALEN_NOTE_ABI_MINOR"),
+]
+
+
+def start_file_minors():
+    """[(path, the minor it carries, or None if its note is not found)]"""
+    found = []
+    for path, pattern in START_FILES:
+        text = open(os.path.join(ROOT, path)).read()
+        m = re.findall(pattern, text)
+        found.append((path, int(m[0]) if len(m) == 1 else None))
+    return found
+
+
 def newest_minor(versions, newest):
     return max([v[1] for v, _ in versions if v[0] == newest] + [0])
 
@@ -347,6 +368,13 @@ def check(release=False):
                    "user/musl/overlay/arch/x86_64/crt_arch.h)"
                    % (minor, lock_name((newest, newest_minor(versions, newest))),
                       newest_minor(versions, newest)))
+    for path, carried in start_file_minors():
+        if carried is None:
+            bad.append("%s: its KOVALEN_NOTE_MINOR note (one, with the comment "
+                       "KOVALEN_NOTE_ABI_MINOR) was not found" % path)
+        elif carried != minor:
+            bad.append("%s carries minor %d, KOVALEN_NOTE_ABI_MINOR (abi/program.h) is %s: "
+                       "set it there too" % (path, carried, minor))
     added = unfrozen(now, versions)
     if added:
         # An addition is fine while it is being made; what a release ships

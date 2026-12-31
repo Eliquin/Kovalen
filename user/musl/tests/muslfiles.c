@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sched.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -191,6 +192,30 @@ static void check_files(void)
 	CHECK(stat(DIR_ "/link", &st) == 0 && S_ISREG(st.st_mode));
 	CHECK(chmod(DIR_ "/b.txt", 0600) == 0);
 	CHECK(stat(DIR_ "/b.txt", &st) == 0 && (st.st_mode & 0777) == 0600);
+	/* Audit 14: AT_SYMLINK_NOFOLLOW is honoured - the link is not
+	 * followed (Linux: EOPNOTSUPP for a link's mode), the file it
+	 * names keeps its mode; a file that is not a link is changed;
+	 * unknown flags are refused. lchown of a link likewise. */
+	errno = 0;
+	CHECK(fchmodat(AT_FDCWD, DIR_ "/link", 0644, AT_SYMLINK_NOFOLLOW) == -1 &&
+	      errno == EOPNOTSUPP);
+	CHECK(stat(DIR_ "/b.txt", &st) == 0 && (st.st_mode & 0777) == 0600);
+	CHECK(fchmodat(AT_FDCWD, DIR_ "/b.txt", 0640, AT_SYMLINK_NOFOLLOW) == 0);
+	CHECK(stat(DIR_ "/b.txt", &st) == 0 && (st.st_mode & 0777) == 0640);
+	int folder_fd = open(DIR_, O_RDONLY | O_DIRECTORY);
+	CHECK(folder_fd >= 0);
+	CHECK(fchmodat(folder_fd, "b.txt", 0600, AT_SYMLINK_NOFOLLOW) == 0);
+	CHECK(stat(DIR_ "/b.txt", &st) == 0 && (st.st_mode & 0777) == 0600);
+	close(folder_fd);
+	errno = 0;
+	CHECK(fchmodat(AT_FDCWD, DIR_ "/b.txt", 0644, 0x4000) == -1 && errno == EINVAL);
+	errno = 0;
+	CHECK(lchown(DIR_ "/link", (uid_t)-1, (gid_t)-1) == -1 && errno == EOPNOTSUPP);
+	errno = 0;
+	CHECK(fchownat(AT_FDCWD, DIR_ "/b.txt", (uid_t)-1, (gid_t)-1, 0x4000) == -1 &&
+	      errno == EINVAL);
+	CHECK(fchownat(AT_FDCWD, DIR_ "/b.txt", (uid_t)-1, (gid_t)-1, AT_SYMLINK_NOFOLLOW) == 0 ||
+	      errno == EPERM);      /* (chown is root's; the name is not a link) */
 
 	/* stdio on top. */
 	FILE *f = fopen(DIR_ "/c.txt", "w+");
@@ -507,6 +532,15 @@ static void check_udp(void)
 
 /* ------------------------------------------- processes, environment -- */
 
+/* How many descriptors are open (the layer's table holds 1024). */
+static int open_descriptors(void)
+{
+	int n = 0;
+	for (int fd = 0; fd < 1024; fd++)
+		n += fcntl(fd, F_GETFD) != -1;
+	return n;
+}
+
 static void check_spawn(const char *self)
 {
 	/* The environment from the kernel's spawn (K229 / Phase 2). */
@@ -536,6 +570,40 @@ static void check_spawn(const char *self)
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 7);
 	CHECK(strstr(buf, "greeting=from the parent\n") != NULL);
 	CHECK(strstr(buf, "parent=yes\n") != NULL);
+
+	/* Audit 14: many addopen actions leak nothing (it kept 16 and
+	 * leaked the rest), and posix_spawnp runs the file actions once:
+	 * PATH's first folder has no such program, so the O_EXCL redirect
+	 * must not run there first (it did: EEXIST at the second folder). */
+	int before_open = open_descriptors();
+	put_text("/tmp/muslfiles-spawn.txt", "x");
+	posix_spawn_file_actions_init(&fa);
+	for (int i = 0; i < 24; i++)
+		posix_spawn_file_actions_addopen(&fa, 1, "/tmp/muslfiles-spawn.txt", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+	CHECK(posix_spawn(&pid, self, &fa, NULL, argv, envp) == 0);
+	posix_spawn_file_actions_destroy(&fa);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+	CHECK(open_descriptors() == before_open);
+	unlink("/tmp/muslfiles-spawn.txt");
+	const char *slash = strrchr(self, '/');
+	char *old_path = getenv("PATH") ? strdup(getenv("PATH")) : NULL;
+	CHECK(setenv("PATH", "/no-such-folder:/bin", 1) == 0);
+	unlink("/tmp/muslfiles-excl.txt");
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 1, "/tmp/muslfiles-excl.txt", O_WRONLY | O_CREAT | O_EXCL, 0600);
+	int sr = posix_spawnp(&pid, slash ? slash + 1 : self, &fa, NULL, argv, envp);
+	CHECK(sr == 0);
+	posix_spawn_file_actions_destroy(&fa);
+	if (sr == 0)
+		CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+	else
+		fprintf(stderr, "muslfiles: posix_spawnp with O_EXCL: %s\n", strerror(sr));
+	unlink("/tmp/muslfiles-excl.txt");
+	if (old_path) {
+		setenv("PATH", old_path, 1);
+		free(old_path);
+	}
 
 	/* No such program: posix_spawnp reports it. */
 	CHECK(posix_spawnp(&pid, "no-such-program-here", NULL, NULL, argv, envp) == ENOENT);
@@ -682,6 +750,44 @@ static void check_misc(void)
 {
 	struct rlimit rl;
 	CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur >= 256);
+	/* Audit 14 (r4 M4): no success that limits nothing. A limit Kovalen
+	 * doesn't keep per process reads infinity and is refused (EINVAL;
+	 * it was accepted and ignored); setting it to what it is works. Core
+	 * files and realtime priorities: 0, the truth. NOFILE is kept. */
+	struct rlimit as;
+	CHECK(getrlimit(RLIMIT_AS, &as) == 0 && as.rlim_cur == RLIM_INFINITY &&
+	      as.rlim_max == RLIM_INFINITY);
+	struct rlimit cap = { 1 << 30, RLIM_INFINITY };
+	errno = 0;
+	CHECK(setrlimit(RLIMIT_AS, &cap) == -1 && errno == EINVAL);
+	CHECK(setrlimit(RLIMIT_AS, &as) == 0);
+	struct rlimit none = { 0, 0 };
+	errno = 0;
+	CHECK(setrlimit(RLIMIT_NPROC, &none) == -1 && errno == EINVAL);
+	struct rlimit core;
+	CHECK(getrlimit(RLIMIT_CORE, &core) == 0 && core.rlim_cur == 0 && core.rlim_max == 0);
+	CHECK(setrlimit(RLIMIT_CORE, &core) == 0);
+	struct rlimit more = { 1 << 20, 1 << 20 };
+	errno = 0;
+	CHECK(setrlimit(RLIMIT_CORE, &more) == -1 && errno == EPERM);
+	struct rlimit fewer = { 200, rl.rlim_max };
+	CHECK(setrlimit(RLIMIT_NOFILE, &fewer) == 0);
+	struct rlimit back;
+	CHECK(getrlimit(RLIMIT_NOFILE, &back) == 0 && back.rlim_cur == 200);
+	CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+	/* sched_setaffinity: Kovalen pins no thread, so a mask that leaves a
+	 * CPU out is refused (EINVAL; it was accepted), every CPU is fine. */
+	cpu_set_t set;
+	CHECK(sched_getaffinity(0, sizeof set, &set) == 0);
+	CHECK(CPU_COUNT(&set) == sysconf(_SC_NPROCESSORS_ONLN));
+	CHECK(sched_setaffinity(0, sizeof set, &set) == 0);
+	if (CPU_COUNT(&set) > 1) {
+		cpu_set_t one;
+		CPU_ZERO(&one);
+		CPU_SET(0, &one);
+		errno = 0;
+		CHECK(sched_setaffinity(0, sizeof one, &one) == -1 && errno == EINVAL);
+	}
 	struct sysinfo si;
 	CHECK(sysinfo(&si) == 0 && si.totalram > 0 && si.procs > 0);
 	CHECK(sysconf(_SC_NPROCESSORS_ONLN) >= 1);

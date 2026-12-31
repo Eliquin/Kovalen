@@ -121,10 +121,32 @@ static unsigned long long stack_size(void)
 static unsigned long long stack_cur, stack_max;
 static int stack_changed;
 
-/* prlimit64 on ourselves (pid 0): what Kovalen allows. Only
- * RLIMIT_NOFILE is enforced (the descriptor table is the layer's);
- * RLIMIT_STACK accepts being lowered and remembers it; other limits
- * accept being lowered and do not enforce it. */
+/*
+ * prlimit64 on ourselves (pid 0 or our own pid) - never a success that
+ * limits nothing (audit 14; docs/AI.md 3.1, honest state):
+ *   RLIMIT_NOFILE  enforced: the descriptor table is the layer's.
+ *   RLIMIT_STACK   the main stack's real size; lowering is remembered
+ *                  (getrlimit says it back) - the stack that is there
+ *                  can't shrink, and nothing sized by it is made later;
+ *                  raising past the real size is EPERM.
+ *   RLIMIT_CORE    0 and 0: Kovalen writes no core files (a crash report
+ *                  goes to the log), so 0 is the truth; more is EPERM.
+ *   RLIMIT_RTPRIO  0 and 0: no realtime priorities (sched_setscheduler
+ *                  refuses them); more is EPERM.
+ *   the others     (CPU, FSIZE, DATA, RSS, NPROC, MEMLOCK, AS, LOCKS,
+ *                  SIGPENDING, MSGQUEUE, NICE, RTTIME): Kovalen keeps no
+ *                  per-process limit of the kind, so they read
+ *                  RLIM_INFINITY, and any other value is EINVAL - before,
+ *                  it was accepted and nothing enforced it. Kovalen's own
+ *                  limits are per account (processes, threads) or per
+ *                  resource group (memory, CPU): a program that must cap
+ *                  a child starts it in a group (PROCESS_RGROUP_SPAWN,
+ *                  abi/process.h). Debt K1241: kernel-enforced
+ *                  per-process limits for these.
+ */
+#define L_RLIMIT_CORE    4
+#define L_RLIMIT_RTPRIO  14
+
 static long prlimit(long pid, long resource, const void *new_limit, void *old_limit)
 {
 	if (pid != 0 && pid != KV0(SYS_GETPID))
@@ -132,15 +154,20 @@ static long prlimit(long pid, long resource, const void *new_limit, void *old_li
 	if ((unsigned long)resource >= L_RLIMIT_NLIMITS)
 		return -KE_INVAL;
 	struct kv_rlimit r = { L_RLIM_INFINITY, L_RLIM_INFINITY };
+	int kept = 0;                   /* NOFILE, STACK: a new value is kept */
 	if (resource == L_RLIMIT_STACK) {
+		kept = 1;
 		r.cur = r.max = stack_size();
 		if (__atomic_load_n(&stack_changed, __ATOMIC_ACQUIRE)) {
 			r.cur = __atomic_load_n(&stack_cur, __ATOMIC_RELAXED);
 			r.max = __atomic_load_n(&stack_max, __ATOMIC_RELAXED);
 		}
 	} else if (resource == L_RLIMIT_NOFILE) {
+		kept = 1;
 		r.cur = (unsigned)__atomic_load_n(&__kv_fd_limit, __ATOMIC_RELAXED);
 		r.max = (unsigned)__atomic_load_n(&__kv_fd_hard_limit, __ATOMIC_RELAXED);
+	} else if (resource == L_RLIMIT_CORE || resource == L_RLIMIT_RTPRIO) {
+		r.cur = r.max = 0;
 	}
 	struct kv_rlimit old = r;
 	if (new_limit) {
@@ -149,6 +176,8 @@ static long prlimit(long pid, long resource, const void *new_limit, void *old_li
 			return -KE_INVAL;
 		if (n->max > r.max)
 			return -KE_PERM;
+		if (!kept && (n->cur != r.cur || n->max != r.max))
+			return -KE_INVAL;       /* a limit nothing would enforce */
 		if (resource == L_RLIMIT_NOFILE) {
 			__atomic_store_n(&__kv_fd_hard_limit, (int)n->max, __ATOMIC_RELAXED);
 			__atomic_store_n(&__kv_fd_limit, (int)n->cur, __ATOMIC_RELAXED);
@@ -402,29 +431,61 @@ static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_sync_file_range:
 		return __kv_fd_get(a) ? 0 : -KE_BADF;   /* advice: nothing to do */
 	case SYS_sendfile: {
-		/* sendfile(out, in, offset, count): read and write. */
+		/* sendfile(out, in, offset, count): read and write. The input
+		 * must be a file, as Linux's must be one it can map (a pipe or a
+		 * socket is EINVAL there too): it is read with pread from the
+		 * position given, or from its own position, which then moves
+		 * by what was WRITTEN - a short write (a full non-blocking
+		 * socket, a signal) leaves the rest unread for the next call
+		 * instead of read and lost (audit 14). */
+		unsigned long long ie = __kv_fd_get(b);
+		if (ie == 0)
+			return -KE_BADF;
+		if (KV_FD_KIND(ie) != KV_FD_FILE)
+			return -KE_INVAL;
+		if (d < 0)
+			return -KE_INVAL;
+		long *offset = (long *)c, at;
+		if (offset) {
+			at = *offset;
+			if (at < 0)
+				return -KE_INVAL;
+		} else {
+			at = __kv_lseek(b, 0, 1 /* SEEK_CUR */);
+			if (at < 0)
+				return at;
+		}
 		char buffer[4096];
-		long *offset = (long *)c, done = 0;
+		long done = 0, err = 0;
 		while (done < d) {
 			long want = d - done < (long)sizeof buffer ? d - done : (long)sizeof buffer;
-			long r = offset ? __kv_pread(b, buffer, want, *offset, 0)
-			                : __kv_read_slow((int)b, buffer, (unsigned long)want);
+			long r = __kv_pread(b, buffer, want, at + done, 0);
 			if (r <= 0) {
-				if (r < 0 && done == 0)
-					return r;
+				err = r;
 				break;
 			}
 			long w = __kv_write_slow((int)a, buffer, (unsigned long)r);
-			if (w < 0)
-				return done ? done : w;
-			if (offset)
-				*offset += w;
+			if (w < 0) {
+				err = w;
+				break;
+			}
 			done += w;
 			if (w < r)
 				break;
 		}
-		return done;
+		if (done > 0 || err == 0) {
+			if (offset)
+				*offset = at + done;
+			else if (done > 0)
+				__kv_lseek(b, at + done, 0 /* SEEK_SET */);
+			return done;
+		}
+		return err;
 	}
+	case SYS_sendmmsg:
+		return __kv_sendmmsg(a, (void *)b, c, d);
+	case SYS_recvmmsg:
+		return __kv_recvmmsg(a, (void *)b, c, d, (void *)e);
 
 	/* Sockets (socket.c). */
 	case SYS_socket:        return __kv_socket(a, b, c);
@@ -441,20 +502,6 @@ static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_recvfrom:      return __kv_recvfrom(a, (void *)b, c, d, (void *)e, (unsigned *)f);
 	case SYS_sendmsg:       return __kv_sendmsg(a, (const void *)b, c);
 	case SYS_recvmsg:       return __kv_recvmsg(a, (void *)b, c);
-	case SYS_sendmmsg:
-	case SYS_recvmmsg: {
-		/* One message after another (struct mmsghdr: msghdr + length). */
-		struct mm { char hdr[56]; unsigned len; int pad; } *v = (void *)b;
-		long i = 0;
-		for (; i < c; i++) {
-			long r = n == SYS_sendmmsg ? __kv_sendmsg(a, (const void *)v[i].hdr, d)
-			                           : __kv_recvmsg(a, (void *)v[i].hdr, d & ~0x10000L);
-			if (r < 0)
-				return i ? i : r;
-			v[i].len = (unsigned)r;
-		}
-		return i;
-	}
 	case SYS_setsockopt:    return __kv_setsockopt(a, b, c, (const void *)d, e);
 	case SYS_getsockopt:    return __kv_getsockopt(a, b, c, (void *)d, (unsigned *)e);
 
@@ -565,7 +612,10 @@ static long dispatch(long n, long a, long b, long c, long d, long e, long f)
 	case SYS_set_tid_address:
 		/* The word the kernel clears and wakes when this thread ends
 		 * (musl: the thread list's lock); returns the id. */
-		return __kv_err(KV2(SYS_THREAD, THREAD_SET_CLEAR_ID, a)) & 0x3fffffff;
+		{
+			long id = __kv_err(KV2(SYS_THREAD, THREAD_SET_CLEAR_ID, a));
+			return id < 0 ? id : id & 0x3fffffff;   /* (an error stays one) */
+		}
 	case SYS_set_robust_list:
 		/* Accepted, nothing to keep: musl walks the list itself when a
 		 * thread ends, and a thread can't end any other way on Kovalen

@@ -108,7 +108,7 @@ static __inline long __kv_rw_err(long r)
 #define KV_FD_OBJ       7       /* a layer object (events.c): eventfd,
                                  * timerfd, signalfd, epoll; the "handle"
                                  * field is its number there          */
-#define KV_FDF_CLOEXEC  1u      /* FD_CLOEXEC (kept, has no effect: no exec) */
+#define KV_FDF_CLOEXEC  1u      /* FD_CLOEXEC: closed by execve's stand-in (process.c) */
 #define KV_FDF_NONBLOCK 2u      /* O_NONBLOCK                        */
 #define KV_FDF_APPEND   4u      /* O_APPEND                          */
 #define KV_FDF_RDONLY   8u      /* opened for reading only           */

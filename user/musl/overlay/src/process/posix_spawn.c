@@ -13,13 +13,19 @@
  *   adddup2    the child's descriptor names what the source names
  *   addclose   descriptors 0-2: the child gets the console there (it
  *              can't be started without them; debt K240)
+ *   (an addopen or adddup2 to descriptor 3 and up is remembered, so a
+ *   later adddup2 from that number finds it - audit 14)
  *   addchdir, addfchdir   the child's working folder
  * Descriptors 3 and up are never passed on (Kovalen gives a program only
  * its standard handles), which is what close-on-exec would do to most of
  * them anyway. Attributes: POSIX_SPAWN_SETPGROUP with group 0 starts a
- * new group; the signal mask and actions are the child's defaults
- * whatever is asked (a new Kovalen program blocks nothing, handles
- * nothing).
+ * new group; a new Kovalen program blocks nothing and has every signal
+ * at its default - so POSIX_SPAWN_SETSIGDEF always holds, and
+ * POSIX_SPAWN_SETSIGMASK holds for an empty mask (what Rust's Command
+ * asks for). A mask that blocks something, and signals the parent
+ * ignores (POSIX keeps them ignored across exec), are not given to the
+ * child: PROCESS_SPAWN has no way to say them (debt K1242, docs/MUSL.md
+ * 4.6). Not refused: musl's system() passes the caller's own mask.
  */
 #define _GNU_SOURCE
 #include <spawn.h>

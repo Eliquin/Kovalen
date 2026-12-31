@@ -531,6 +531,24 @@ KTEST(beneath_makes_links_and_sets_modes_only_inside)
     KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
     KCHECK_EQ(info.mode, outside_mode);
     KCHECK_EQ(vfs_chmod_beneath(base, "file", 0x10000), -EINVAL);
+    /* Owners (audit 14, lchown / fchownat AT_SYMLINK_NOFOLLOW): a file
+     * inside, yes; a link at the last part is not followed (the file
+     * outside keeps its owner); out: no; root only; known accounts. */
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    uint32_t outside_uid = info.uid;
+    KCHECK_EQ(vfs_chown_beneath(base, "file", UID_USER, GID_USERS), 0);
+    KCHECK_EQ(vfs_stat(BOX "/file", &info), 0);
+    KCHECK_EQ(info.uid, UID_USER);
+    KCHECK_EQ(info.gid, GID_USERS);
+    KCHECK_EQ(vfs_chown_beneath(base, "up2", UID_USER, GID_USERS), -ELOOP);
+    KCHECK_EQ(vfs_chown_beneath(base, "../outside", UID_USER, GID_USERS), -EXDEV);
+    KCHECK_EQ(vfs_stat(V "/outside", &info), 0);
+    KCHECK_EQ(info.uid, outside_uid);
+    KCHECK_EQ(vfs_chown_beneath(base, "file", 4000000000u, GID_USERS), -EINVAL);
+    struct cred was = cred_set_current(CRED_USER);
+    KCHECK_EQ(vfs_chown_beneath(base, "file", 0, 0), -EPERM);
+    cred_set_current(was);
+    KCHECK_EQ(vfs_chown_beneath(base, "file", 0, 0), 0);
     KCHECK_EQ(vfs_unlink_beneath(base, "ln"), 0);
     KCHECK_EQ(vfs_unlink_beneath(base, "sub/ln2"), 0);
     teardown(base);

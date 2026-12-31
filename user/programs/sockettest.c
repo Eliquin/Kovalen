@@ -435,6 +435,54 @@ static void test_udp(void)
     handle_close(w);
 }
 
+/* ------------------------------ one call without waiting (audit 14) -- */
+
+/* SOCKET_CALL_DONTWAIT: this call alone doesn't wait; the socket's own
+ * mode stays as it was. Only on the five data calls; any other bit
+ * above the operation, or the bit on another operation, is -EINVAL. */
+static void test_dontwait(void)
+{
+    int u = udp_open(0);
+    int v = udp_open(0);
+    CHECK(u >= 0 && v >= 0);
+    struct socket_address va;
+    socket_name(v, false, &va);
+    char b[16];
+    uint64_t op_recv = SOCKET_RECV | SOCKET_CALL_DONTWAIT;
+    EXPECT(syscall4(SYS_SOCKET, op_recv, v, b, sizeof b), -EAGAIN);
+    struct socket_address from;
+    EXPECT(syscall5(SYS_SOCKET, SOCKET_RECVFROM | SOCKET_CALL_DONTWAIT, (uint64_t)v,
+                    (uint64_t)b, sizeof b, (uint64_t)&from), -EAGAIN);
+    struct socket_datagram info;
+    EXPECT(syscall5(SYS_SOCKET, SOCKET_RECV_DATAGRAM | SOCKET_CALL_DONTWAIT, (uint64_t)v,
+                    (uint64_t)b, sizeof b, (uint64_t)&info), -EAGAIN);
+    /* The socket still blocks: a plain receive waits for its timeout. */
+    socket_setopt(v, SOCKET_OPT_RECV_TIMEOUT, 200);
+    uint64_t t0 = uptime_ms();
+    EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
+    CHECK(uptime_ms() - t0 >= 150);
+    /* Something there: a DONTWAIT receive takes it. */
+    EXPECT(socket_sendto(u, "hi", 2, LOOPBACK, va.port), 2);
+    sleep_ms(10);
+    EXPECT(syscall4(SYS_SOCKET, op_recv, v, b, sizeof b), 2);
+    struct socket_address to = { LOOPBACK, va.port, 0 };
+    EXPECT(syscall5(SYS_SOCKET, SOCKET_SENDTO | SOCKET_CALL_DONTWAIT, (uint64_t)u,
+                    (uint64_t)"x", 1, (uint64_t)&to), 1);
+    sleep_ms(10);
+    /* A non-blocking socket stays non-blocking after one. */
+    socket_setopt(v, SOCKET_OPT_NONBLOCK, 1);
+    EXPECT(syscall4(SYS_SOCKET, op_recv, v, b, sizeof b), 1);
+    EXPECT(socket_recv(v, b, sizeof b), -EAGAIN);
+    /* Refused: on other operations, and unknown bits. */
+    struct socket_address any = { 0 };
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_BIND | SOCKET_CALL_DONTWAIT, u, &any), -EINVAL);
+    EXPECT(syscall3(SYS_SOCKET, SOCKET_LISTEN | SOCKET_CALL_DONTWAIT, u, 1), -EINVAL);
+    EXPECT(syscall4(SYS_SOCKET, SOCKET_RECV | (1u << 17), v, b, sizeof b), -EINVAL);
+    EXPECT(syscall4(SYS_SOCKET, (uint64_t)SOCKET_RECV | (1ull << 32), v, b, sizeof b), -EINVAL);
+    handle_close(u);
+    handle_close(v);
+}
+
 /* ----------------------------------------------------- the whole list -- */
 
 static void test_list_and_dns(void)
@@ -709,6 +757,7 @@ int main(int argc, char **argv)
     test_accept_without_room();
     test_many_connections();
     test_udp();
+    test_dontwait();
     test_list_and_dns();
     if (failures == 0)
         printf("sockettest: all checks passed\n");

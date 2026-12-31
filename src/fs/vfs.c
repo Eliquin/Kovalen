@@ -3622,6 +3622,34 @@ int vfs_chmod_beneath(struct vfs_file *base, const char *path, uint32_t mode)
     return beneath_name_call(base, path, &call);
 }
 
+struct chown_args {
+    uint32_t uid, gid;
+};
+
+static int chown_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                            void *arg)
+{
+    (void)c;                            /* (root: checked by the caller) */
+    const struct chown_args *a = arg;
+    /* The last part is not followed: a link there is -ELOOP (chown_locked). */
+    return chown_locked(fs, relative, a->uid, a->gid);
+}
+
+/* SYS_CHOWN's rules (vfs_chown) on a name below `base`, never followed
+ * (audit 14: fchownat with AT_SYMLINK_NOFOLLOW, lchown). */
+int vfs_chown_beneath(struct vfs_file *base, const char *path, uint32_t uid, uint32_t gid)
+{
+    struct cred cred = cred_current();
+    if (!cred_is_root(&cred))
+        return -EPERM;
+    struct account_entry account;
+    if (!account_by_uid(uid, &account) || !account_group_exists(gid))
+        return -EINVAL;
+    struct chown_args args = { uid, gid };
+    struct beneath_call call = { chown_beneath_fn, &args, true };
+    return beneath_name_call(base, path, &call);
+}
+
 /* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */
 static int rename_beneath_once(struct vfs_file *base, const char *from, const char *to,
                                const struct replace_opts *replace,

@@ -1154,10 +1154,10 @@ static bool can_send(uint32_t state)
     return state == SOCKET_STATE_ESTABLISHED || state == SOCKET_STATE_CLOSE_WAIT;
 }
 
-static long send_tcp(struct sock *s, const uint8_t *data, size_t size)
+static long send_tcp(struct sock *s, const uint8_t *data, size_t size, bool dontwait)
 {
     struct tcp_conn *c = &s->tcp;
-    uint64_t deadline = deadline_for(s->send_timeout);
+    uint64_t deadline = dontwait ? 0 : deadline_for(s->send_timeout);
     size_t done = 0;
     long err = 0;
     while (done < size) {
@@ -1200,22 +1200,41 @@ static long send_tcp(struct sock *s, const uint8_t *data, size_t size)
     return done > 0 ? (long)done : err;
 }
 
-long sock_send(struct sock *s, const void *data, size_t size)
+/* A send on a stream; `dontwait`: this call never waits (SOCKET_CALL_
+ * DONTWAIT, audit 14) - deadline 0 makes sock_wait answer -EAGAIN, the
+ * socket's own mode untouched. */
+static long send_stream(struct sock *s, const void *data, size_t size, bool dontwait)
 {
-    if (s->type == SOCKET_DATAGRAM)
-        return sock_sendto(s, data, size, 0, 0);
     if (size == 0)
         return 0;
     uint64_t flags = spin_lock_irqsave(&inet_lock);
-    long result = send_tcp(s, data, size);
+    long result = send_tcp(s, data, size, dontwait);
     spin_unlock_irqrestore(&inet_lock, flags);
     return result;
 }
 
+long sock_send(struct sock *s, const void *data, size_t size)
+{
+    if (s->type == SOCKET_DATAGRAM)
+        return sock_sendto(s, data, size, 0, 0);
+    return send_stream(s, data, size, false);
+}
+
+static long sendto_call(struct sock *s, const void *data, size_t size, uint32_t address,
+                        uint16_t port, bool dontwait);
+
 long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address, uint16_t port)
 {
+    return sendto_call(s, data, size, address, port, false);
+}
+
+/* (A datagram is never waited for: udp_send queues it or refuses it, so
+ * `dontwait` matters only on a stream.) */
+static long sendto_call(struct sock *s, const void *data, size_t size, uint32_t address,
+                        uint16_t port, bool dontwait)
+{
     if (s->type == SOCKET_STREAM)
-        return address == 0 ? sock_send(s, data, size) : -EISCONN;
+        return address == 0 ? send_stream(s, data, size, dontwait) : -EISCONN;
     /* THE FIREWALL, what goes out (firewall.h; G7b), before the lock (a
      * refusal is audited): a datagram to an address given with it is a
      * new conversation, checked in full; on a connected socket (checked
@@ -1252,10 +1271,10 @@ long sock_sendto(struct sock *s, const void *data, size_t size, uint32_t address
     return result;
 }
 
-static long recv_tcp(struct sock *s, uint8_t *buffer, size_t size)
+static long recv_tcp(struct sock *s, uint8_t *buffer, size_t size, bool dontwait)
 {
     struct tcp_conn *c = &s->tcp;
-    uint64_t deadline = deadline_for(s->recv_timeout);
+    uint64_t deadline = dontwait ? 0 : deadline_for(s->recv_timeout);
     for (;;) {
         if (c->state == SOCKET_STATE_LISTEN ||
             (c->state == SOCKET_STATE_CLOSED && s->remote_port == 0))
@@ -1285,9 +1304,10 @@ static long recv_tcp(struct sock *s, uint8_t *buffer, size_t size)
  * gets only datagrams from peers its grants cover (K889); the others are
  * dropped unseen. */
 static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *address,
-                     uint16_t *port, size_t *whole, uint32_t agent, uint64_t *flags)
+                     uint16_t *port, size_t *whole, uint32_t agent, uint64_t *flags,
+                     bool dontwait)
 {
-    uint64_t deadline = deadline_for(s->recv_timeout);
+    uint64_t deadline = dontwait ? 0 : deadline_for(s->recv_timeout);
     struct incoming_note note = { 0 };
     for (;;) {
         struct list_node *node = list_pop_front(&s->udp_queue);
@@ -1326,15 +1346,24 @@ static long recv_udp(struct sock *s, uint8_t *buffer, size_t size, uint32_t *add
     }
 }
 
+static long recvfrom_call(struct sock *s, void *buffer, size_t size, uint32_t *address,
+                          uint16_t *port, bool dontwait);
+
 long sock_recvfrom(struct sock *s, void *buffer, size_t size, uint32_t *address, uint16_t *port)
+{
+    return recvfrom_call(s, buffer, size, address, port, false);
+}
+
+static long recvfrom_call(struct sock *s, void *buffer, size_t size, uint32_t *address,
+                          uint16_t *port, bool dontwait)
 {
     uint32_t agent = s->type == SOCKET_DATAGRAM ? agent_current() : 0;
     uint64_t flags = spin_lock_irqsave(&inet_lock);
     long result;
     if (s->type == SOCKET_DATAGRAM) {
-        result = recv_udp(s, buffer, size, address, port, NULL, agent, &flags);
+        result = recv_udp(s, buffer, size, address, port, NULL, agent, &flags, dontwait);
     } else {
-        result = size == 0 ? 0 : recv_tcp(s, buffer, size);
+        result = size == 0 ? 0 : recv_tcp(s, buffer, size, dontwait);
         if (result >= 0 && address != NULL) {
             *address = s->remote_address;
             *port = s->remote_port;
@@ -1659,7 +1688,7 @@ static int64_t sys_accept(struct sock *s, uint64_t peer)
 
 /* send / sendto: user memory a piece at a time, through a kernel buffer. */
 static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t address,
-                        uint16_t port)
+                        uint16_t port, bool dontwait)
 {
     if (!user_range_ok(data, size))
         return -EFAULT;
@@ -1679,7 +1708,7 @@ static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t a
             result = -EFAULT;
             break;
         }
-        long sent = sock_sendto(s, bounce, n, address, port);
+        long sent = sendto_call(s, bounce, n, address, port, dontwait);
         if (sent < 0) {
             result = sent;
             break;
@@ -1702,7 +1731,8 @@ static bool buffer_writable(uint64_t buffer, size_t size)
     return user_fault_in_writable((void *)buffer, size) == 0;
 }
 
-static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t from)
+static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t from,
+                        bool dontwait)
 {
     if (!user_range_ok(buffer, size))
         return -EFAULT;
@@ -1718,7 +1748,7 @@ static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t
         return -ENOMEM;
     uint32_t address = 0;
     uint16_t port = 0;
-    long got = sock_recvfrom(s, bounce, n, &address, &port);
+    long got = recvfrom_call(s, bounce, n, &address, &port, dontwait);
     int64_t result = got;
     if (got > 0 && copy_to_user((void *)buffer, bounce, (size_t)got) < 0)
         result = -EFAULT;
@@ -1728,19 +1758,26 @@ static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t
     return result;
 }
 
-long sock_recv_datagram(struct sock *s, void *buffer, size_t size, uint32_t *address,
-                        uint16_t *port, size_t *whole)
+static long recv_datagram_call(struct sock *s, void *buffer, size_t size, uint32_t *address,
+                               uint16_t *port, size_t *whole, bool dontwait)
 {
     if (s->type != SOCKET_DATAGRAM)
         return -EINVAL;
     uint32_t agent = agent_current();
     uint64_t flags = spin_lock_irqsave(&inet_lock);
-    long result = recv_udp(s, buffer, size, address, port, whole, agent, &flags);
+    long result = recv_udp(s, buffer, size, address, port, whole, agent, &flags, dontwait);
     spin_unlock_irqrestore(&inet_lock, flags);
     return result;
 }
 
-static int64_t sys_recv_datagram(struct sock *s, uint64_t buffer, uint64_t size, uint64_t info)
+long sock_recv_datagram(struct sock *s, void *buffer, size_t size, uint32_t *address,
+                        uint16_t *port, size_t *whole)
+{
+    return recv_datagram_call(s, buffer, size, address, port, whole, false);
+}
+
+static int64_t sys_recv_datagram(struct sock *s, uint64_t buffer, uint64_t size, uint64_t info,
+                                 bool dontwait)
 {
     if (s->type != SOCKET_DATAGRAM)
         return -EINVAL;
@@ -1755,7 +1792,7 @@ static int64_t sys_recv_datagram(struct sock *s, uint64_t buffer, uint64_t size,
     uint32_t address = 0;
     uint16_t port = 0;
     size_t whole = 0;
-    long got = sock_recv_datagram(s, bounce, n, &address, &port, &whole);
+    long got = recv_datagram_call(s, bounce, n, &address, &port, &whole, dontwait);
     int64_t result = got;
     if (got > 0 && copy_to_user((void *)buffer, bounce, (size_t)got) < 0)
         result = -EFAULT;
@@ -1842,7 +1879,8 @@ static int64_t counted(unsigned kind, int64_t result)
 }
 
 /* One operation on a socket the caller holds. */
-static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, uint64_t a4)
+static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, uint64_t a4,
+                         bool dontwait)
 {
     uint32_t address;
     uint16_t port;
@@ -1861,19 +1899,19 @@ static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, 
             return err;
         return sock_connect(s, address, port);
     case SOCKET_SEND:
-        return counted(PROCESS_IO_NET_SENT, sys_send(s, a2, a3, 0, 0));
+        return counted(PROCESS_IO_NET_SENT, sys_send(s, a2, a3, 0, 0, dontwait));
     case SOCKET_SENDTO:
         if ((err = read_address(a4, &address, &port)) < 0)
             return err;
         if (address == 0)
             return -EINVAL;
-        return counted(PROCESS_IO_NET_SENT, sys_send(s, a2, a3, address, port));
+        return counted(PROCESS_IO_NET_SENT, sys_send(s, a2, a3, address, port, dontwait));
     case SOCKET_RECV:
-        return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, 0));
+        return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, 0, dontwait));
     case SOCKET_RECVFROM:
-        return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, a4));
+        return counted(PROCESS_IO_NET_RECEIVED, sys_recv(s, a2, a3, a4, dontwait));
     case SOCKET_RECV_DATAGRAM:
-        return counted(PROCESS_IO_NET_RECEIVED, sys_recv_datagram(s, a2, a3, a4));
+        return counted(PROCESS_IO_NET_RECEIVED, sys_recv_datagram(s, a2, a3, a4, dontwait));
     case SOCKET_SHUTDOWN:
         return a2 > SOCKET_SHUT_BOTH ? -EINVAL : sock_shutdown(s, (uint32_t)a2);
     case SOCKET_NAME: {
@@ -1914,6 +1952,19 @@ static int64_t socket_op(struct sock *s, uint64_t op, uint64_t a2, uint64_t a3, 
  */
 int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4)
 {
+    /* SOCKET_CALL_DONTWAIT (audit 14): only on a send or a receive, and
+     * looked at before anything else - an op with the bit is never taken
+     * for another op (SOCKET_LIST's agent rule compares the whole op). */
+    bool dontwait = false;
+    if (op & ~(uint64_t)SOCKET_OP_MASK) {
+        uint64_t base = op & SOCKET_OP_MASK;
+        if ((op & ~(uint64_t)SOCKET_OP_MASK) != SOCKET_CALL_DONTWAIT ||
+            (base != SOCKET_SEND && base != SOCKET_SENDTO && base != SOCKET_RECV &&
+             base != SOCKET_RECVFROM && base != SOCKET_RECV_DATAGRAM))
+            return -EINVAL;
+        op = base;
+        dontwait = true;
+    }
     if (op == SOCKET_CREATE)
         return sys_create(a1, a2);
     if (op == SOCKET_LIST)
@@ -1926,7 +1977,7 @@ int64_t socket_syscall(uint64_t op, uint64_t a1, uint64_t a2, uint64_t a3, uint6
     int err = get_sock(a1, &s);
     if (err < 0)
         return err;
-    int64_t result = socket_op(s, op, a2, a3, a4);
+    int64_t result = socket_op(s, op, a2, a3, a4, dontwait);
     kobject_put(&s->object);
     return result;
 }

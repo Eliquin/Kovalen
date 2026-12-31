@@ -28,6 +28,10 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <stdatomic.h>
+#include <sys/epoll.h>
+#include <sys/sendfile.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -446,6 +450,339 @@ static int sigpipes(const char *self)
 	return failures == 0 ? 0 : 1;
 }
 
+/* ------------------------------------------- audit 14: socket rules -- */
+
+static int udp_pair(int *a, int *b, struct sockaddr_in *to)
+{
+	*a = socket(AF_INET, SOCK_DGRAM, 0);
+	*b = socket(AF_INET, SOCK_DGRAM, 0);
+	if (*a < 0 || *b < 0)
+		return -1;
+	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t len = sizeof sa;
+	if (bind(*b, (struct sockaddr *)&sa, sizeof sa) != 0 ||
+	    getsockname(*b, (struct sockaddr *)&sa, &len) != 0 ||
+	    connect(*a, (struct sockaddr *)&sa, sizeof sa) != 0)
+		return -1;
+	*to = sa;
+	return 0;
+}
+
+static int tcp_pair(int *c, int *s)
+{
+	*c = *s = -1;
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+	socklen_t len = sizeof sa;
+	if (l < 0 || bind(l, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(l, 1) != 0 ||
+	    getsockname(l, (struct sockaddr *)&sa, &len) != 0)
+		return -1;
+	*c = socket(AF_INET, SOCK_STREAM, 0);
+	if (*c < 0 || connect(*c, (struct sockaddr *)&sa, sizeof sa) != 0)
+		return -1;
+	*s = accept(l, NULL, NULL);
+	close(l);
+	return *s >= 0 ? 0 : -1;
+}
+
+static unsigned char pattern_at(long i)
+{
+	return (unsigned char)(i * 7 + (i >> 9));
+}
+
+/* sendfile without an offset on a non-blocking socket that fills up:
+ * the file's position moves by what was SENT, so nothing read is lost
+ * (before: by what was read, the unsent part of the last piece gone). */
+static void check_sendfile_short_write(void)
+{
+	const long size = 1 << 20;
+	const char *path = "/tmp/muslnet-sendfile";
+	int f = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+	CHECK(f >= 0);
+	if (f < 0)
+		return;
+	static unsigned char block[8192];
+	for (long at = 0; at < size; at += (long)sizeof block) {
+		for (long i = 0; i < (long)sizeof block; i++)
+			block[i] = pattern_at(at + i);
+		CHECK(write(f, block, sizeof block) == (ssize_t)sizeof block);
+	}
+	CHECK(lseek(f, 0, SEEK_SET) == 0);
+	int c = -1, s = -1;
+	CHECK(tcp_pair(&c, &s) == 0);
+	if (c < 0 || s < 0) {
+		close(f);
+		return;
+	}
+	CHECK(fcntl(c, F_SETFL, O_NONBLOCK) == 0);
+	long sent = 0, got = 0;
+	int shorts = 0, bad = 0;
+	long long end = now_ms() + 20000;
+	while (got < size && now_ms() < end) {
+		if (sent < size) {
+			ssize_t n = sendfile(c, f, NULL, (size_t)(size - sent));
+			if (n > 0) {
+				sent += n;
+				if (sent < size)
+					shorts++;
+			} else if (n < 0 && errno != EAGAIN) {
+				CHECK(!"sendfile failed");
+				break;
+			}
+			CHECK(lseek(f, 0, SEEK_CUR) == sent);
+			if (lseek(f, 0, SEEK_CUR) != sent)
+				break;
+		}
+		ssize_t r = recv(s, block, sizeof block, MSG_DONTWAIT);
+		for (ssize_t i = 0; i < r; i++)
+			bad += block[i] != pattern_at(got + i);
+		if (r > 0)
+			got += r;
+	}
+	CHECK(sent == size && got == size && bad == 0);
+	CHECK(shorts > 0);                  /* the socket did fill up */
+	/* The input must be a file, as on Linux. */
+	int p[2];
+	CHECK(pipe(p) == 0);
+	errno = 0;
+	CHECK(sendfile(c, p[0], NULL, 10) == -1 && errno == EINVAL);
+	close(p[0]);
+	close(p[1]);
+	close(c);
+	close(s);
+	close(f);
+	unlink(path);
+}
+
+/* recvmmsg with MSG_WAITFORONE: one datagram there, eight asked - the
+ * one comes back at once (it used to wait for all eight; the 2 s
+ * receive timeout here only keeps an old layer from hanging the test). */
+static void check_recvmmsg(void)
+{
+	int a = -1, b = -1;
+	struct sockaddr_in to;
+	CHECK(udp_pair(&a, &b, &to) == 0);
+	if (a < 0 || b < 0)
+		return;
+	struct timeval tv = { 2, 0 };
+	CHECK(setsockopt(b, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0);
+	CHECK(send(a, "one", 3, 0) == 3);
+	char bufs[8][16];
+	struct iovec iov[8];
+	struct mmsghdr v[8];
+	memset(v, 0, sizeof v);
+	for (int i = 0; i < 8; i++) {
+		iov[i].iov_base = bufs[i];
+		iov[i].iov_len = sizeof bufs[i];
+		v[i].msg_hdr.msg_iov = &iov[i];
+		v[i].msg_hdr.msg_iovlen = 1;
+	}
+	long long start = now_ms();
+	CHECK(recvmmsg(b, v, 8, MSG_WAITFORONE, NULL) == 1);
+	CHECK(now_ms() - start < 1000);
+	CHECK(v[0].msg_len == 3 && memcmp(bufs[0], "one", 3) == 0);
+	/* Three there: all three, then no wait. */
+	for (int i = 0; i < 3; i++)
+		CHECK(send(a, "abc", 3, 0) == 3);
+	usleep(20000);
+	start = now_ms();
+	CHECK(recvmmsg(b, v, 8, MSG_WAITFORONE, NULL) == 3);
+	CHECK(now_ms() - start < 1000);
+	/* MSG_DONTWAIT with nothing there: EAGAIN. */
+	errno = 0;
+	CHECK(recvmmsg(b, v, 8, MSG_DONTWAIT, NULL) == -1 && errno == EAGAIN);
+	/* The timeout is looked at after each datagram (Linux's rule): a
+	 * zero one returns after the first. */
+	CHECK(send(a, "x", 1, 0) == 1 && send(a, "y", 1, 0) == 1);
+	usleep(20000);
+	struct timespec zero = { 0, 0 };
+	CHECK(recvmmsg(b, v, 8, 0, &zero) == 1);
+	CHECK(recvmmsg(b, v, 8, MSG_DONTWAIT, NULL) == 1);
+	struct timespec bad = { 0, 1000000000L };
+	errno = 0;
+	CHECK(recvmmsg(b, v, 8, 0, &bad) == -1 && errno == EINVAL);
+	close(a);
+	close(b);
+}
+
+/* writev and readv on a UDP socket keep a datagram whole: 6 KiB in two
+ * pieces is ONE datagram of 6 KiB (above 4 KiB it went piece by piece,
+ * two datagrams), and readv scatters one datagram over its pieces (it
+ * filled the first only and the rest was lost). Bigger than a datagram
+ * can be: EMSGSIZE. */
+static void check_udp_vectors(void)
+{
+	int a = -1, b = -1;
+	struct sockaddr_in to;
+	CHECK(udp_pair(&a, &b, &to) == 0);
+	if (a < 0 || b < 0)
+		return;
+	static char head[16], body[12000], got[16384];
+	for (int i = 0; i < (int)sizeof head; i++)
+		head[i] = (char)('A' + i);
+	for (int i = 0; i < (int)sizeof body; i++)
+		body[i] = (char)i;
+	struct iovec out[2] = { { head, sizeof head }, { body, 6144 - sizeof head } };
+	CHECK(writev(a, out, 2) == 6144);
+	CHECK(recv(b, got, sizeof got, 0) == 6144);
+	CHECK(memcmp(got, head, sizeof head) == 0 && memcmp(got + 16, body, 6128) == 0);
+	errno = 0;
+	CHECK(recv(b, got, sizeof got, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+	/* 12016 bytes (above the stack's gather: a mapping) in, readv out. */
+	out[1].iov_len = sizeof body;
+	CHECK(writev(a, out, 2) == (ssize_t)(sizeof head + sizeof body));
+	static char h2[16], b2[16000];
+	struct iovec in[2] = { { h2, sizeof h2 }, { b2, sizeof b2 } };
+	CHECK(readv(b, in, 2) == (ssize_t)(sizeof head + sizeof body));
+	CHECK(memcmp(h2, head, sizeof head) == 0 && memcmp(b2, body, sizeof body) == 0);
+	/* sendmsg past the largest datagram. */
+	static char huge[40000];
+	struct iovec big[2] = { { huge, sizeof huge }, { huge, sizeof huge } };
+	errno = 0;
+	CHECK(writev(a, big, 2) == -1 && errno == EMSGSIZE);
+	close(a);
+	close(b);
+}
+
+/* MSG_DONTWAIT is this call's only. A thread in a blocking recv on the
+ * same socket never gets EAGAIN from it (the layer used to switch the
+ * whole socket to non-blocking around the call), and a mode set with
+ * fcntl stays as it was set. */
+static int dw_socket;
+static atomic_int dw_received, dw_failed, dw_done;
+
+static void *dw_reader(void *arg)
+{
+	(void)arg;
+	char c[8];
+	while (atomic_load(&dw_received) < 200) {
+		ssize_t r = recv(dw_socket, c, sizeof c, 0);
+		if (r < 0) {
+			atomic_store(&dw_failed, errno);
+			break;
+		}
+		atomic_fetch_add(&dw_received, 1);
+	}
+	atomic_store(&dw_done, 1);
+	return NULL;
+}
+
+static void check_dontwait_is_per_call(void)
+{
+	int a = -1, b = -1;
+	struct sockaddr_in to;
+	CHECK(udp_pair(&a, &b, &to) == 0);
+	if (a < 0 || b < 0)
+		return;
+	char c[8];
+	errno = 0;
+	CHECK(recv(b, c, sizeof c, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+	CHECK(!(fcntl(b, F_GETFL) & O_NONBLOCK));
+	/* The mode set meanwhile stays: non-blocking, a DONTWAIT call, still
+	 * non-blocking - a plain recv must not wait. */
+	CHECK(fcntl(b, F_SETFL, O_NONBLOCK) == 0);
+	CHECK(recv(b, c, sizeof c, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+	long long start = now_ms();
+	errno = 0;
+	CHECK(recv(b, c, sizeof c, 0) == -1 && errno == EAGAIN);
+	CHECK(now_ms() - start < 500);
+	CHECK(fcntl(b, F_SETFL, 0) == 0);
+	/* The race. */
+	dw_socket = b;
+	atomic_store(&dw_received, 0);
+	atomic_store(&dw_failed, 0);
+	atomic_store(&dw_done, 0);
+	pthread_t t;
+	CHECK(pthread_create(&t, NULL, dw_reader, NULL) == 0);
+	int stolen = 0;
+	long long end = now_ms() + 10000;
+	while (!atomic_load(&dw_done) && now_ms() < end) {
+		for (int i = 0; i < 50; i++)
+			if (recv(b, c, sizeof c, MSG_DONTWAIT) > 0)
+				stolen++;
+		send(a, "d", 1, 0);
+	}
+	if (!atomic_load(&dw_done)) {
+		for (int i = 0; i < 300; i++)
+			send(a, "d", 1, 0);
+	}
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(atomic_load(&dw_failed) == 0);
+	CHECK(atomic_load(&dw_received) >= 200);
+	close(a);
+	close(b);
+}
+
+/* Small stacks: recvmsg with 60000 bytes of pieces and an epoll_wait,
+ * each on a thread with a 16 KiB stack (the layer used to take the
+ * pieces' total, up to 64 KiB, and 16 KiB for every epoll_wait, from the
+ * stack). */
+static int small_udp;
+static int small_epoll;
+static atomic_int small_ok;
+
+static void *small_stack_calls(void *arg)
+{
+	(void)arg;
+	static char p1[30000], p2[30000];
+	struct iovec in[2] = { { p1, sizeof p1 }, { p2, sizeof p2 } };
+	struct msghdr m = { .msg_iov = in, .msg_iovlen = 2 };
+	ssize_t r = recvmsg(small_udp, &m, 0);
+	struct epoll_event ev[4];
+	int n = epoll_wait(small_epoll, ev, 4, 1000);
+	if (r == 100 && n == 1)
+		atomic_store(&small_ok, 1);
+	return NULL;
+}
+
+static void check_small_stacks(void)
+{
+	int a = -1, b = -1;
+	struct sockaddr_in to;
+	CHECK(udp_pair(&a, &b, &to) == 0);
+	if (a < 0 || b < 0)
+		return;
+	small_udp = b;
+	small_epoll = epoll_create1(0);
+	CHECK(small_epoll >= 0);
+	int p[2];
+	CHECK(pipe(p) == 0);
+	struct epoll_event e = { .events = EPOLLIN, .data.fd = p[0] };
+	CHECK(epoll_ctl(small_epoll, EPOLL_CTL_ADD, p[0], &e) == 0);
+	CHECK(write(p[1], "x", 1) == 1);
+	static char hundred[100];
+	CHECK(send(a, hundred, sizeof hundred, 0) == 100);
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	CHECK(pthread_attr_setstacksize(&attr, 16384) == 0);
+	atomic_store(&small_ok, 0);
+	pthread_t t;
+	CHECK(pthread_create(&t, &attr, small_stack_calls, NULL) == 0);
+	CHECK(pthread_join(t, NULL) == 0);
+	CHECK(atomic_load(&small_ok) == 1);
+	pthread_attr_destroy(&attr);
+	/* maxevents above the old 1024 cap: Linux takes it. */
+	static struct epoll_event many[4096];
+	CHECK(epoll_wait(small_epoll, many, 4096, 0) == 1);
+	close(p[0]);
+	close(p[1]);
+	close(small_epoll);
+	close(a);
+	close(b);
+}
+
+static int socket_rules(void)
+{
+	check_sendfile_short_write();
+	check_recvmmsg();
+	check_udp_vectors();
+	check_dontwait_is_per_call();
+	check_small_stacks();
+	if (failures == 0)
+		printf("muslnet: all checks passed\n");
+	return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 2 && strcmp(argv[1], "sigpipe") == 0)
@@ -456,6 +793,8 @@ int main(int argc, char **argv)
 		return sigpipe_child(1);
 	if (argc == 2 && strcmp(argv[1], "dns") == 0)
 		return name_servers();
+	if (argc == 2 && strcmp(argv[1], "sockets") == 0)
+		return socket_rules();
 	localhost_names();
 	connect_by_name();
 	hosts_file();

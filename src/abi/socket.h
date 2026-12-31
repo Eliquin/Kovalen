@@ -48,6 +48,16 @@
  *                    buffer held less than that - so a cut message is
  *                    never taken for a whole one (G4). The rest of a cut
  *                    datagram is dropped, as with RECV.
+ *   ONE CALL WITHOUT WAITING (audit 14): SOCKET_SEND, SOCKET_SENDTO,
+ *                    SOCKET_RECV, SOCKET_RECVFROM and SOCKET_RECV_DATAGRAM
+ *                    take SOCKET_CALL_DONTWAIT or'ed into the op: that one
+ *                    call answers -EAGAIN instead of waiting, as on a
+ *                    non-blocking socket, and the socket's own mode
+ *                    (SOCKET_OPT_NONBLOCK) does not change - so a thread
+ *                    using it so (Linux's MSG_DONTWAIT) never makes
+ *                    another thread's blocking call on the same socket
+ *                    fail, or undoes a mode set meanwhile. With any other
+ *                    op, or another bit above SOCKET_OP_MASK: -EINVAL.
  *   SOCKET_SHUTDOWN  (h, SOCKET_SHUT_*)                  -> 0
  *   SOCKET_NAME      (h, struct socket_address *out, which) -> 0
  *                    which: 0 = our end, 1 = the peer (-ENOTCONN)
@@ -129,6 +139,10 @@
 #define SOCKET_RANDOM       15u
 #define SOCKET_RECV_DATAGRAM 16u
 #define SOCKET_RANDOM_MAX   256u
+/* Or'ed into the op of a send or a receive (above): this call only, never
+ * wait (added for app interface v1, audit 14). */
+#define SOCKET_OP_MASK       0xffffu
+#define SOCKET_CALL_DONTWAIT (1u << 16)
 
 /* Types and creation flags. */
 #define SOCKET_STREAM       1u      /* TCP */
