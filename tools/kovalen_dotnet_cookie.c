@@ -51,6 +51,9 @@ int32_t kovalen_random_fill(uint8_t *buffer, int32_t length);
 uint32_t kovalen_cookie_protect(void *address, size_t size, uint32_t protect);
 uint64_t kovalen_cookie_value(void);
 
+/* tools/kovalen_dotnet_gc.c: the GC has read its settings. */
+void kovalen_gc_range_read(void);
+
 /* PalVirtualProtect's protections (the runtime's PalRedhawk.h). */
 #define KV_PAGE_READONLY 0x02u
 
@@ -58,6 +61,10 @@ uint32_t kovalen_cookie_protect(void *address, size_t size, uint32_t protect)
 {
     if ((uintptr_t)address != (uintptr_t)&__security_cookie || size != sizeof __security_cookie)
         return _Z17PalVirtualProtectPvmj(address, size, protect);
+    /* RhInitialize calls InitializeGC before this step, so the GC range
+     * kovalen_dotnet_gc.c put in the environment has been read: it goes
+     * now, before any managed code or child process could see it. */
+    kovalen_gc_range_read();
     if (protect == KV_PAGE_READONLY) {
         /* "Done writing": the cookie gets its real value. */
         uint64_t fresh;

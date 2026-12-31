@@ -208,9 +208,23 @@ Two things on Kovalen did not fit:
 - One mapping may be at most 4 GiB (`MEMORY_MAP_MAX_BYTES`), and a program
   may set aside at most eight times its memory limit in all
   (`PROCESS_MAPPED_LIMIT_PAGES`; the limit is half the RAM, at least
-  256 MiB, at most 8 GiB). Kovalen.props bakes a 1 GiB range into every
-  program (`System.GC.RegionRange`, 1 MiB regions), which fits both on the
-  smallest machine. Not a kernel limit loosened: a setting of the program.
+  256 MiB, at most 8 GiB). The GC never commits more heap than its range
+  holds, so the range is chosen per machine at start
+  (`tools/kovalen_dotnet_gc.c`, linked into every program by the link
+  wrapper): the RAM - twice the memory limit, which is what .NET's
+  documentation advises ("two times the amount of physical memory
+  available to your process") - at least 1 GiB, at most 4 GiB, in whole
+  MiB. That fits both rules on every machine (on the smallest, 1 GiB of
+  2 GiB). It reaches the GC through `DOTNET_GCRegionRange`, set before
+  `main` and taken away again right after the runtime's `InitializeGC`
+  has read it (in the cookie step, `kovalen_dotnet_cookie.c`), so child
+  processes never inherit it. A range the environment or the program's
+  own project (`System.GC.RegionRange`) names is left alone.
+  Kovalen.props keeps 1 MiB regions. Not a kernel limit loosened: a
+  setting of the program. (Until audit 14 the props baked a fixed 1 GiB
+  range in, which held every C# heap under 1 GiB even where programs may
+  use 8 GiB.) The 4 GiB one mapping can hold is the heap's ceiling on
+  machines with more than 8 GiB of RAM (K1252).
 - Kovalen promised (committed) a private anonymous mapping whole when it
   was made, whatever its access, so the 1 GiB reservation itself was
   refused on the 256 MiB test machine, and the program ended before Main
@@ -231,12 +245,20 @@ Two things on Kovalen did not fit:
   a fresh security review** (PLAN.md K640).
 
 So a C# program's heap is held by the program's memory limit like every
-program's, and the GC's out-of-memory becomes an `OutOfMemoryException`
+program's (up to the 4 GiB range above; `cstests gc` checks the range the
+GC uses against the RAM, and `csharp_a_gc_range_from_the_environment_is_kept`
+an environment's own), and the GC's out-of-memory becomes an `OutOfMemoryException`
 (`cstests oom` with `DOTNET_GCHeapHardLimit`). A program may set other
 values with the same items in its project; the environment
 (`DOTNET_GCRegionRange` ...) overrides them, and a value that does not
 fit stops the program at start - never anything worse
-(`csharp_hostile_input_is_refused_cleanly`).
+(`csharp_hostile_input_is_refused_cleanly`). The environment's numbers
+are hexadecimal **without** `0x` (`DOTNET_GCHeapHardLimit=4000000`):
+NativeAOT's runtime reads no prefix, unlike what .NET's documentation
+says for CoreCLR, and ignores a value with one. (Until audit 14 the
+kernel tests passed `0x` values, so their heap limits and ranges were
+ignored without a word; they now take effect, and the hostile test
+requires the three settings that can't fit to be refused.)
 
 ## 5. What works
 

@@ -121,8 +121,13 @@ int clipboard_get_files(struct clipboard_files *out)
      * changed in between, the files we have may have been a Cut while the
      * flags now say Copy (or the reverse) - read again. */
     struct clipboard_info info;
+    memset(&info, 0, sizeof info);
     for (int round = 0; round < READ_ROUNDS; round++) {
-        if (clipboard_info(&info) < 0 || info.sequence == sequence)
+        if (clipboard_info(&info) < 0) {
+            free(data);                 /* no flags to trust (audit 14 L19) */
+            return -EIO;
+        }
+        if (info.sequence == sequence)
             break;
         free(data);
         err = read_format(CLIPBOARD_FILES, &data, &size, &sequence);
@@ -133,9 +138,27 @@ int clipboard_get_files(struct clipboard_files *out)
         free(data);
         return -EAGAIN;
     }
-    size_t count = 1;
-    for (size_t i = 0; i < size; i++)
-        count += data[i] == '\n';
+    /* Any program can put a FILES clip: check it as clipboard_put_files
+     * checks what it puts - each entry an absolute path shorter than
+     * FILE_PATH_MAX, no NUL inside, nothing empty (audit 14 L19). A clip
+     * that isn't such a list is refused whole, never half used. */
+    size_t count = 1, start = 0;
+    for (size_t i = 0; i <= size; i++) {
+        if (i < size && data[i] == '\0') {
+            free(data);
+            return -EINVAL;
+        }
+        if (i == size || data[i] == '\n') {
+            size_t n = i - start;
+            if (n == 0 || data[start] != '/' || n >= FILE_PATH_MAX) {
+                free(data);
+                return -EINVAL;
+            }
+            start = i + 1;
+            if (i < size)
+                count++;
+        }
+    }
     char **paths = malloc(count * sizeof *paths);
     if (paths == NULL) {
         free(data);

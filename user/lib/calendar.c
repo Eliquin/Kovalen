@@ -32,6 +32,20 @@
 #define LOCK_STEP_MS      20
 #define RENAME_TRIES      50
 
+/* The longest line cal_event_format can write: the fixed fields (at most
+ * the 160 bytes of its `head`), each text field with every byte escaped
+ * into two (" notes=\"" + 2 x text + "\""), and the kept fields with their
+ * space. It must fit in a line the reader takes, and CAL_EVENTS_MAX such
+ * lines with CAL_KEPT_MAX of kept lines and the header in a file it
+ * reads, so reader and writer always agree (audit 14). */
+#define WORST_TEXT(max)   (9 + 2 * ((max) - 1) + 1)
+#define WORST_LINE        (160 + WORST_TEXT(CAL_TITLE_MAX) + WORST_TEXT(CAL_PLACE_MAX) + \
+                           WORST_TEXT(CAL_NOTES_MAX) + 1 + CAL_EXTRA_MAX)
+#define FILE_HEADER_MAX   256
+_Static_assert(WORST_LINE <= CAL_LINE_MAX, "an event line must fit in CAL_LINE_MAX");
+_Static_assert(FILE_HEADER_MAX + (size_t)CAL_EVENTS_MAX * (CAL_LINE_MAX + 1) + CAL_KEPT_MAX
+               <= CAL_FILE_MAX, "a full calendar must fit in CAL_FILE_MAX");
+
 static void copy_text(char *dst, size_t size, const char *src, size_t n);
 
 /* =============================================================== dates == */
@@ -512,6 +526,14 @@ size_t cal_event_format(const struct cal_event *e, char *out, size_t size)
         put_quoted(&o, "place", e->place);
     if (e->notes[0] != '\0')
         put_quoted(&o, "notes", e->notes);
+    /* A newer version's fields, as they were (each starts with a space).
+     * Only what a parse could have put there is written: a hand-made
+     * event's extra that isn't " name=value ..." would corrupt the line. */
+    if (e->extra[0] != '\0') {
+        size_t n = strnlen(e->extra, sizeof e->extra);
+        if (n < sizeof e->extra && memchr(e->extra, '\n', n) == NULL && e->extra[0] == ' ')
+            put(&o, e->extra, n);
+    }
     if (o.full) {
         out[0] = '\0';
         return 0;
@@ -595,6 +617,7 @@ int cal_event_parse(const char *line, size_t length, struct cal_event *out, cons
             p++;
         if (p == end)
             break;
+        const char *field = p;          /* the whole name=value, kept raw  */
         char key[16];
         size_t k = 0;
         while (p < end && *p >= 'a' && *p <= 'z') {
@@ -713,8 +736,19 @@ int cal_event_parse(const char *line, size_t length, struct cal_event *out, cons
             copy_text(e.place, sizeof e.place, value, v);
         } else if (strcmp(key, "notes") == 0) {
             copy_text(e.notes, sizeof e.notes, value, v);
+        } else {
+            /* A field of a newer version: kept exactly as written, to be
+             * written back (calendar.h). More than CAL_EXTRA_MAX holds:
+             * the line is not understood, so it is kept whole instead. */
+            size_t have = strlen(e.extra), n = (size_t)(p - field);
+            if (have + 1 + n + 1 > sizeof e.extra) {
+                *why = "too many fields this version doesn't know";
+                return -1;
+            }
+            e.extra[have] = ' ';
+            memcpy(e.extra + have + 1, field, n);
+            e.extra[have + 1 + n] = '\0';
         }
-        /* Any other name: a field of a newer version - ignored. */
     }
     if (!have_date || !have_title) {
         *why = !have_date ? "no date" : "no title";
@@ -785,19 +819,21 @@ static int store_append(struct cal_store *s, const struct cal_event *e)
     return 0;
 }
 
-/* Keep a line we didn't understand, to write it back unchanged. */
-static void keep_line(struct cal_store *s, const char *line, size_t n)
+/* Keep a line we didn't understand, to write it back unchanged. Every
+ * such line is kept, of any length: the file they come from was at most
+ * CAL_FILE_MAX, and a change whose file would pass it is refused. Out of
+ * memory fails the whole read - a save must never drop the line. */
+static int keep_line(struct cal_store *s, const char *line, size_t n)
 {
-    if (s->kept_size + n + 1 > CAL_KEPT_MAX)
-        return;                         /* too much damage: the rest goes  */
     char *grown = realloc(s->kept, s->kept_size + n + 2);
     if (grown == NULL)
-        return;
+        return -ENOMEM;
     s->kept = grown;
     memcpy(s->kept + s->kept_size, line, n);
     s->kept_size += n;
     s->kept[s->kept_size++] = '\n';
     s->kept[s->kept_size] = '\0';
+    return 0;
 }
 
 /* FNV-1a: a line's id when it has none - the same in every program. */
@@ -835,8 +871,7 @@ int cal_store_parse(struct cal_store *s, const char *text, size_t size)
             fresh.skipped++;
             if (fresh.first_bad_line == 0)
                 fresh.first_bad_line = (int)number;
-            if (n <= CAL_LINE_MAX)
-                keep_line(&fresh, line, n);
+            err = keep_line(&fresh, line, n);
             continue;
         }
         /* No id, or one already taken: make one up from the line. */
@@ -868,7 +903,8 @@ int cal_store_format(const struct cal_store *s, char **text, size_t *size)
     static const char header[] =
         "# Kovalen calendar: one event per line. The format is explained in\n"
         "# user/include/calendar.h; lines Kovalen can't read are kept as they are.\n";
-    /* Two passes: measure, then write (a line is at most CAL_LINE_MAX). */
+    _Static_assert(sizeof header <= FILE_HEADER_MAX, "the header is counted in CAL_FILE_MAX");
+    /* Two passes: measure, then write (a line is at most WORST_LINE). */
     char line[CAL_LINE_MAX + 1];
     size_t capacity = sizeof header + s->kept_size + 1;
     for (int i = 0; i < s->count; i++)
@@ -879,8 +915,10 @@ int cal_store_format(const struct cal_store *s, char **text, size_t *size)
     size_t used = strlcpy(buffer, header, capacity);
     for (int i = 0; i < s->count; i++) {
         size_t n = cal_event_format(&s->events[i], buffer + used, capacity - used);
-        if (n == 0)
-            continue;                   /* can't happen: CAL_LINE_MAX fits all */
+        if (n == 0) {                   /* can't happen: WORST_LINE fits    */
+            free(buffer);
+            return -EINVAL;             /* never drop an event unsaid       */
+        }
         used += n;
         buffer[used++] = '\n';
     }
@@ -1194,7 +1232,10 @@ static int change(struct cal_store *s, enum change_kind kind, struct cal_event *
         size_t size;
         err = cal_store_format(s, &text, &size);
         if (err == 0) {
-            err = replace_locked(s, text, size);
+            /* The reader refuses a file over CAL_FILE_MAX: never write
+             * one (a full calendar of the longest lines fits; only a file
+             * with more kept lines than CAL_KEPT_MAX can get here). */
+            err = size > CAL_FILE_MAX ? -EFBIG : replace_locked(s, text, size);
             free(text);
         }
     }
@@ -1204,6 +1245,22 @@ static int change(struct cal_store *s, enum change_kind kind, struct cal_event *
         take_stamp(s);
     unlock_file(s, lock);
     return err;
+}
+
+const char *cal_store_error_text(int err)
+{
+    _Static_assert(CAL_EVENTS_MAX == 2000 && CAL_FILE_MAX / (1024 * 1024) == 4,
+                   "the sentences below name these limits");
+    switch (err) {
+    case -ENOENT: return "This event was deleted meanwhile (by another program).";
+    case -ENOSPC: return "The calendar is full: it holds 2000 events at most. Delete old events first.";
+    case -EFBIG:  return "The calendar file is too big (over 4 MiB). Delete old events or shorten "
+                         "long notes first.";
+    case -EBUSY:  return "Another program is changing the calendar. Try again in a moment.";
+    case -EINVAL: return "The event isn't complete (a title, an end after its start).";
+    case -ENOMEM: return "There isn't enough memory to change the calendar.";
+    default:      return error_name(err < 0 ? -err : err);
+    }
 }
 
 int cal_store_add(struct cal_store *s, struct cal_event *e)

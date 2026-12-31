@@ -417,15 +417,35 @@ static size_t pax_record(char *out, size_t size, const char *key, const char *va
 int kz_tar_write_header(struct kz_sink *out, const char *name, bool folder, uint64_t size,
                         int64_t mtime, struct kz_result *r)
 {
-    char path[KZ_NAME_MAX + 2];
-    size_t n = kz_strlcpy(path, name, sizeof path - 1);
-    if (n >= sizeof path - 2)
+    struct kz_tar_out e = { name, folder ? '5' : '0', size, mtime, 0, NULL };
+    return kz_tar_write_entry(out, &e, r);
+}
+
+int kz_tar_write_entry(struct kz_sink *out, const struct kz_tar_out *e, struct kz_result *r)
+{
+    const char *name = e->name;
+    bool folder = e->type == '5', link = e->type == '1' || e->type == '2';
+    if (link && e->link == NULL)
+        return kz_fail(r, KZ_ERR_ARGUMENT, 0, "%s: a link without a target", name);
+    uint64_t size = link || folder ? 0 : e->size;
+    size_t name_len = strlen(name);
+    if (name_len >= KZ_NAME_MAX)
         return kz_fail(r, KZ_ERR_NAME_TOO_LONG, 0, "%s: the name is too long", name);
+    size_t link_len = link ? strlen(e->link) : 0;
+    if (link_len >= KZ_NAME_MAX)
+        return kz_fail(r, KZ_ERR_NAME_TOO_LONG, 0, "%s: the link's target is too long", name);
+    /* On the heap: a name may be 64 KiB, too big for a thread's stack
+     * (audit 14 L4; a 64 KiB thread stack overflowed here before). */
+    char *path = malloc(name_len + 2);
+    if (path == NULL)
+        return kz_fail(r, KZ_ERR_NO_MEMORY, 0, "out of memory");
+    size_t n = kz_strlcpy(path, name, name_len + 2);
     if (folder && (n == 0 || path[n - 1] != '/')) {
         path[n++] = '/';
         path[n] = '\0';
     }
     bool big = size > 077777777777ull;
+    bool long_link = link_len > 100;
     /* ustar: name (100), or prefix (155) "/" name (100). */
     size_t split = 0;
     bool fits = n <= 100;
@@ -438,23 +458,31 @@ int kz_tar_write_header(struct kz_sink *out, const char *name, bool folder, uint
             }
         }
     }
+    uint32_t mode = e->mode & 07777;
+    if (mode == 0)
+        mode = folder ? 0755 : link ? 0777 : 0644;
     uint8_t h[BLOCK];
     int st = KZ_OK;
-    if (!fits || big) {
+    if (!fits || big || long_link) {
         /* A pax header first, named after the file as GNU tar does. */
         char size_text[24];
         snprintf(size_text, sizeof size_text, "%lu", (unsigned long)size);
         size_t length = (fits ? 0 : pax_record(NULL, 0, "path", path)) +
-                        (big ? pax_record(NULL, 0, "size", size_text) : 0);
+                        (big ? pax_record(NULL, 0, "size", size_text) : 0) +
+                        (long_link ? pax_record(NULL, 0, "linkpath", e->link) : 0);
         char *data = malloc(length + 1);
-        if (data == NULL)
+        if (data == NULL) {
+            free(path);
             return kz_fail(r, KZ_ERR_NO_MEMORY, 0, "out of memory");
+        }
         size_t at = 0;
         if (!fits)
             at += pax_record(data + at, length + 1 - at, "path", path);
         if (big)
             at += pax_record(data + at, length + 1 - at, "size", size_text);
-        plain_header(h, 'x', at, mtime, 0644);
+        if (long_link)
+            at += pax_record(data + at, length + 1 - at, "linkpath", e->link);
+        plain_header(h, 'x', at, e->mtime, 0644);
         const char *base = strrchr(name, '/');
         base = base != NULL && base[1] != '\0' ? base + 1 : name;
         snprintf((char *)h, 100, "PaxHeaders/%.80s", base);
@@ -465,10 +493,12 @@ int kz_tar_write_header(struct kz_sink *out, const char *name, bool folder, uint
         if (st == KZ_OK)
             st = kz_tar_write_padding(out, at, r);
         free(data);
-        if (st != KZ_OK)
+        if (st != KZ_OK) {
+            free(path);
             return st;
+        }
     }
-    plain_header(h, folder ? '5' : '0', big ? 0 : size, mtime, folder ? 0755 : 0644);
+    plain_header(h, e->type, big ? 0 : size, e->mtime, mode);
     if (fits && split == 0) {
         memcpy(h, path, n < 100 ? n : 100);
     } else if (fits) {
@@ -479,6 +509,9 @@ int kz_tar_write_header(struct kz_sink *out, const char *name, bool folder, uint
         size_t keep = n > 100 ? 100 : n;
         memcpy(h, path + n - keep, keep);
     }
+    free(path);
+    if (link)                           /* the pax linkpath counts if longer */
+        memcpy(h + 157, e->link, link_len < 100 ? link_len : 100);
     if (big) {
         /* GNU's base-256 too, for readers that don't know pax. */
         memset(h + 124, 0, 12);

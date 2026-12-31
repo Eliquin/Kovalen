@@ -59,7 +59,9 @@ struct clipboard_files {
     char    *storage_;          /* (the paths point into this)              */
 };
 /* 0 and *out filled in (clipboard_files_free() it), or -ENOENT (no
- * files on the clipboard), -ENOMEM. */
+ * files on the clipboard), -ENOMEM, -EIO, -EAGAIN (it kept changing), or
+ * -EINVAL: the clip is not a list of absolute paths (some program put an
+ * empty or relative entry, a NUL, or one of FILE_PATH_MAX or longer). */
 int   clipboard_get_files(struct clipboard_files *out);
 void  clipboard_files_free(struct clipboard_files *files);
 

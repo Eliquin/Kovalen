@@ -34,6 +34,26 @@ int kzp_open_read(const char *path, int *handle, uint64_t *size)
     return 0;
 }
 
+int kzp_open_read_nofollow(const char *path, int *handle, uint64_t *size)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -errno;
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
+    }
+    *handle = fd;
+    *size = (uint64_t)st.st_size;
+    return 0;
+}
+
 long kzp_read_at(int handle, uint64_t offset, void *buffer, size_t size)
 {
     ssize_t n = pread(handle, buffer, size, (off_t)offset);

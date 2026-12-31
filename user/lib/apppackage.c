@@ -178,10 +178,19 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
     static uint8_t head[64 * 1024];
     size_t length = 0;
     struct kz_result r;
-    if (kz_read_entry(archive, program, head, sizeof head, true, &length, &r) != KZ_OK)
-        return 0;       /* damaged: the installer's whole check (kz_test), which
-                         * always comes before unpacking, refuses it and says
-                         * exactly what is wrong */
+    /* The program read whole and its CRC checked first (audit 14 L13):
+     * a damaged one was passed as fine here before, so Settings and the
+     * install window offered a package only the installer then refused. */
+    struct kz_limits l;
+    kapp_limits(&l);
+    if (kz_test(archive, &program, 1, &l, NULL, &r) != KZ_OK) {
+        snprintf(why, why_size, "the package is damaged: %s", r.message);
+        return -1;
+    }
+    if (kz_read_entry(archive, program, head, sizeof head, true, &length, &r) != KZ_OK) {
+        snprintf(why, why_size, "its program can't be read: %s", r.message);
+        return -1;
+    }
     uint64_t need = 0;
     uint32_t minor = 0;
     uint32_t built = mark_abi(head, length, &need, &minor);
@@ -200,18 +209,13 @@ static int interface_check(kz_archive *archive, size_t program, const struct app
             built = mark_abi(more, got, &again, &minor);
         }
         free(more);
-        if (status != KZ_OK)
-            return 0;   /* damaged: as above */
+        if (status != KZ_OK) {
+            snprintf(why, why_size, "its program can't be read: %s", r.message);
+            return -1;
+        }
     }
     if (built == 0) {
-        /* A damaged program may well read as one without a mark (a
-         * changed byte in deflated data need not be a read error): its
-         * CRC decides. Damaged: the installer's whole check refuses it
-         * and says exactly what is wrong. */
-        struct kz_limits l;
-        kapp_limits(&l);
-        if (kz_test(archive, &program, 1, &l, NULL, &r) != KZ_OK)
-            return 0;
+        /* Its CRC was checked above: not damaged, just unmarked. */
         snprintf(why, why_size, "its program %s is not a Kovalen program (no Kovalen mark)",
                  conf->program);
         return -1;

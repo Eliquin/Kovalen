@@ -83,7 +83,8 @@ static bool same_event(const struct cal_event *a, const struct cal_event *b)
     return a->id == b->id && same(a->date, b->date) && a->start == b->start &&
            a->end == b->end && a->remind == b->remind && a->repeat == b->repeat &&
            a->color == b->color && strcmp(a->title, b->title) == 0 &&
-           strcmp(a->place, b->place) == 0 && strcmp(a->notes, b->notes) == 0;
+           strcmp(a->place, b->place) == 0 && strcmp(a->notes, b->notes) == 0 &&
+           strcmp(a->extra, b->extra) == 0;
 }
 
 /* Unix time of a date and a time of day. */
@@ -309,7 +310,48 @@ static void test_event_lines(void)
     CHECK_EQ(cal_event_parse(good, strlen(good), &back, &why), 1);
     CHECK(back.id == 0 && back.start == CAL_ALL_DAY && back.remind == 0);
     CHECK_STR(back.title, "Lunch");
+    CHECK_STR(back.extra, " mood=great");           /* a newer field, kept */
     CHECK_EQ(cal_event_parse("", 0, &back, NULL), 0);
+
+    /* A newer version's fields are written back exactly (audit 14 L12):
+     * an older build editing an event must not drop them. */
+    const char *newer = "event date=2027-01-02 alarmb=5 title=Gym later=\"a \\\"b\\\" c\"";
+    CHECK_EQ(cal_event_parse(newer, strlen(newer), &back, &why), 1);
+    CHECK_STR(back.extra, " alarmb=5 later=\"a \\\"b\\\" c\"");
+    strlcpy(back.title, "Gym (moved)", sizeof back.title);
+    n = cal_event_format(&back, line, sizeof line);
+    CHECK(n > 0);
+    CHECK(strstr(line, " title=\"Gym (moved)\" alarmb=5 later=\"a \\\"b\\\" c\"") != NULL);
+    struct cal_event again;
+    CHECK_EQ(cal_event_parse(line, n, &again, NULL), 1);
+    CHECK(same_event(&back, &again));
+    /* More unknown fields than an event holds: the whole line is "not
+     * understood", so the store keeps it as it is instead of cutting. */
+    char crowded[CAL_LINE_MAX];
+    size_t c = (size_t)snprintf(crowded, sizeof crowded, "event date=2027-01-02 title=x");
+    for (int i = 0; c + 16 < CAL_EXTRA_MAX + 64; i++)
+        c += (size_t)snprintf(crowded + c, sizeof crowded - c, " field%c=%08d", 'a' + i % 26, i);
+    CHECK_EQ(cal_event_parse(crowded, c, &back, &why), -1);
+    CHECK(why != NULL);
+    /* The longest event, every text byte escaped, with full kept fields,
+     * still fits a line the reader takes. */
+    cal_event_init(&back, D(2026, 12, 4));
+    back.id = 0xFFFFFFFF;
+    back.start = 0;
+    back.end = 24 * 60;
+    back.remind = CAL_REMIND_MAX;
+    back.repeat = CAL_REPEAT_MONTHLY;
+    back.color = CAL_COLOR_ORANGE;
+    memset(back.title, '"', sizeof back.title - 1);
+    memset(back.place, '\\', sizeof back.place - 1);
+    memset(back.notes, '\n', sizeof back.notes - 1);
+    back.extra[0] = ' ';
+    memset(back.extra + 1, 'x', sizeof back.extra - 2);
+    back.extra[3] = '=';
+    n = cal_event_format(&back, line, sizeof line);
+    CHECK(n > 0 && n <= CAL_LINE_MAX);
+    CHECK_EQ(cal_event_parse(line, n, &again, NULL), 1);
+    CHECK(same_event(&back, &again));
     CHECK_EQ(cal_event_parse("   # a comment", 14, &back, NULL), 0);
 
     static const char *const bad[] = {
@@ -426,7 +468,8 @@ static void test_parse_files(void)
     CHECK(again.count == 4 && again.events[1].id == made1 && again.events[2].id == made2);
     cal_store_free(&again);
 
-    /* A huge line is skipped (and not kept); the next line still counts. */
+    /* A huge line is skipped - and kept, to be written back (audit 14:
+     * nothing in a readable file is dropped); the next line still counts. */
     size_t huge = 100000;
     char *big = malloc(huge + 200);
     CHECK(big != NULL);
@@ -438,7 +481,7 @@ static void test_parse_files(void)
         CHECK_EQ(cal_store_parse(&s, big, n), 0);
         CHECK_EQ(s.count, 1);
         CHECK_EQ(s.skipped, 1);
-        CHECK_EQ(s.kept_size, 0);
+        CHECK_EQ(s.kept_size, huge + 30 + 1);
         free(big);
     }
 
@@ -595,6 +638,78 @@ static void test_store_files(void)
     CHECK(cal_store_find(&a, 0x42) != NULL);
     struct file_info info;
     CHECK(file_stat(PATH ".new", &info) == -ENOENT && file_stat(PATH ".old", &info) == -ENOENT);
+
+    /* A change whose file would pass CAL_FILE_MAX is refused, the file
+     * as it was and still readable (audit 14 M3: once the writer made a
+     * file the reader then refused, and the calendar was locked out). A
+     * file of kept lines just under the limit; a small event still fits. */
+    {
+        size_t target = CAL_FILE_MAX - 600, line_len = 60000, n = 0;
+        char *junk = malloc(target);
+        CHECK(junk != NULL);
+        if (junk != NULL) {
+            while (n < target) {
+                size_t len = target - n < line_len ? target - n : line_len;
+                memcpy(junk + n, "junk ", len < 5 ? len : 5);
+                if (len > 5)
+                    memset(junk + n + 5, 'j', len - 5);
+                junk[n + len - 1] = '\n';
+                n += len;
+            }
+            CHECK_EQ(write_text(PATH, junk, target), 0);
+            free(junk);
+            struct cal_store c;
+            cal_store_init(&c, PATH);
+            CHECK_EQ(cal_store_load(&c), 0);
+            CHECK(c.skipped > 0 && c.kept_size == target);
+            struct cal_event wordy = make("Wordy", D(2026, 12, 7), CAL_ALL_DAY, CAL_ALL_DAY);
+            memset(wordy.notes, '"', sizeof wordy.notes - 1);
+            CHECK_EQ(cal_store_add(&c, &wordy), -EFBIG);
+            CHECK_EQ(file_size(PATH), target);
+            CHECK(strstr(cal_store_error_text(-EFBIG), "too big") != NULL);
+            struct cal_event small = make("Small", D(2026, 12, 7), CAL_ALL_DAY, CAL_ALL_DAY);
+            CHECK_EQ(cal_store_add(&c, &small), 0);
+            CHECK(file_size(PATH) > target && file_size(PATH) <= CAL_FILE_MAX);
+            CHECK_EQ(cal_store_load(&c), 0);        /* what it wrote reads  */
+            CHECK(c.count == 1 && c.kept_size == target);
+            cal_store_free(&c);
+        }
+    }
+
+    /* A full calendar of the longest lines fits the file the reader
+     * takes, and reads back whole. */
+    {
+        struct cal_store full;
+        cal_store_init(&full, PATH);
+        struct cal_event w = make("x", D(2026, 12, 4), 0, 24 * 60);
+        memset(w.title, '"', sizeof w.title - 1);
+        memset(w.place, '"', sizeof w.place - 1);
+        memset(w.notes, '"', sizeof w.notes - 1);
+        w.extra[0] = ' ';
+        memset(w.extra + 1, 'y', sizeof w.extra - 2);
+        w.extra[3] = '=';
+        full.events = malloc(CAL_EVENTS_MAX * sizeof *full.events);
+        CHECK(full.events != NULL);
+        if (full.events != NULL) {
+            full.capacity = full.count = CAL_EVENTS_MAX;
+            for (int i = 0; i < CAL_EVENTS_MAX; i++) {
+                full.events[i] = w;
+                full.events[i].id = 0x10000000u + (uint32_t)i;
+            }
+            char *text;
+            size_t size;
+            CHECK_EQ(cal_store_format(&full, &text, &size), 0);
+            CHECK(size <= CAL_FILE_MAX - CAL_KEPT_MAX);
+            struct cal_store back;
+            cal_store_init(&back, PATH);
+            CHECK_EQ(cal_store_parse(&back, text, size), 0);
+            CHECK(back.count == CAL_EVENTS_MAX && back.skipped == 0);
+            CHECK(back.count == CAL_EVENTS_MAX && same_event(&back.events[1999], &full.events[1999]));
+            free(text);
+            cal_store_free(&back);
+        }
+        cal_store_free(&full);
+    }
 
     /* A file too big is not read - nor overwritten. */
     size_t big = CAL_FILE_MAX + 100;

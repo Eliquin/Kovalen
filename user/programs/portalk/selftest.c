@@ -22,6 +22,7 @@
 #include "rootask.h"
 #include "apppackage.h"
 #include "lib/sha256.h"
+#include "abi/program.h"
 #include "golden.h"
 #include "micask.h"
 #include "gfx/system.h"
@@ -844,6 +845,9 @@ static void test_lookalike_titles(struct micask *m, struct audio_mic_question *q
         "C\xCE\xB1m\xD0\xB5r\xD0\xB0",   /* Greek α, Cyrillic е and а             */
         "\xD0\xA1\xD0\x90\xD0\x9C\xD0\x95R\xD0\x90", /* СAМЕRА in capitals     */
         "Vo\xC4\xB1" "ce Notes",        /* a dotless i                           */
+        /* audit 14: Latin look-alikes of Latin (I l 1 |, 0 o, rn m, vv w, cl d) */
+        "TerminaI", "Carnera", "Fi1es", "Adrnin", "AdmIn", "KerneI", "SettIngs",
+        "P0rtalk", "Voice N0tes", "Vo|ce Notes", "Terrninal", "CAMERA",
     };
     for (size_t i = 0; i < sizeof lookalikes / sizeof lookalikes[0]; i++) {
         app_catalog_init(catalog);
@@ -859,6 +863,25 @@ static void test_lookalike_titles(struct micask *m, struct audio_mic_question *q
             failures++;
         }
         checks++;
+    }
+    /* Titles of their own that only share letters stay as they are: the
+     * look-alike classes don't turn every title into another. */
+    static const char *const own[] = { "Cards", "Mill Notes", "Word Board", "Clue" };
+    for (size_t i = 0; i < sizeof own / sizeof own[0]; i++) {
+        app_catalog_init(catalog);
+        CHECK(app_catalog_add_test(catalog, "fakeapp", own[i]));
+        CHECK(app_catalog_titled(catalog, "fakeapp") != NULL);
+    }
+    /* The volume flyout and Settings > Sound name an installed app the
+     * same way (audit 14 L16): one titled like a built-in shows its
+     * installed name, never a second "Music". */
+    {
+        app_catalog_init(catalog);
+        CHECK(app_catalog_add_test(catalog, "fakemusic", "Music"));
+        CHECK(app_catalog_add_test(catalog, "ownsound", "Sound Garden"));
+        const char *icon;
+        CHECK_STR(app_catalog_program_name(catalog, "fakemusic", &icon), "fakemusic");
+        CHECK_STR(app_catalog_program_name(catalog, "ownsound", &icon), "Sound Garden");
     }
     /* A title of its own, beyond ASCII, is shown as it is. */
     app_catalog_init(catalog);
@@ -907,11 +930,67 @@ static void test_icon_cache(void)
     /* Reinstalled: a new install, a new picture. */
     app_catalog_init(&c);
     CHECK(app_catalog_add_test_icon(&c, "iconapp", "Icon App", "2222222222222222", path_b));
+    int entries_before, loaded_before, entries_now, loaded_now;
+    app_icon_stats_test(&entries_before, &loaded_before);
     const struct app_icon *second = app_icon_get(&c, "@iconapp");
-    CHECK(second != first);
+    /* One entry per app (audit 14 M4): the new picture goes into it, so a
+     * window that kept the pointer shows the new picture, nothing leaks. */
+    CHECK(second == first);
     CHECK(app_icon_cached_test("@iconapp", "2222222222222222"));
     CHECK(second->small.pixels[8 * second->small.stride + 8] != red);
-    CHECK(first->small.pixels[8 * first->small.stride + 8] == red);   /* still good */
+    /* Reinstalled again and again: still one entry, one set of pictures. */
+    for (int i = 0; i < 50; i++) {
+        char gen[24];
+        snprintf(gen, sizeof gen, "%016d", 3000 + i);
+        app_catalog_init(&c);
+        CHECK(app_catalog_add_test_icon(&c, "iconapp", "Icon App", gen, i % 2 ? path_a : path_b));
+        CHECK(app_icon_get(&c, "@iconapp") == first);
+    }
+    app_icon_stats_test(&entries_now, &loaded_now);
+    CHECK_EQ(entries_now, entries_before);
+    CHECK_EQ(loaded_now, loaded_before);
+    /* Missing pictures take no entry, however many names. */
+    for (int i = 0; i < 300; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "nosuch%d", i);
+        CHECK(app_icon_get(&c, name) == app_icon_get(&c, "app"));
+    }
+    app_icon_stats_test(&entries_now, &loaded_now);
+    CHECK_EQ(entries_now, entries_before);
+    /* More apps than pictures are kept: every one still gets its own
+     * picture (32 before, then the generic one), the least recently used
+     * give theirs back, and a kept pointer shows its picture again once
+     * it is asked for. */
+    const struct app_icon *generic = app_icon_get(&c, "app");
+    const struct app_icon *oldest = NULL;
+    int many = APP_ICONS_LOADED_MAX + 40;
+    for (int i = 0; i < many; i++) {
+        if (i % 100 == 0)
+            app_catalog_init(&c);
+        char name[16];
+        snprintf(name, sizeof name, "many%d", i);
+        CHECK(app_catalog_add_test_icon(&c, name, "Many", "4444444444444444", path_a));
+        char key[20];
+        snprintf(key, sizeof key, "@%s", name);
+        const struct app_icon *got = app_icon_get(&c, key);
+        if (got->small.pixels == generic->small.pixels ||
+            got->small.pixels[8 * got->small.stride + 8] != red) {
+            printf("portalk selftest: FAILED: icon %d of %d is not its own\n", i, many);
+            failures++;
+            break;
+        }
+        if (i == 0)
+            oldest = got;
+    }
+    app_icon_stats_test(&entries_now, &loaded_now);
+    CHECK(loaded_now <= APP_ICONS_LOADED_MAX);
+    CHECK(entries_now >= entries_before + many);
+    CHECK(oldest != NULL && oldest->small.pixels == generic->small.pixels);    /* evicted */
+    app_catalog_init(&c);
+    CHECK(app_catalog_add_test_icon(&c, "many0", "Many", "4444444444444444", path_a));
+    CHECK(app_icon_get(&c, "@many0") == oldest);
+    CHECK(oldest != NULL && oldest->small.pixels != generic->small.pixels &&
+          oldest->small.pixels[8 * oldest->small.stride + 8] == red);
     /* Too big a file: the generic icon, whatever is in it. */
     CHECK(app_catalog_add_test_icon(&c, "bigicon", "Big Icon", "3333333333333333", path_big));
     const struct app_icon *big = app_icon_get(&c, "@bigicon");
@@ -1265,6 +1344,81 @@ static void test_package_image(void)
     CHECK(!not_found && strstr(why, "empty") != NULL);
     file_delete(DIR "/text.kapp");
     file_delete(DIR "/empty.kapp");
+
+    /* audit 14 L13: a package whose program is damaged (one byte changed
+     * in its stored data, the mark still readable) is refused when it is
+     * judged - Settings and the install window showed it as installable. */
+    dir_create(DIR "/pkg");
+    char conf_text[128];
+    int conf_length = snprintf(conf_text, sizeof conf_text,
+                               "name = damaged\nversion = 1\nprogram = hello\nrequires = %u\n",
+                               (unsigned)KOVALEN_NOTE_ABI);
+    f = file_open(DIR "/pkg/app.conf", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(f >= 0);
+    if (f >= 0) {
+        CHECK_EQ(file_write(f, conf_text, (size_t)conf_length), (long)conf_length);
+        handle_close(f);
+    }
+    struct kapp_image program;
+    CHECK_EQ(kapp_image_load("/bin/hello", &program, why, sizeof why, &not_found), 0);
+    f = file_open(DIR "/pkg/hello", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(f >= 0 && program.data != NULL);
+    if (f >= 0 && program.data != NULL)
+        CHECK_EQ(file_write(f, program.data, program.size), (long)program.size);
+    if (f >= 0)
+        handle_close(f);
+    size_t program_size = program.size;
+    kapp_image_free(&program);
+    struct kz_create_options co;
+    kz_create_options_default(&co);
+    co.format = KZ_FORMAT_ZIP;          /* a .kapp is a zip (its name says nothing to kz) */
+    co.level = 0;                       /* stored: the byte to change is easy to find */
+    co.replace = true;
+    struct kz_result kr;
+    const char *sources[] = { DIR "/pkg/." };
+    CHECK_EQ(kz_create(DIR "/damaged.kapp", sources, 1, &co, &kr), KZ_OK);
+    CHECK_EQ(kapp_image_load(DIR "/damaged.kapp", &image, why, sizeof why, &not_found), 0);
+    CHECK(kapp_image_open(&image, "damaged.kapp", &archive, &conf, &bytes, &files, why,
+                          sizeof why) == 0);       /* whole: fine */
+    if (archive != NULL)
+        kz_close(archive);
+    archive = NULL;
+    /* Change one byte in the middle of the stored program. */
+    size_t elf = 0;
+    bool found = false;
+    for (size_t i = 0; image.data != NULL && i + 4 <= image.size && !found; i++)
+        if (memcmp((const uint8_t *)image.data + i, "\x7f" "ELF", 4) == 0) {
+            elf = i;
+            found = true;
+        }
+    CHECK(found);
+    size_t image_size = image.size;
+    uint8_t *copy = image.data != NULL ? malloc(image_size) : NULL;
+    if (copy != NULL)
+        memcpy(copy, image.data, image_size);
+    kapp_image_free(&image);
+    if (found && copy != NULL && elf + program_size <= image_size) {
+        copy[elf + program_size / 2] ^= 0x5A;
+        f = file_open(DIR "/damaged.kapp", FILE_WRITE | FILE_TRUNCATE);
+        CHECK(f >= 0);
+        if (f >= 0) {
+            CHECK_EQ(file_write(f, copy, image_size), (long)image_size);
+            handle_close(f);
+        }
+        CHECK_EQ(kapp_image_load(DIR "/damaged.kapp", &image, why, sizeof why, &not_found), 0);
+        why[0] = '\0';
+        CHECK(kapp_image_open(&image, "damaged.kapp", &archive, &conf, &bytes, &files, why,
+                              sizeof why) < 0);
+        CHECK(archive == NULL && strstr(why, "damaged") != NULL);
+        if (archive != NULL)
+            kz_close(archive);
+        kapp_image_free(&image);
+    }
+    free(copy);
+    file_delete(DIR "/damaged.kapp");
+    file_delete(DIR "/pkg/app.conf");
+    file_delete(DIR "/pkg/hello");
+    dir_delete(DIR "/pkg");
 }
 
 static void test_root_typing(void)

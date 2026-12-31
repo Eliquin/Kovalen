@@ -41,7 +41,8 @@
  *     link already in the target folder where a folder of the archive
  *     would go stops that entry (KZ_ERR_LINK).
  *   - Zip bombs: struct kz_limits caps the total size, the expansion ratio
- *     of each entry, the number of entries (KZ_ERR_LIMIT). An archive
+ *     of each entry, the number of entries, and the memory the list of
+ *     entries' names takes when an archive is opened (KZ_ERR_LIMIT). An archive
  *     inside the archive is just a file: never opened.
  *   - The target's free space is checked first (KZ_ERR_NO_SPACE), and on
  *     FAT32 every file of 4 GiB or more is named before anything starts
@@ -227,11 +228,16 @@ struct kz_limits {
     uint32_t max_ratio;             /* uncompressed : compressed, per entry
                                      * (tar.gz and gzip: for the whole stream) */
     uint64_t ratio_from_bytes;      /* the ratio counts only past this size   */
+    /* The entries' names and link targets kept in an open archive's list,
+     * in all (audit 14: a 13 MB tar.gz of 64 KiB GNU long names could
+     * make the list take gigabytes while it was read). */
+    uint64_t max_name_bytes;
 };
 #define KZ_DEFAULT_MAX_TOTAL     (16ull << 30)   /* 16 GiB                   */
 #define KZ_DEFAULT_MAX_ENTRIES   100000u
 #define KZ_DEFAULT_MAX_RATIO     1000u           /* deflate's best is ~1032  */
 #define KZ_DEFAULT_RATIO_FROM    (1ull << 20)    /* 1 MiB                    */
+#define KZ_DEFAULT_MAX_NAME_BYTES (64ull << 20)  /* 64 MiB of names         */
 void kz_limits_default(struct kz_limits *limits);
 
 /* ---------------------------------------------------------------- opening -- */
@@ -354,7 +360,11 @@ int kz_create(const char *path, const char *const *sources, size_t count,
  * one file: KZ_ERR_UNSUPPORTED). An entry of the same name is replaced.
  * The archive is rewritten under a temporary name, synced to the disk and
  * put in place whole, as by kz_create; options->format and replace are
- * not used. */
+ * not used. A tar's old entries keep their permission bits, and its links
+ * stay links; its devices, FIFOs and sparse files can't be written again:
+ * each is reported (a warning) and counted in `skipped`, and the add ends
+ * KZ_SKIPPED, never a silent KZ_OK (audit 14). New files keep their
+ * permission bits in a tar too. */
 int kz_add(const char *path, const char *const *sources, size_t count,
            const struct kz_create_options *options, struct kz_result *result);
 
