@@ -36,6 +36,20 @@
  * the last active job has ended (transfer_jobs.c decides; Do Not
  * Disturb keeps it to the bell's list). A job paused, waiting for the
  * person or asking for a yes is still active: the badge shows those.
+ *
+ * THE PROGRESS ISLANDS (K1310 step 2; docs/NOTIFICATIONS.md 9): the
+ * watch is TX_WATCH_ALL (every job's progress, TX_PROGRESS_HZ a second
+ * while it runs; nothing while none does), and each job gets one live
+ * progress island, changed in place: "Copying photos" with its ring,
+ * "64% · 3 min left" and Stop (TX_CANCEL: what is copied stays). A
+ * running job gets it after ISLAND_AFTER_MS, so a copy over in a moment
+ * pops nothing up; a job waiting (queued, paused, files waiting for the
+ * person, an agent's job asking for a yes) gets it at once. Its end
+ * replaces it, as a normal timed island: "Done", "Stopped", or "Failed"
+ * (a failure shows even for a job too quick for an island). The panel's
+ * state still changes only on a state change; the per-step events touch
+ * only the islands (notify.c draws them at most WM_ISLAND_REDRAW_HZ a
+ * second).
  */
 #include "desktop.h"
 #include "transfer/protocol.h"
@@ -44,6 +58,7 @@
 #define BACKOFF_FIRST_MS    1000
 #define BACKOFF_MAX_MS      60000
 #define RAN_LONG_MS         30000       /* ran this long: restart at once   */
+#define ISLAND_AFTER_MS     1000        /* a running job's island after this */
 
 static struct {
     int64_t  pid;                       /* 0: not running                   */
@@ -66,7 +81,21 @@ static struct {
     uint64_t next_seed;
     struct tjobs list;                  /* transfer_jobs.c's rules          */
     int64_t  window_pid;                /* the Transfers window we started  */
+    uint32_t cancel_request;            /* our last Stop's TX_CANCEL         */
+    uint64_t stop_job;                  /* the last job the person stopped   */
 } tw = { .port = -1 };
+
+/* The jobs' islands (K1310 step 2): one per job seen active. */
+static struct {
+    uint64_t job;                       /* 0: free                          */
+    uint64_t seen_at;                   /* first heard of as active         */
+    bool     island;                    /* its island is set                */
+    struct tx_progress last;            /* its newest progress: a job that
+                                           went quiet still gets its island
+                                           (transfers_tick)                 */
+} ti[TX_JOBS_MAX];
+
+static void islands_forget(void);
 
 static void forget_jobs(void)
 {
@@ -75,6 +104,7 @@ static void forget_jobs(void)
     tw.port = -1;
     tw.asked = tw.refused = false;
     tjobs_clear(&tw.list);              /* (transferk ended: no "all done") */
+    islands_forget();
     panel_changed();
 }
 
@@ -93,7 +123,7 @@ static void ask_states(void)
 {
     struct tx_watch w = {
         .header = { .type = TX_WATCH, .version = TX_VERSION, .request = ++tw.next_request },
-        .on = TX_WATCH_STATES,
+        .on = TX_WATCH_ALL,             /* K1310 step 2: the islands' progress */
     };
     if (port_send(tk.port, &w, sizeof w, NO_HANDLE, 0) < 0)
         return;                         /* (busy: the next reseed asks) */
@@ -132,6 +162,175 @@ int transfers_port(void)
     return tw.port;
 }
 
+/* ----------------------------------------------------- the islands -- */
+
+static void island_event(uint64_t job, uint32_t what, uint32_t button);
+
+/* The state the panel's list holds for `job` (0: none). */
+static uint8_t known_state(uint64_t job)
+{
+    for (uint32_t i = 0; i < tw.list.count; i++)
+        if (tw.list.jobs[i].job == job)
+            return tw.list.jobs[i].state;
+    return 0;
+}
+
+static int island_slot(uint64_t job, bool make)
+{
+    int free_slot = -1;
+    for (int i = 0; i < TX_JOBS_MAX; i++) {
+        if (ti[i].job == job)
+            return i;
+        if (ti[i].job == 0 && free_slot < 0)
+            free_slot = i;
+    }
+    if (!make || free_slot < 0)
+        return -1;
+    ti[free_slot].job = job;
+    ti[free_slot].seen_at = desktop.now;
+    ti[free_slot].island = false;
+    return free_slot;
+}
+
+/* "Copying", "Moving"...: what the job does, for the island's title. */
+static const char *op_words(uint8_t op, bool ended)
+{
+    switch (op) {
+    case TJ_COPY:   return ended ? "Copied" : "Copying";
+    case TJ_MOVE:   return ended ? "Moved" : "Moving";
+    case TJ_DELETE: return ended ? "Deleted" : "Deleting";
+    case TJ_CHECK:  return ended ? "Checked" : "Checking";
+    default:        return ended ? "Transferred" : "Transferring";
+    }
+}
+
+/* The job's island from its progress. */
+static void island_show(const struct tx_progress *p)
+{
+    bool active = tjobs_active_state(p->state);
+    int k = island_slot(p->job, active);
+    if (k < 0)
+        return;                         /* ended, never shown: nothing */
+    if (&ti[k].last != p)
+        ti[k].last = *p;
+    char title[WM_ISLAND_TITLE_MAX + TX_NAME_MAX];
+    struct wm_island_set m;
+    if (active) {
+        if (!ti[k].island && p->state == TX_RUNNING &&
+            desktop.now - ti[k].seen_at < ISLAND_AFTER_MS)
+            return;                     /* a copy over in a moment pops nothing */
+        uint16_t progress = WM_ISLAND_BUSY;
+        if (p->bytes_total > 0)
+            progress = (uint16_t)(p->bytes_done >= p->bytes_total
+                                      ? 1000 : p->bytes_done * 1000 / p->bytes_total);
+        else if (p->items_total > 0)
+            progress = (uint16_t)(p->items_done >= p->items_total
+                                      ? 1000 : (uint64_t)p->items_done * 1000 / p->items_total);
+        uint32_t seconds = WM_ISLAND_NO_TIME;
+        if (p->state == TX_RUNNING && p->bytes_per_s > 0 && p->bytes_total > p->bytes_done) {
+            uint64_t rest = p->bytes_total - p->bytes_done;
+            uint64_t left = rest / p->bytes_per_s + (rest % p->bytes_per_s != 0);
+            seconds = left > WM_ISLAND_SECONDS_MAX ? WM_ISLAND_SECONDS_MAX : (uint32_t)left;
+        }
+        const char *body = p->state == TX_QUEUED  ? "Waiting for the disk"
+                         : p->state == TX_PAUSED  ? "Paused"
+                         : p->state == TX_WAITING ? "Files wait for you"
+                         : p->state == TX_ASKING  ? "An agent asks for your yes" : "";
+        bool stoppable = p->state == TX_RUNNING || p->state == TX_QUEUED ||
+                         p->state == TX_PAUSED;
+        snprintf(title, sizeof title, "%s %s", op_words(p->op, false), p->title);
+        notify_live_fill(&m, WM_ISLAND_PROGRESS, WM_ISLAND_ONGOING, progress, seconds, title,
+                         body, "transfers", stoppable ? "Stop" : NULL, NULL);
+    } else {
+        /* its end, as a normal timed island in its place */
+        if (!ti[k].island && p->state != TX_FAILED) {
+            ti[k].job = 0;              /* too quick for an island */
+            return;
+        }
+        if (p->state == TX_FINISHED) {
+            snprintf(title, sizeof title, "%s %s", op_words(p->op, true), p->title);
+            notify_live_fill(&m, WM_ISLAND_PROGRESS, 0, 1000, WM_ISLAND_NO_TIME, title, "Done",
+                             "transfers", NULL, NULL);
+        } else {
+            snprintf(title, sizeof title, "%s %s", op_words(p->op, false), p->title);
+            notify_live_fill(&m, WM_ISLAND_MESSAGE, 0, 0, 0, title,
+                             p->state == TX_FAILED
+                                 ? "Failed. Open Transfers to see why."
+                                 : "Stopped. What was done stays.",
+                             "transfers", NULL, NULL);
+        }
+    }
+    int err = notify_live_set(island_event, p->job, &m, NOTIFY_OPEN_TRANSFERS, NULL);
+    if (err == 0)
+        ti[k].island = true;
+    if (!active)
+        ti[k].job = 0;                  /* its island goes by itself */
+}
+
+/* What the person did with a job's island: Stop asks transferk to cancel
+ * it (what is done stays; the job's end then replaces the island). */
+static void island_event(uint64_t job, uint32_t what, uint32_t button)
+{
+    if (what == WM_ISLAND_EV_BUTTON && button == 0)
+        tw.stop_job = job;              /* (the scene's check) */
+    if (what == WM_ISLAND_EV_BUTTON && button == 0 && tk.port >= 0 && tw.asked) {
+        struct tx_job_ref r = {
+            .header = { .type = TX_CANCEL, .version = TX_VERSION, .request = ++tw.next_request },
+            .job = job,
+        };
+        int err = port_send(tk.port, &r, sizeof r, NO_HANDLE, 0);
+        if (err < 0)
+            program_log(LOG_PROBLEM, "desktop: can't ask transferk to stop job %llu: %s",
+                        (unsigned long long)job, error_name(err));
+        else
+            tw.cancel_request = r.header.request;
+    } else if (what == WM_ISLAND_EV_CLOSED || what == WM_ISLAND_EV_ENDED) {
+        int k = island_slot(job, false);
+        if (k >= 0)
+            ti[k].island = false;       /* (a still running job's: ended by pop-ups off) */
+    }
+}
+
+/* transferk went: its jobs' islands go (the new one tells them again). */
+static void islands_forget(void)
+{
+    for (int i = 0; i < TX_JOBS_MAX; i++)
+        if (ti[i].job != 0) {
+            notify_live_clear(island_event, ti[i].job);
+            ti[i].job = 0;
+        }
+}
+
+/* A job's progress from transferk: the panel's list and its island.
+ * True if a job's state changed (the panel is drawn again). */
+static bool progress_told(struct tx_progress *p)
+{
+    if (p->state < TX_QUEUED || p->state > TX_ASKING)
+        return false;                   /* (hostile or newer: not shown) */
+    p->title[sizeof p->title - 1] = '\0';
+    uint8_t was = known_state(p->job);
+    /* A watch turned on tells every job, the ended ones too: one the list
+     * never knew ended long ago - not news, no island, no "done" count
+     * (TX_WATCH_STATES never sent those). */
+    if (was == 0 && !tjobs_active_state(p->state) && island_slot(p->job, false) < 0)
+        return false;
+    tjobs_told(&tw.list, p->job, p->state);    /* (its gen: heard in this seed) */
+    island_show(p);
+    return was != p->state;             /* the panel only on a state change */
+}
+
+void transfers_scene_progress(const struct tx_progress *p)
+{
+    struct tx_progress copy = *p;
+    if (progress_told(&copy))
+        panel_changed();
+}
+
+uint64_t transfers_scene_stopped(void)
+{
+    return tw.stop_job;
+}
+
 void transfers_read(void)
 {
     bool changed = false;
@@ -152,14 +351,18 @@ void transfers_read(void)
         if (h.type == TX_EV_PROGRESS && size == (long)sizeof(struct tx_progress)) {
             struct tx_progress p;
             memcpy(&p, data, sizeof p);
-            if (p.state < TX_QUEUED || p.state > TX_ASKING)
-                continue;               /* (hostile or newer: not shown) */
-            tjobs_told(&tw.list, p.job, p.state);
-            changed = true;
+            changed |= progress_told(&p);
         } else if (h.type == TX_EV_REPLY && size == (long)sizeof(struct tx_reply)) {
             struct tx_reply r;
             memcpy(&r, data, sizeof r);
-            if (r.status < 0 && !tw.refused) {
+            if (r.status < 0 && h.request == tw.cancel_request) {
+                /* Stop refused (an agent's job asking, one that ended
+                 * meanwhile): said in the log; the island shows the
+                 * job's state as it is */
+                r.text[sizeof r.text - 1] = '\0';
+                program_log(LOG_PROBLEM, "desktop: transferk didn't stop the job: %s",
+                            r.text[0] != '\0' ? r.text : error_name(r.status));
+            } else if (r.status < 0 && !tw.refused) {
                 tw.refused = true;
                 program_log(LOG_PROBLEM, "desktop: transferk refused the panel (%s)",
                             error_name(r.status));
@@ -187,6 +390,8 @@ bool transfers_waiting(void)
 void transfers_scene(uint32_t active, bool waiting)
 {
     tjobs_clear(&tw.list);
+    memset(ti, 0, sizeof ti);
+    tw.stop_job = 0;
     for (uint32_t i = 0; i < active && i < TX_JOBS_MAX; i++)
         tjobs_told(&tw.list, 1000 + i, waiting && i == 0 ? TX_WAITING : TX_RUNNING);
     panel_changed();
@@ -231,6 +436,21 @@ static void start_transferk(void)
 }
 
 /* ms until it wants to run again. */
+/* A running job that went quiet (a slow disk sends no new progress)
+ * still gets its island after ISLAND_AFTER_MS. */
+static void quiet_islands(void)
+{
+    for (int i = 0; i < TX_JOBS_MAX; i++)
+        if (ti[i].job != 0 && !ti[i].island && ti[i].last.job == ti[i].job &&
+            desktop.now - ti[i].seen_at >= ISLAND_AFTER_MS)
+            island_show(&ti[i].last);
+}
+
+void transfers_scene_quiet(void)
+{
+    quiet_islands();
+}
+
 uint64_t transfers_tick(void)
 {
     if (tk.missing)
@@ -243,6 +463,7 @@ uint64_t transfers_tick(void)
              * known; again every RESEED_MS while jobs are active, every
              * IDLE_RESEED_MS while none is). */
             watch_transferk();
+            quiet_islands();
             uint64_t every = transfers_active() > 0 ? RESEED_MS : IDLE_RESEED_MS;
             if (tw.asked && desktop.now >= tw.next_seed) {
                 ask_states();

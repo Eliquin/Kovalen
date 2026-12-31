@@ -214,6 +214,12 @@ enum wm_request {
      * "MOVING BY THE BODY"). */
     WM_MOVE_START,      /* 41: move our window with the person's pointer
                            from here (a bare header; window = ours)        */
+    /* Live notification islands (December 2026, K1310 step 2; below, at
+     * "LIVE ISLANDS"). */
+    WM_ISLAND_SET,      /* 42: make or update one of our islands
+                           (struct wm_island_set; hello first)             */
+    WM_ISLAND_CLEAR,    /* 43: take one of our islands away
+                           (struct wm_island_clear)                        */
 };
 
 /*
@@ -302,6 +308,141 @@ struct wm_tray_remove {
     uint32_t id;
 };
 _Static_assert(sizeof(struct wm_tray_set) <= 256, "a tray icon is one port message");
+
+/*
+ * LIVE ISLANDS (K1310 step 2; docs/NOTIFICATIONS.md section 9). WM_NOTIFY
+ * is fire and forget; a program that said hello may instead keep up to
+ * WM_ISLANDS_PER_PROGRAM notifications of its own LIVE, each named by its
+ * own small `id`, and change them in place: a copy's progress, a
+ * reminder with buttons, something that stays until it is over.
+ *
+ *   WM_ISLAND_SET    makes island `id`, or - if the program has one by
+ *                    that id - changes it IN PLACE: the same entry in the
+ *                    bell's list, the same place in the stack, no new
+ *                    slide, no new pop-up (only its end pops up again:
+ *                    below). Updates are shown at most WM_ISLAND_REDRAW_HZ
+ *                    times a second (the newest wins), so a copy loop
+ *                    may send one per block without flooding anything.
+ *   WM_ISLAND_CLEAR  takes it off the screen at once; the bell's list
+ *                    keeps its last state. Clearing an id that has no
+ *                    island is not an error.
+ *
+ * Its kind:
+ *   WM_ISLAND_MESSAGE   a title and a line, like WM_NOTIFY
+ *   WM_ISLAND_PROGRESS  a ring: `progress` per mille (0..1000), or
+ *                       WM_ISLAND_BUSY (no known amount: a turning ring);
+ *                       the line says "64% · 3 min left" from
+ *                       `seconds_left` (WM_ISLAND_NO_TIME: none)
+ *   WM_ISLAND_REMINDER  a title and a line, usually with buttons
+ * `buttons`: up to WM_ISLAND_BUTTONS labels ("" none; the first before
+ * the second). A press on one comes back as WM_EV_ISLAND (what
+ * WM_ISLAND_EV_BUTTON, `button` 0 or 1). Only the person's pointer
+ * presses them (no agent, no other program; K680).
+ *
+ * `flags`:
+ *   WM_ISLAND_ONGOING  stays up until the program clears it or sets it
+ *                      again without this flag (its end: "Done"), not
+ *                      for the person's pop-up time. An ongoing PROGRESS
+ *                      island the person closes with X is only hidden:
+ *                      it is still the program's, its updates go to the
+ *                      bell's list, and its end pops up again.
+ *   WM_ISLAND_URGENT   first in the stack after the privacy island (never
+ *                      before it), and it stays until closed. It does
+ *                      NOT pass Do Not Disturb or "pop-ups off": those
+ *                      are the person's rules, and any program could call
+ *                      itself urgent (a per-app "may break through" switch
+ *                      is PLAN.md K1320).
+ *
+ * WHAT ENDS AN ISLAND (WM_EV_ISLAND says which; then the id is free, and
+ * a new SET is a new notification): X (WM_ISLAND_EV_CLOSED; an ongoing
+ * progress island is HIDDEN instead, above), a button press on a message
+ * or reminder (the press itself says so; a progress island stays, the
+ * program answers with an update: Stop -> "Stopped"), its pop-up time
+ * running out, the bell opened or cleared, pop-ups or Do Not Disturb
+ * keeping a non-ongoing one off the screen (WM_ISLAND_EV_ENDED). All of
+ * a program's islands go when it closes its connection or dies (as its
+ * tray icons do).
+ *
+ * The rules, as for WM_NOTIFY: the sender is named by the subject the
+ * kernel checked, the person's per-app switch (Settings > Notifications)
+ * applies, an agent's program is labelled as an agent's, and double-click
+ * opens the sender. Every field is checked (wm_island_check, the same
+ * code in the library and the desktop): a refused SET changes nothing
+ * and comes back as WM_EV_ISLAND (WM_ISLAND_EV_REFUSED, `error` and the
+ * rule that decided in `rule`, enum wm_island_rule).
+ */
+#define WM_ISLANDS_PER_PROGRAM  4
+#define WM_ISLAND_TITLE_MAX     48
+#define WM_ISLAND_BODY_MAX      96
+#define WM_ISLAND_BUTTONS       2
+#define WM_ISLAND_BUTTON_MAX    20
+#define WM_ISLAND_REDRAW_HZ     4
+#define WM_ISLAND_MESSAGE       1u
+#define WM_ISLAND_PROGRESS      2u
+#define WM_ISLAND_REMINDER      3u
+#define WM_ISLAND_ONGOING       (1u << 0)
+#define WM_ISLAND_URGENT        (1u << 1)
+#define WM_ISLAND_FLAGS_KNOWN   (WM_ISLAND_ONGOING | WM_ISLAND_URGENT)
+#define WM_ISLAND_PER_MILLE     1000u   /* progress: 0 .. this             */
+#define WM_ISLAND_BUSY          0xFFFEu /* progress: an unknown amount     */
+#define WM_ISLAND_NO_PROGRESS   0xFFFFu /* a message or a reminder         */
+#define WM_ISLAND_NO_TIME       0xFFFFFFFFu     /* seconds_left: unknown   */
+#define WM_ISLAND_SECONDS_MAX   (7u * 24u * 3600u)  /* a week              */
+struct wm_island_set {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;                    /* 0 .. WM_ISLANDS_PER_PROGRAM - 1       */
+    uint8_t  kind;                  /* WM_ISLAND_MESSAGE / PROGRESS / REMINDER */
+    uint8_t  flags;                 /* WM_ISLAND_ONGOING | WM_ISLAND_URGENT  */
+    uint16_t progress;              /* PROGRESS: 0..1000 or WM_ISLAND_BUSY;
+                                       else WM_ISLAND_NO_PROGRESS            */
+    uint32_t seconds_left;          /* PROGRESS: 0..WM_ISLAND_SECONDS_MAX or
+                                       WM_ISLAND_NO_TIME; else NO_TIME       */
+    uint32_t reserved;              /* 0                                     */
+    /* Texts: UTF-8, '\0'-ended in the field and zero after it, no control
+     * characters. The title must not be empty. */
+    char     title[WM_ISLAND_TITLE_MAX];
+    char     body[WM_ISLAND_BODY_MAX];
+    char     icon[WM_ICON_MAX];     /* a picture in /res: a-z 0-9 - _ ("" =
+                                       the information icon)               */
+    char     buttons[WM_ISLAND_BUTTONS][WM_ISLAND_BUTTON_MAX];
+};
+_Static_assert(sizeof(struct wm_island_set) <= 256, "an island is one port message");
+struct wm_island_clear {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;
+    uint32_t reserved;              /* 0                                     */
+};
+/* Why a SET was refused (WM_EV_ISLAND's `rule`; wm_island_rule_text says
+ * it in words). */
+enum wm_island_rule {
+    WM_ISLAND_RULE_NONE = 0,
+    WM_ISLAND_RULE_SIZE,            /* not the message's size                */
+    WM_ISLAND_RULE_ID,              /* id past WM_ISLANDS_PER_PROGRAM - 1    */
+    WM_ISLAND_RULE_KIND,            /* not a kind                            */
+    WM_ISLAND_RULE_FLAGS,           /* an unknown flag                       */
+    WM_ISLAND_RULE_PROGRESS,        /* progress out of range, or on a kind
+                                       that has none                       */
+    WM_ISLAND_RULE_TIME,            /* seconds_left out of range, or on a
+                                       kind that has no progress            */
+    WM_ISLAND_RULE_TITLE,           /* empty, unended, not clean UTF-8       */
+    WM_ISLAND_RULE_BODY,            /* unended, not clean UTF-8              */
+    WM_ISLAND_RULE_ICON,            /* not a picture's name                  */
+    WM_ISLAND_RULE_BUTTONS,         /* unended, unclean, or a second without
+                                       a first                              */
+    WM_ISLAND_RULE_RESERVED,        /* a reserved field not 0                */
+    WM_ISLAND_RULE_LIMIT,           /* the desktop holds as many live
+                                       islands as it keeps                  */
+    WM_ISLAND_RULE_SWITCHED_OFF,    /* the person switched this app's
+                                       notifications off                    */
+    WM_ISLAND_RULE_UNNAMED,         /* the sender could not be named         */
+    WM_ISLAND_RULE_LAST = WM_ISLAND_RULE_UNNAMED,
+};
+/* Check a SET as it arrived (`size` bytes): WM_ISLAND_RULE_NONE or the
+ * first rule it breaks. Pure (user/wm/island.c): the library checks
+ * before sending, the desktop again on arrival. */
+uint32_t wm_island_check(const struct wm_island_set *m, size_t size);
+/* The rule in words ("The title is empty or not clean text."). */
+const char *wm_island_rule_text(uint32_t rule);
 
 /* WM_TRAY_MENU: what a RIGHT click on one of our tray icons shows - a
  * menu the desktop draws (the program may have no window then), up to
@@ -878,6 +1019,9 @@ enum wm_event_kind {
     WM_EV_TRANSFER_PORT,    /* 136: answer to WM_TRANSFER_CONNECT (struct
                                wm_ev_transfer_port; attach: transferk's
                                port, SEND only, when status is 0)         */
+    WM_EV_ISLAND,           /* 137: one of our live islands: a button
+                               pressed, closed, ended, or a SET refused
+                               (struct wm_ev_island; K1310 step 2)       */
 };
 
 struct wm_ev_welcome {
@@ -998,6 +1142,28 @@ struct wm_ev_tray {
     struct wm_header header;        /* window = 0                            */
     uint32_t id;                    /* the program's tray id                 */
     uint32_t button;
+};
+
+/* WM_EV_ISLAND (LIVE ISLANDS, above): `what` happened to island `id`.
+ * BUTTON: `button` (0 or 1) was pressed by the person. CLOSED: the
+ * person closed it with X. HIDDEN: an ongoing progress island was taken
+ * off the screen (X, or the bell opened); it is still ours. ENDED: its
+ * time ran out, the bell opened or was cleared, or pop-ups are off; the
+ * id is free. REFUSED: a SET was refused and changed nothing: `error`
+ * (-EINVAL, -ENOSPC, -EPERM, -ESRCH) and `rule` (enum wm_island_rule). */
+#define WM_ISLAND_EV_BUTTON   1u
+#define WM_ISLAND_EV_CLOSED   2u
+#define WM_ISLAND_EV_HIDDEN   3u
+#define WM_ISLAND_EV_ENDED    4u
+#define WM_ISLAND_EV_REFUSED  5u
+struct wm_ev_island {
+    struct wm_header header;        /* window = 0                            */
+    uint32_t id;
+    uint32_t what;                  /* WM_ISLAND_EV_*                        */
+    uint32_t button;                /* BUTTON: 0 .. WM_ISLAND_BUTTONS - 1    */
+    int32_t  error;                 /* REFUSED: a negative errno; else 0     */
+    uint32_t rule;                  /* REFUSED: enum wm_island_rule; else 0  */
+    uint32_t reserved;              /* 0                                     */
 };
 
 /* WM_EV_TRAY_MENU: item `item` (an index into what WM_TRAY_MENU sent)

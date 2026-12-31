@@ -250,6 +250,7 @@ static void client_remove(struct client *c)
         c->backlog_count--;
     }
     tray_client_gone(c);
+    notify_client_gone(c);          /* its live islands (K1310 step 2) */
     dnd_client_gone(c);
     vkeys_client_gone(c);
     magnify_client_gone(c);         /* the lens goes with its program */
@@ -735,6 +736,12 @@ static void on_message(int64_t pid, void *data, size_t size, int handle)
         }
         break;
     }
+    case WM_ISLAND_SET:
+    case WM_ISLAND_CLEAR:
+        /* Live islands (protocol.h, LIVE ISLANDS): checked, named and
+         * refused or kept in notify.c; a refusal comes back on c's port. */
+        notify_island_message(c, data, size);
+        break;
     case WM_TRAY_REMOVE: {
         const struct wm_tray_remove *m = data;
         if (size == sizeof *m)

@@ -8,6 +8,12 @@
  * end, and hostile setting values. Then a few hundred thousand random
  * work areas and sizes: never outside the work area along the stack's
  * cross axis, never two overlapping, always in order away from the edge.
+ * K1310 step 2: the live islands' message check (user/wm/island.c, the
+ * same code in the window library and the desktop) - every field at its
+ * limits and past them, hostile texts (unended, bytes after the end,
+ * controls, overlong and cut UTF-8, surrogates, C1), and a million
+ * random and mutated messages that must never crash it, with every
+ * accepted one meeting each rule; and the progress line's words.
  * Built with -Wall -Wextra -Werror and ASan/UBSan (make islands-host-test).
  */
 #include <stdio.h>
@@ -15,6 +21,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "islands.h"
+#include "wm/protocol.h"
 
 static int failures, checks;
 
@@ -265,6 +272,236 @@ static void check_random(void)
     }
 }
 
+
+/* ------------------------------------------------ live islands (step 2) -- */
+
+static struct wm_island_set good_set(void)
+{
+    struct wm_island_set m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_ISLAND_SET;
+    m.id = 3;
+    m.kind = WM_ISLAND_PROGRESS;
+    m.flags = WM_ISLAND_ONGOING;
+    m.progress = 640;
+    m.seconds_left = 180;
+    strcpy(m.title, "Copying 3 files to STICK");
+    strcpy(m.icon, "transfers");
+    strcpy(m.buttons[0], "Stop");
+    return m;
+}
+
+/* What the check promises of anything it accepts. */
+static bool meets_rules(const struct wm_island_set *m)
+{
+    if (m->id >= WM_ISLANDS_PER_PROGRAM || m->kind < 1 || m->kind > 3 ||
+        (m->flags & ~WM_ISLAND_FLAGS_KNOWN) || m->reserved != 0 || m->header.window != 0)
+        return false;
+    if (m->kind == WM_ISLAND_PROGRESS) {
+        if (m->progress > 1000 && m->progress != WM_ISLAND_BUSY)
+            return false;
+        if (m->seconds_left > WM_ISLAND_SECONDS_MAX && m->seconds_left != WM_ISLAND_NO_TIME)
+            return false;
+    } else if (m->progress != WM_ISLAND_NO_PROGRESS || m->seconds_left != WM_ISLAND_NO_TIME) {
+        return false;
+    }
+    const char *fields[] = { m->title, m->body, m->icon, m->buttons[0], m->buttons[1] };
+    size_t sizes[] = { sizeof m->title, sizeof m->body, sizeof m->icon, sizeof m->buttons[0],
+                       sizeof m->buttons[1] };
+    for (int f = 0; f < 5; f++) {
+        size_t len = strnlen(fields[f], sizes[f]);
+        if (len == sizes[f])
+            return false;
+        for (size_t i = 0; i < len; i++)
+            if ((unsigned char)fields[f][i] < 0x20 || fields[f][i] == 0x7F)
+                return false;
+        for (size_t i = len; i < sizes[f]; i++)
+            if (fields[f][i] != 0)
+                return false;
+    }
+    if (m->title[0] == '\0' || (m->buttons[0][0] == '\0' && m->buttons[1][0] != '\0'))
+        return false;
+    return true;
+}
+
+static void check_island_messages(void)
+{
+    struct wm_island_set m = good_set();
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    CHECK(wm_island_check(&m, sizeof m - 1) == WM_ISLAND_RULE_SIZE);
+    CHECK(wm_island_check(&m, sizeof m + 1) == WM_ISLAND_RULE_SIZE);
+    CHECK(wm_island_check(NULL, sizeof m) == WM_ISLAND_RULE_SIZE);
+    CHECK(sizeof m <= 256);
+    /* the id, kind and flags */
+    m.id = WM_ISLANDS_PER_PROGRAM;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_ID);
+    m = good_set();
+    m.kind = 0;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_KIND);
+    m.kind = 4;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_KIND);
+    m = good_set();
+    m.flags = 4;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_FLAGS);
+    m.flags = WM_ISLAND_ONGOING | WM_ISLAND_URGENT;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    /* progress and time, and how they fit the kind */
+    m = good_set();
+    m.progress = 1000;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    m.progress = 1001;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_PROGRESS);
+    m.progress = WM_ISLAND_BUSY;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    m.progress = WM_ISLAND_NO_PROGRESS;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_PROGRESS);
+    m = good_set();
+    m.seconds_left = WM_ISLAND_SECONDS_MAX;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    m.seconds_left = WM_ISLAND_SECONDS_MAX + 1;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TIME);
+    m.seconds_left = WM_ISLAND_NO_TIME;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    m = good_set();
+    m.kind = WM_ISLAND_REMINDER;            /* progress on a kind without one */
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_PROGRESS);
+    m.progress = WM_ISLAND_NO_PROGRESS;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TIME);
+    m.seconds_left = WM_ISLAND_NO_TIME;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    /* reserved */
+    m = good_set();
+    m.reserved = 1;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_RESERVED);
+    m = good_set();
+    m.header.window = 7;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_RESERVED);
+    /* texts: empty title, unended, bytes after the end, controls */
+    m = good_set();
+    m.title[0] = '\0';
+    memset(m.title, 0, sizeof m.title);
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TITLE);
+    m = good_set();
+    memset(m.title, 'a', sizeof m.title);
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TITLE);
+    m.title[sizeof m.title - 1] = '\0';     /* 47 letters: fits */
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    m = good_set();
+    m.title[30] = 'x';                      /* hidden after the end */
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TITLE);
+    m = good_set();
+    m.title[2] = '\n';
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TITLE);
+    m = good_set();
+    m.title[2] = 0x7F;
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_TITLE);
+    m = good_set();
+    strcpy(m.body, "tab\there");
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_BODY);
+    /* UTF-8: good, overlong, cut, surrogate, past U+10FFFF, C1, a lone
+     * continuation */
+    static const struct { const char *text; bool ok; } utf8[] = {
+        { "Caf\xC3\xA9 \xC2\xB7 \xE2\x80\xA6 \xF0\x9F\x93\x81", true },
+        { "\xC0\xAF", false }, { "\xE0\x80\xAF", false }, { "\xF0\x80\x80\xAF", false },
+        { "\xC3", false }, { "\xE2\x80", false }, { "\xED\xA0\x80", false },
+        { "\xF4\x90\x80\x80", false }, { "\xC2\x85", false }, { "\x80", false },
+        { "\xFF", false }, { "\xF5\x80\x80\x80", false }, { "\xEF\xBF\xBF", true },
+    };
+    for (size_t i = 0; i < sizeof utf8 / sizeof utf8[0]; i++) {
+        m = good_set();
+        memset(m.body, 0, sizeof m.body);
+        strcpy(m.body, utf8[i].text);
+        CHECK((wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE) == utf8[i].ok);
+        if ((wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE) != utf8[i].ok)
+            printf("  the text #%zu\n", i);
+    }
+    /* the icon: a picture's name only */
+    static const char *const bad_icons[] = { "../etc", "a/b", "Info", "a.bmp", "x y", "\xC3\xA9" };
+    for (size_t i = 0; i < sizeof bad_icons / sizeof bad_icons[0]; i++) {
+        m = good_set();
+        memset(m.icon, 0, sizeof m.icon);
+        strcpy(m.icon, bad_icons[i]);
+        CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_ICON);
+    }
+    m = good_set();
+    memset(m.icon, 0, sizeof m.icon);
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);    /* "" = info */
+    /* buttons: the second without a first; unended */
+    m = good_set();
+    memset(m.buttons, 0, sizeof m.buttons);
+    strcpy(m.buttons[1], "Dismiss");
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_BUTTONS);
+    strcpy(m.buttons[0], "Snooze");
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_NONE);
+    memset(m.buttons[1], 'z', sizeof m.buttons[1]);
+    CHECK(wm_island_check(&m, sizeof m) == WM_ISLAND_RULE_BUTTONS);
+    /* every rule has words; an unknown one too */
+    for (uint32_t r = 0; r <= WM_ISLAND_RULE_LAST + 3; r++)
+        CHECK(wm_island_rule_text(r) != NULL && wm_island_rule_text(r)[0] != '\0');
+
+    /* random and mutated messages: never a crash (ASan/UBSan), and
+     * whatever is accepted meets every rule */
+    int accepted = 0;
+    for (int round = 0; round < 1000000; round++) {
+        struct wm_island_set r = good_set();
+        unsigned char *bytes = (unsigned char *)&r;
+        if (round % 8 == 0) {
+            for (size_t i = 0; i < sizeof r; i++)
+                bytes[i] = (unsigned char)next();
+        } else {
+            int flips = 1 + (int)(next() % 4);
+            for (int f = 0; f < flips; f++)
+                bytes[next() % sizeof r] = (unsigned char)next();
+        }
+        size_t size = round % 97 == 0 ? (size_t)(next() % (sizeof r + 1)) : sizeof r;
+        uint32_t rule = wm_island_check(&r, size);
+        CHECK(rule <= WM_ISLAND_RULE_LAST);
+        if (rule == WM_ISLAND_RULE_NONE) {
+            accepted++;
+            CHECK(size == sizeof r && meets_rules(&r));
+        }
+    }
+    CHECK(accepted > 1000);             /* the mutations do reach "fine" */
+
+    /* the progress line */
+    char line[160];
+    island_progress_line(640, 180, "", line, sizeof line);
+    CHECK(strcmp(line, "64% \xC2\xB7 3 min left") == 0);
+    island_progress_line(999, 0xFFFFFFFFu, NULL, line, sizeof line);
+    CHECK(strcmp(line, "99%") == 0);
+    island_progress_line(1000, 0, "", line, sizeof line);
+    CHECK(strcmp(line, "100% \xC2\xB7 0 s left") == 0);
+    island_progress_line(0xFFFE, 40, "to STICK", line, sizeof line);
+    CHECK(strcmp(line, "Working\xE2\x80\xA6 \xC2\xB7 40 s left \xC2\xB7 to STICK") == 0);
+    island_progress_line(5, 61, "", line, sizeof line);
+    CHECK(strcmp(line, "0% \xC2\xB7 2 min left") == 0);
+    island_progress_line(500, 3600, "", line, sizeof line);
+    CHECK(strcmp(line, "50% \xC2\xB7 1 h left") == 0);
+    island_progress_line(500, 3661, "", line, sizeof line);
+    CHECK(strcmp(line, "50% \xC2\xB7 1 h 2 min left") == 0);
+    island_progress_line(500, WM_ISLAND_SECONDS_MAX, "", line, sizeof line);
+    CHECK(strcmp(line, "50% \xC2\xB7 168 h left") == 0);
+    /* cut short: always ended, never half a letter */
+    for (size_t size = 1; size < 40; size++) {
+        char small[40];
+        memset(small, 'Q', sizeof small);
+        island_progress_line(0xFFFE, 40, "\xE2\x80\xA6\xE2\x80\xA6", small, size);
+        size_t len = strnlen(small, size);
+        CHECK(len < size);
+        /* the end is a whole letter: no lead byte without its continuations */
+        size_t i = 0;
+        bool whole = true;
+        while (i < len) {
+            unsigned char c = (unsigned char)small[i];
+            size_t n = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+            if (i + n > len)
+                whole = false;
+            i += n;
+        }
+        CHECK(whole);
+    }
+}
+
 int main(void)
 {
     check_prefs();
@@ -272,6 +509,7 @@ int main(void)
     check_known();
     check_moves();
     check_random();
+    check_island_messages();
     if (failures != 0) {
         printf("islands: %d of %d checks FAILED\n", failures, checks);
         return 1;

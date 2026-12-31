@@ -30,6 +30,7 @@
 #define KOVALEN_ISLANDS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "desktop_prefs.h"
 
@@ -72,5 +73,21 @@ struct island_box island_entry(struct island_box to, enum island_edge edge, int3
  * without motion) or elapsed >= motion: `to`. */
 struct island_box island_moving(struct island_box from, struct island_box to, uint64_t elapsed,
                                 uint32_t motion);
+
+/* A live progress island's line (K1310 step 2): "64% · 3 min left",
+ * "Working… · 40 s left", then " · " and `body` when it has one
+ * (progress per mille 0..1000, or 0xFFFE busy; seconds_left 0xFFFFFFFF
+ * for unknown, else "N s left" under a minute, "N min left" (rounded up)
+ * under an hour, "N h M min left" after). Always '\0'-ended in `size`
+ * (> 0), cut on a whole letter. */
+void island_progress_line(uint16_t progress, uint32_t seconds_left, const char *body, char *out,
+                          size_t size);
+
+/* The ring's sweep for progress per mille: 0..1000 of a full turn
+ * (busy: the turning quarter is the desktop's). */
+static inline uint32_t island_ring_sweep(uint16_t progress)
+{
+    return progress > 1000 ? 1000 : progress;
+}
 
 #endif

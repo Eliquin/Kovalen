@@ -16,6 +16,11 @@
  *   held      the desktop suspended while `notify Held` sends, notify
  *             reaped if it ended meanwhile: still named (it waited for
  *             the desktop's word) - shown 2;
+ *   live      `notify --live --progress 50 --left 30 Live` (K1310 step 2):
+ *             a live progress island, named and counted as shown (3); no
+ *             input to read, so notify waits for its island's end - the
+ *             pop-up time - and ends with 0; `--progress 150` is refused
+ *             by notify itself (2), sending nothing;
  *   switched  with "bin:notify" switched off in /config/notifications.conf
  *   off       (as Settings writes it), the next one is counted dropped.
  *
@@ -113,6 +118,24 @@ static int run_notify(const char *title)
     return run_notify_held(title, NULL);
 }
 
+/* `notify ARGS...` as ktuser: its exit code, or -1 (not started, or not
+ * ended within `ms`). */
+static int run_notify_argv(const char *const *argv, int argc, uint64_t ms)
+{
+    struct cred who = CRED_USER;
+    struct process *p = NULL;
+    if (process_spawn_as("notify", argv, argc, NULL, "/", 0, &who, &p) < 0 || p == NULL)
+        return -1;
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(ms)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, timer_deadline_ms(5000));
+        code = -1;
+    }
+    process_release(p);
+    return code;
+}
+
 static void put_text(const char *path, const char *text)
 {
     struct vfs_file *f;
@@ -191,6 +214,13 @@ KTEST(desktop_names_a_notify_that_ends_at_once_and_keeps_its_switch)
     int held = run_notify_held("Held", desktop);
     bool shown_held = record_becomes("shown", 2, 25000);
 
+    static const char *const live_argv[] = { "notify", "--live", "--progress", "50",
+                                             "--left", "30", "Live" };
+    int live = run_notify_argv(live_argv, 7, 30000);
+    bool shown_live = record_becomes("shown", 3, 25000);
+    static const char *const bad_argv[] = { "notify", "--live", "--progress", "150", "Bad" };
+    int bad = run_notify_argv(bad_argv, 5, 10000);
+
     put_text(SWITCH_FILE, "[apps]\n" NOTIFY_KEY " = false\n");
     int second = run_notify("Blocked");
     bool dropped = record_becomes("dropped", 1, 25000);
@@ -212,6 +242,9 @@ KTEST(desktop_names_a_notify_that_ends_at_once_and_keeps_its_switch)
     KCHECK_EQ(held, 0);
     KCHECK(shown_held);                 /* named while the desktop was held */
     KCHECK_EQ(second, 0);
+    KCHECK_EQ(live, 0);                 /* its island ended by itself */
+    KCHECK(shown_live);
+    KCHECK_EQ(bad, 2);
     KCHECK(dropped);                    /* the switch counts at once */
-    KCHECK_EQ(shown_after, 2);
+    KCHECK_EQ(shown_after, 3);
 }

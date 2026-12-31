@@ -110,6 +110,7 @@ static struct {
     int64_t          desktop_pid;       /* only it may send us events       */
     uint32_t         next_request;
     uint32_t         tray;              /* bit i: tray icon i is shown      */
+    uint32_t         islands;           /* bit i: live island i is ours (K1310) */
     bool             watching;          /* wm_watch_windows(true)           */
     bool             list_lost;         /* window-list events were lost: a
                                            WM_CHANGE_LIST_AGAIN is due      */
@@ -172,7 +173,8 @@ static unsigned choose_open_count(void);
  * a chooser request not yet answered (or a Save not yet finished). */
 static bool in_use(void)
 {
-    return any_window_open() || wm.tray != 0 || wm.watching || choose_open_count() > 0;
+    return any_window_open() || wm.tray != 0 || wm.islands != 0 || wm.watching ||
+           choose_open_count() > 0;
 }
 
 /* The refresh period for a rate in millihertz (0: unknown, 60 Hz). */
@@ -233,6 +235,7 @@ static void push_gone(void)
         return;
     wm.gone = true;
     wm.tray = 0;                        /* the tray went with the desktop */
+    wm.islands = 0;                     /* and the islands */
     struct wm_event e;
     memset(&e, 0, sizeof e);
     e.type = WM_EVENT_GONE;
@@ -826,6 +829,32 @@ static void dispatch(const uint8_t *data, long size, const struct port_message_i
         e.window = NULL;
         e.tray_id = t->id;
         e.button = t->button;
+        push_event(&e);
+        break;
+    }
+    case WM_EV_ISLAND: {
+        /* Only for an island we set (a desktop is trusted, but a stray
+         * event must not name an id we never had); the values in range. */
+        const struct wm_ev_island *t = (const struct wm_ev_island *)data;
+        if (size < (long)sizeof *t || t->id >= WM_ISLANDS_PER_PROGRAM ||
+            t->what < WM_ISLAND_EV_BUTTON || t->what > WM_ISLAND_EV_REFUSED ||
+            (t->what == WM_ISLAND_EV_BUTTON && t->button >= WM_ISLAND_BUTTONS))
+            break;
+        if (!(wm.islands & (1u << t->id)) && t->what != WM_ISLAND_EV_REFUSED)
+            break;
+        e.type = WM_EVENT_ISLAND;
+        e.window = NULL;
+        e.island.id = t->id;
+        e.island.what = t->what;
+        e.island.button = t->what == WM_ISLAND_EV_BUTTON ? t->button : 0;
+        e.island.error = t->what == WM_ISLAND_EV_REFUSED ? t->error : 0;
+        e.island.rule = t->what == WM_ISLAND_EV_REFUSED && t->rule <= WM_ISLAND_RULE_LAST
+                            ? t->rule : 0;
+        /* Its end frees the id: a new set is a new notification. A refused
+         * first set leaves nothing either. */
+        if (t->what == WM_ISLAND_EV_CLOSED || t->what == WM_ISLAND_EV_ENDED ||
+            t->what == WM_ISLAND_EV_REFUSED)
+            wm.islands &= ~(1u << t->id);
         push_event(&e);
         break;
     }
@@ -1605,6 +1634,87 @@ int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
     }
     wm.tray |= 1u << id;
     return 0;
+}
+
+/* Copy `text` into a field of `size` bytes: -E2BIG if it doesn't fit
+ * whole (an island's texts are refused, never cut silently). */
+static int island_text(char *field, size_t size, const char *text)
+{
+    if (text == NULL)
+        text = "";
+    size_t len = strlen(text);
+    if (len >= size)
+        return -E2BIG;
+    memcpy(field, text, len);           /* the rest is zero: memset below */
+    return 0;
+}
+
+int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_island_set *out,
+                    uint32_t *rule)
+{
+    uint32_t dummy;
+    if (rule == NULL)
+        rule = &dummy;
+    *rule = WM_ISLAND_RULE_NONE;
+    if (island == NULL || out == NULL)
+        return -EINVAL;
+    memset(out, 0, sizeof *out);
+    out->header.type = WM_ISLAND_SET;
+    out->id = id;
+    out->kind = island->kind;
+    out->flags = island->flags;
+    /* The library's struct is zero-friendly: a message or reminder has no
+     * progress whatever the field says, and seconds_left 0 is "unknown"
+     * (the wire's values are strict: WM_ISLAND_NO_PROGRESS, _NO_TIME). */
+    bool progress = island->kind == WM_ISLAND_PROGRESS;
+    out->progress = progress ? island->progress : WM_ISLAND_NO_PROGRESS;
+    out->seconds_left = progress && island->seconds_left != 0 ? island->seconds_left
+                                                               : WM_ISLAND_NO_TIME;
+    int err = island_text(out->title, sizeof out->title, island->title);
+    if (err == 0)
+        err = island_text(out->body, sizeof out->body, island->body);
+    if (err == 0)
+        err = island_text(out->icon, sizeof out->icon, island->icon);
+    for (int b = 0; b < WM_ISLAND_BUTTONS && err == 0; b++)
+        err = island_text(out->buttons[b], sizeof out->buttons[b], island->buttons[b]);
+    if (err < 0)
+        return err;
+    *rule = wm_island_check(out, sizeof *out);
+    return *rule == WM_ISLAND_RULE_NONE ? 0 : -EINVAL;
+}
+
+int wm_island_set(uint32_t id, const struct wm_island *island)
+{
+    struct wm_island_set m;
+    int err = wm_island_build(id, island, &m, NULL);
+    if (err < 0)
+        return err;
+    err = connect_only();
+    if (err < 0)
+        return err;
+    err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    if (err < 0) {
+        disconnect_if_unused();
+        return err;
+    }
+    wm.islands |= 1u << id;
+    return 0;
+}
+
+int wm_island_clear(uint32_t id)
+{
+    if (id >= WM_ISLANDS_PER_PROGRAM)
+        return -EINVAL;
+    if (wm.mode != ON_DESKTOP || !(wm.islands & (1u << id)))
+        return 0;
+    struct wm_island_clear m;
+    memset(&m, 0, sizeof m);
+    m.header.type = WM_ISLAND_CLEAR;
+    m.id = id;
+    int err = port_send(wm.server, &m, sizeof m, NO_HANDLE, 0);
+    wm.islands &= ~(1u << id);
+    disconnect_if_unused();
+    return err;
 }
 
 int wm_tray_remove(uint32_t id)

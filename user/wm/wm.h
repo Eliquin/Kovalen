@@ -111,6 +111,18 @@ enum wm_event_type {
                                why not (magnifier; window 0)            */
     WM_EVENT_SNIP,          /* Snip only: the person's snip, or why none
                                (snip; window 0)                         */
+    WM_EVENT_ISLAND,        /* one of our live islands: a button pressed,
+                               closed, hidden, ended or refused (island;
+                               window NULL; K1310 step 2)               */
+};
+
+/* WM_EVENT_ISLAND (protocol.h, LIVE ISLANDS): checked by the library. */
+struct wm_island_event {
+    uint32_t id;                    /* 0 .. WM_ISLANDS_PER_PROGRAM - 1      */
+    uint32_t what;                  /* WM_ISLAND_EV_*                       */
+    uint32_t button;                /* BUTTON: 0 or 1                       */
+    int32_t  error;                 /* REFUSED: a negative errno            */
+    uint32_t rule;                  /* REFUSED: enum wm_island_rule         */
 };
 
 /* WM_EVENT_SNIP (protocol.h, SNIP): checked and '\0'-ended by the
@@ -220,6 +232,7 @@ struct wm_event {
     struct wm_keys_info keys;           /* KEY_TARGET                        */
     struct wm_magnifier_info magnifier; /* MAGNIFIER                         */
     struct wm_snip_info snip;           /* SNIP                              */
+    struct wm_island_event island;      /* ISLAND                            */
 };
 
 /*
@@ -330,6 +343,48 @@ void wm_set_secure(bool on);
  * them with wm_wait_event. -ENOENT: there is no desktop (no tray).
  */
 int wm_tray_set(uint32_t id, const char *icon, const char *tooltip);
+
+/*
+ * LIVE ISLANDS (protocol.h has the rules; docs/NOTIFICATIONS.md 9): a
+ * notification the program keeps and changes in place - a copy's
+ * progress, a reminder with buttons. `id` is the program's own number
+ * (0 .. WM_ISLANDS_PER_PROGRAM - 1); setting it again updates the same
+ * island (no new pop-up, the same place; shown at most
+ * WM_ISLAND_REDRAW_HZ times a second). Button presses, X and its end come
+ * back as WM_EVENT_ISLAND (window NULL); after CLOSED or ENDED the id is
+ * free. A program with islands stays connected, like one with tray icons.
+ *
+ *   struct wm_island i = { .kind = WM_ISLAND_PROGRESS, .flags = WM_ISLAND_ONGOING,
+ *                          .progress = 640, .seconds_left = 180,
+ *                          .title = "Copying 3 files", .icon = "transfers",
+ *                          .buttons = { "Stop" } };
+ *   wm_island_set(0, &i);
+ *
+ * Texts are refused, never cut: -E2BIG for one longer than its field
+ * (WM_ISLAND_TITLE_MAX ... less the '\0'), -EINVAL for anything
+ * wm_island_check refuses (wm_island_build says which rule), -ENOENT
+ * without a desktop. NULL texts are "". The desktop may still refuse
+ * (its limit, the person's per-app switch): WM_EVENT_ISLAND, REFUSED.
+ * wm_island_clear: off the screen now (the bell's list keeps it); 0 for
+ * an id we have no island under.
+ */
+struct wm_island {
+    uint8_t     kind;               /* WM_ISLAND_MESSAGE / PROGRESS / REMINDER */
+    uint8_t     flags;              /* WM_ISLAND_ONGOING | WM_ISLAND_URGENT */
+    uint16_t    progress;           /* PROGRESS: 0..1000 or WM_ISLAND_BUSY;
+                                       ignored for the other kinds          */
+    uint32_t    seconds_left;       /* PROGRESS: 1..WM_ISLAND_SECONDS_MAX;
+                                       0 = unknown (none shown)             */
+    const char *title, *body, *icon;
+    const char *buttons[WM_ISLAND_BUTTONS];
+};
+int wm_island_set(uint32_t id, const struct wm_island *island);
+int wm_island_clear(uint32_t id);
+/* The message wm_island_set would send, checked: 0, -E2BIG, -EINVAL with
+ * *rule (may be NULL) the rule broken. For tools (`notify`) that want to
+ * say exactly what is wrong before connecting. */
+int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_island_set *out,
+                    uint32_t *rule);
 int wm_tray_remove(uint32_t id);
 /* The icon's right-click menu, drawn by the desktop (protocol.h,
  * WM_TRAY_MENU): up to WM_TRAY_MENU_ITEMS items; the one chosen comes

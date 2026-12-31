@@ -1035,6 +1035,15 @@ void switcher_check(void);
 /* The calendar shows seconds, and checks reminders once a minute: its
  * part of a tick (calendar.c). */
 uint64_t calendar_tick(uint64_t next);
+/* K1310 step 2: reminders as live islands (Snooze 10 min, Dismiss). How
+ * many occurrences are snoozed; the shell scene's made-up reminder (`e`
+ * the only event, shown as of `now`), its snoozes looked at as of `now`,
+ * and everything put back. */
+struct cal_event;
+int  calendar_snoozed(void);
+void calendar_scene_remind(struct cal_event *e, int64_t day, int64_t now);
+void calendar_scene_snoozes(int64_t now);
+void calendar_scene_end(void);
 
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */
@@ -1143,6 +1152,42 @@ enum notify_open { NOTIFY_OPEN_NONE, NOTIFY_OPEN_SENDER, NOTIFY_OPEN_TRANSFERS,
 #define NOTIFY_COMMAND_MAX 64
 void notify_open(const char *title, const char *body, const char *icon, enum notify_open open,
                  const char *command);
+/*
+ * LIVE ISLANDS (K1310 step 2; protocol.h "LIVE ISLANDS"): a notification
+ * kept and changed in place - a program's (WM_ISLAND_SET from a client)
+ * or the desktop's own (Transfers' progress, Calendar's reminders). The
+ * desktop's own are named by their handler and an id of the handler's
+ * choosing; what happens to them (a button pressed, X, the end) comes
+ * back to the handler as WM_ISLAND_EV_* (button: 0 or 1 for BUTTON).
+ */
+typedef void (*notify_live_fn)(uint64_t id, uint32_t what, uint32_t button);
+/* The desktop's own: m as a program would send it (wm_island_check'ed:
+ * a bad one is a bug, logged and refused). 0, or -EINVAL / -ENOSPC. */
+int  notify_live_set(notify_live_fn owner, uint64_t id, const struct wm_island_set *m,
+                     enum notify_open open, const char *command);
+void notify_live_clear(notify_live_fn owner, uint64_t id);
+/* Fill a SET for the desktop's own: texts cut on a whole letter, control
+ * characters made spaces (job titles come from files' names). */
+void notify_live_fill(struct wm_island_set *m, uint8_t kind, uint8_t flags, uint16_t progress,
+                      uint32_t seconds_left, const char *title, const char *body,
+                      const char *icon, const char *button0, const char *button1);
+/* A program's WM_ISLAND_SET / WM_ISLAND_CLEAR (main.c, connected clients
+ * only), and its islands going with it (client_remove). */
+void notify_island_message(struct client *c, const void *data, size_t size);
+void notify_client_gone(struct client *c);
+/* The scene's: a program's SET as from client c named `subject` (sent
+ * by agent `agent_name`, NULL none); with a hook, events go to it instead
+ * of a port, and the per-app rules read `switches` (NULL: all allowed;
+ * the scene's to close) with the record kept in memory only. */
+void notify_scene_island(struct client *c, const char *subject, const char *agent_name,
+                         const void *data, size_t size);
+void notify_scene_events(void (*hook)(const struct wm_ev_island *e), struct settings *switches);
+/* How many live updates were drawn (applied) so far: the rate limit's
+ * check. */
+uint64_t notify_live_applied(void);
+/* The shell scene's: the island titled `title` (button < 0) or its
+ * button's pill, as drawn now; empty when there is none. */
+struct gfx_rect notify_scene_island_rect(const char *title, int button);
 /* [notifications] changed (the main loop's settings look): pop-ups on or
  * off, the position and the distance are followed at once. */
 void notify_settings_changed(void);
@@ -1337,6 +1382,13 @@ void magnify_state(struct magnify_state *out);
 bool     transfers_message(int64_t pid, const void *data, size_t size, int handle);
 bool     transfers_show_allowed(uint32_t sender_agent, const void *data, size_t size);
 uint64_t transfers_tick(void);
+/* K1310 step 2, the shell scene's: a job's progress as if transferk had
+ * sent it (the panel's list and the job's island), and the last job the
+ * person pressed Stop on (0: none). */
+struct tx_progress;
+void     transfers_scene_progress(const struct tx_progress *p);
+uint64_t transfers_scene_stopped(void);
+void     transfers_scene_quiet(void);       /* the 1 s look at quiet jobs */
 void     transfers_stop(void);
 /* The panel's Transfers item (TR3): the port transferk's events come to
  * (-1 none; the main loop waits on it and calls transfers_read when it is

@@ -1499,13 +1499,16 @@ host-tests: desk-icons-host-test
 # The notification islands' places and moves (user/lib/islands.c, K1310)
 # and the pop-up settings in desktop_prefs.h: every position with the
 # panel at each edge, the distance, the stack, the slide, random areas.
+# K1310 step 2: also the live islands' message check (user/wm/island.c),
+# with a million random and mutated messages, and the progress line.
 build/host/islands_test: tests/host/islands_test.c user/lib/islands.c user/include/islands.h \
-                         user/include/desktop_prefs.h GNUmakefile
+                         user/include/desktop_prefs.h user/wm/island.c user/wm/protocol.h \
+                         GNUmakefile
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@ (host)"
-	@gcc -std=gnu11 -O1 -g -Iuser/include -Isrc -Wall -Wextra -Werror \
+	@gcc -std=gnu11 -O1 -g -Iuser/include -Iuser -Isrc -Wall -Wextra -Werror \
 	    -fsanitize=address,undefined -fno-sanitize-recover=all \
-	    tests/host/islands_test.c user/lib/islands.c -o $@
+	    tests/host/islands_test.c user/lib/islands.c user/wm/island.c -o $@
 .PHONY: islands-host-test
 islands-host-test: build/host/islands_test
 	@printf '==> host check: '; build/host/islands_test
