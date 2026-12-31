@@ -663,6 +663,7 @@ int sock_create(uint32_t type, struct sock **out)
     struct sock *s = sock_alloc(type, me.uid, true);
     if (s == NULL)
         return -ENOBUFS;
+    s->agent = me.agent;                /* K1071: its listener's SYNs */
     *out = s;
     return 0;
 }
@@ -822,6 +823,29 @@ static bool incoming_allowed(struct sock *s, uint32_t agent, uint32_t peer, uint
     return false;
 }
 
+/* K1071: inet_lock held, a SYN or a returning SYN cookie to listener `l`:
+ * may it start a connection? Yes unless `l` was made by an agent's program
+ * and that agent's grants don't cover the peer; then it is counted, and
+ * (the 1st, 2nd, 4th... time) noted for the next accept to record, with
+ * the listener's waiters woken for it. */
+bool sock_listener_admits(struct sock *l, uint8_t adapter, uint32_t peer, uint16_t peer_port)
+{
+    if (l->agent == 0 ||
+        agent_net_incoming_ok(l->agent, adapter, NET_FW_PROTO_TCP, peer, peer_port,
+                              l->local_port))
+        return true;
+    if (l->agent_refused < UINT32_MAX)
+        l->agent_refused++;
+    if ((l->agent_refused & (l->agent_refused - 1)) == 0) {      /* a power of two */
+        l->syn_note.due = true;
+        l->syn_note.peer = peer;
+        l->syn_note.peer_port = peer_port;
+        l->syn_note.count = l->agent_refused;
+        wait_queue_wake_all(&l->waiters);
+    }
+    return false;
+}
+
 /* The record of a refusal incoming_allowed asked for (no lock held). */
 struct incoming_note {
     bool     due;
@@ -863,6 +887,17 @@ int sock_accept(struct sock *s, struct sock **out)
         if (c->state != SOCKET_STATE_LISTEN) {
             err = -EINVAL;
             break;
+        }
+        /* A SYN the listener's agent refused (K1071): recorded here, in
+         * an agent's thread, as the accept's own refusals are. */
+        if (s->syn_note.due && s->agent != 0) {
+            struct incoming_note syn = { true, s->syn_note.peer, s->syn_note.count,
+                                         s->syn_note.peer_port, s->local_port };
+            s->syn_note.due = false;
+            spin_unlock_irqrestore(&inet_lock, flags);
+            incoming_note_record(s, s->agent, &syn);
+            flags = spin_lock_irqsave(&inet_lock);
+            continue;
         }
         struct list_node *node = list_pop_front(&c->ready);
         if (node != NULL) {
@@ -1614,19 +1649,14 @@ static int64_t sys_send(struct sock *s, uint64_t data, uint64_t size, uint32_t a
     return done > 0 ? (int64_t)done : result;
 }
 
-/* Can the program's buffer really be written? Each page is read and its
- * byte written back unchanged - so data taken from the socket is not
- * then lost for a bad pointer (a read-only or unmapped page). */
+/* Can the program's buffer really be written? Checked before data is
+ * taken from the socket, so it is not then lost for a bad pointer (a
+ * read-only or unmapped page). Each page gets an atomic write that changes
+ * nothing (K1071: it read each byte and wrote it back, which undid a write
+ * another thread of the program made in between). */
 static bool buffer_writable(uint64_t buffer, size_t size)
 {
-    for (uint64_t at = buffer; size > 0 && at < buffer + size;
-         at = (at & ~(uint64_t)(PAGE_SIZE - 1)) + PAGE_SIZE) {
-        uint8_t byte;
-        if (copy_from_user(&byte, (const void *)at, 1) < 0 ||
-            copy_to_user((void *)at, &byte, 1) < 0)
-            return false;
-    }
-    return true;
+    return user_fault_in_writable((void *)buffer, size) == 0;
 }
 
 static int64_t sys_recv(struct sock *s, uint64_t buffer, uint64_t size, uint64_t from)

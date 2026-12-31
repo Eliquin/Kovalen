@@ -49,7 +49,11 @@ struct cpu_info {
     char     brand[49];           /* marketing name, spaces trimmed; or ""    */
     uint32_t family, model, stepping;
     uint32_t features;            /* enum cpu_feature bits                    */
-    uint32_t logical_processors;  /* as reported by CPUID (1 if unknown)      */
+    /* CPUID leaf 1 EBX[23:16] (1 if HTT is clear): the APIC ids a package
+     * RESERVES, rounded up to a power of two - 16 on the Legion's 12-thread
+     * i7-10750H. Not a processor count (K1076): the count is the CPUs that
+     * started, boot_log_processors and smp_topology_count. */
+    uint32_t apic_ids_per_package;
     uint32_t physical_address_bits;  /* how much RAM it can address        */
     uint32_t virtual_address_bits;
     bool     hypervisor;          /* running inside a virtual machine         */

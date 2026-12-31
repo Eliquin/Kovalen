@@ -101,8 +101,18 @@ int  iommu_map(const struct pci_device *dev, uint64_t iova, phys_addr_t phys, si
 
 /* Take the mapping away and wait until the IOMMU has forgotten it (IOTLB
  * flushed), so the memory can be reused. 0, or -EINVAL if it was not
- * mapped. */
+ * mapped. IOMMU_UNMAP_UNCONFIRMED (K1070): taken out of the tables, but
+ * the unit has failed (or failed this flush), so it may still hold the old
+ * translation - the memory must NEVER be reused (dma.c keeps it out of
+ * circulation for the rest of the boot). */
+#define IOMMU_UNMAP_UNCONFIRMED 1
 int  iommu_unmap(const struct pci_device *dev, uint64_t iova, size_t pages);
+/* Tests only (K1070): iommu_unmap for `dev` behaves as on a unit that has
+ * failed - without failing the real unit, which carries the test machine's
+ * disks (NULL ends it). iommu_test_mapped: does `dev`'s domain still map
+ * `iova` (its tables, as the unit walks them)? */
+void iommu_test_unmap_unit_failed(const struct pci_device *dev);
+bool iommu_test_mapped(const struct pci_device *dev, uint64_t iova);
 
 /*
  * STOPPED DEVICES (G6). The IOMMU stops a device's DMA for the rest of the
@@ -168,6 +178,15 @@ bool iommu_test_fail_lockdown_disarm(void);
  * (as iommu_test_fail_closed does) rather than every device on the unit.
  * NULL cancels. */
 void iommu_test_fail_next_remap_flush(const struct pci_device *scope);
+/* Tests only (K1080): the unit of `dev` stands in for the one the DMAR
+ * names for the HPET, with HPET source id `source`, so a test can drive
+ * iommu_ir_map_hpet_nmi (QEMU's table names no HPET). NULL ends it and
+ * empties the entry made meanwhile. iommu_test_hpet_entry: the HPET's
+ * current entry (false: none). */
+void iommu_test_hpet_unit(const struct pci_device *dev, uint16_t source);
+bool iommu_test_hpet_entry(uint16_t *index);
+/* Remapping-entry flushes asked for since boot (K1080's test). */
+uint64_t iommu_test_remap_flushes(void);
 int  iommu_test_passthrough(const struct pci_device *dev);
 
 /* One refused DMA access or interrupt, as the IOMMU recorded it. */

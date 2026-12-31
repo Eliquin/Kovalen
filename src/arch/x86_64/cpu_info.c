@@ -66,7 +66,7 @@ void cpu_info_collect(void)
     put_register(info.vendor + 8, c);
     info.vendor[12] = '\0';
 
-    info.logical_processors = 1;
+    info.apic_ids_per_package = 1;
     if (max_basic >= 1) {
         cpuid(1, &a, &b, &c, &d);
         /* The displayed family/model add the "extended" fields for the
@@ -76,8 +76,8 @@ void cpu_info_collect(void)
         info.model = (base_family == 0x6 || base_family == 0xF)
                      ? base_model | (((a >> 16) & 0xF) << 4) : base_model;
         info.stepping = a & 0xF;
-        if ((d & (1u << 28)) && ((b >> 16) & 0xFF) > 0)   /* HTT: count valid */
-            info.logical_processors = (b >> 16) & 0xFF;
+        if ((d & (1u << 28)) && ((b >> 16) & 0xFF) > 0)   /* HTT: field valid */
+            info.apic_ids_per_package = (b >> 16) & 0xFF;
         if (d & (1u << 4))  info.features |= CPU_FEATURE_TSC;
         if (d & (1u << 9))  info.features |= CPU_FEATURE_APIC;
         if (d & (1u << 26)) info.features |= CPU_FEATURE_SSE2;

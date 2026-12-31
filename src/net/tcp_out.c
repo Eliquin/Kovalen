@@ -121,7 +121,7 @@ int tcp_secrets_prepare(void)
     /* May sleep: the caller holds no lock. */
     int err = secure_bytes(key, sizeof key, TCP_RANDOM_WAIT_MS);
     if (err < 0) {
-        __atomic_fetch_add(&tcp_stats.random_not_ready, 1, __ATOMIC_RELAXED);
+        tcp_stats.random_not_ready++;
         return -EAGAIN;
     }
     uint64_t flags = spin_lock_irqsave(&inet_lock);
@@ -619,7 +619,7 @@ void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, s
     if (flags & TCP_RST)
         return;
     if (!reset_allowed(source)) {
-        __atomic_fetch_add(&tcp_stats.resets_limited, 1, __ATOMIC_RELAXED);
+        tcp_stats.resets_limited++;
         return;
     }
     size_t header = (size_t)(tcp[12] >> 4) * 4;
@@ -639,7 +639,7 @@ void tcp_send_reset(uint32_t source, uint32_t destination, const uint8_t *tcp, s
     r[12] = 5 << 4;
     put_be16(r + 16, inet_checksum(destination, source, IP_PROTO_TCP, r, sizeof r));
     ip_send(destination, source, IP_PROTO_TCP, r, sizeof r);
-    __atomic_fetch_add(&tcp_stats.resets_out, 1, __ATOMIC_RELAXED);
+    tcp_stats.resets_out++;
 }
 
 /* RST for one of our connections (aborting it). */

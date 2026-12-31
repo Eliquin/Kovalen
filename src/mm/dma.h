@@ -101,6 +101,11 @@ struct dma_stats {
     size_t   mappings;          /* dma_map_phys mappings in place         */
     uint64_t mapped_pages;
     uint64_t failures;          /* allocations or mappings refused        */
+    /* Pages of freed buffers kept out of circulation for the rest of the
+     * boot: their IOMMU unit failed, so it may still translate to them
+     * (K1070; iommu_unmap's IOMMU_UNMAP_UNCONFIRMED). */
+    uint64_t kept_pages;
+    uint64_t unconfirmed_unmaps;    /* dma_unmap_phys whose unit failed  */
 };
 void dma_get_stats(struct dma_stats *out);
 

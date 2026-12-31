@@ -727,9 +727,23 @@ static void stop_hook(const struct pci_device *dev, enum iommu_stop_reason why, 
 {
     (void)dev;
     (void)context;
-    stop_calls++;
+    __atomic_add_fetch(&stop_calls, 1, __ATOMIC_RELEASE);
     stop_why = why;
     stop_hook_frame = (uintptr_t)__builtin_frame_address(0);
+}
+
+/* Tell the stopped drivers, and wait (up to 1 s) until the hook was called
+ * `calls` times in all: the IOMMU's fault thread may be telling them at
+ * the same moment, on another processor, and then iommu_poll_faults finds
+ * nothing left to do and returns before the hook ran (seen with
+ * TEST_SMP=4 and the IOMMU, 31 December 2026). */
+static uint32_t stop_calls_reach(uint32_t calls)
+{
+    iommu_poll_faults();
+    uint64_t end = timer_uptime_ms() + 1000;
+    while (__atomic_load_n(&stop_calls, __ATOMIC_ACQUIRE) < calls && timer_uptime_ms() < end)
+        thread_sleep_ms(1);
+    return __atomic_load_n(&stop_calls, __ATOMIC_ACQUIRE);
 }
 
 /* K1070: how far below `from` (a caller's frame) the stop hook ran. The
@@ -997,8 +1011,7 @@ KTEST(iommu_a_remapping_flush_that_fails_retires_the_entry)
     KCHECK_EQ(low, 0);
     KCHECK_EQ(high, 0);
     KCHECK(iommu_device_stopped(edu));
-    iommu_poll_faults();                        /* the driver is told outside the lock */
-    KCHECK_EQ(stop_calls, 1);
+    KCHECK_EQ(stop_calls_reach(1), 1);          /* the driver is told outside the lock */
     KCHECK_EQ(stop_why, IOMMU_STOP_UNIT_FAILED);
     KCHECK_EQ(iommu_test_release(edu), 0);
 
@@ -1013,8 +1026,7 @@ KTEST(iommu_a_remapping_flush_that_fails_retires_the_entry)
     KCHECK(iommu_ir_entry(edu, second, &low, &high));
     KCHECK_EQ(low, 0);
     KCHECK(iommu_device_stopped(edu));
-    iommu_poll_faults();
-    KCHECK_EQ(stop_calls, 2);
+    KCHECK_EQ(stop_calls_reach(2), 2);
     KCHECK_EQ(iommu_test_release(edu), 0);
     uint16_t third = 0;
     KCHECK_EQ(iommu_ir_map(edu, 0x41, 0, &third), 1);
@@ -1025,4 +1037,155 @@ KTEST(iommu_a_remapping_flush_that_fails_retires_the_entry)
     iommu_test_release(edu);                    /* (-EINVAL if it was not stopped) */
     iommu_on_stop(edu, NULL, NULL);
     pci_write16(edu, 0x04, command | 0x0400);   /* as it was, INTx kept off (K66) */
+}
+
+/*
+ * K1080: replacing the HPET NMI watchdog's remapping entry empties the old
+ * entry and has the unit forget it before giving it back - as
+ * iommu_ir_unmap does. Before the fix the old entry was given back to the
+ * allocator still present in the table and still cached, never flushed:
+ * here a lower entry is free, so the replacement lands there and the old
+ * one would stay present (and could be handed out with the stale copy
+ * still in the unit). And when the old entry's flush is not confirmed,
+ * it is retired, never handed out again. QEMU's DMAR names no HPET, so
+ * edu's unit stands in for the HPET's (iommu_test_hpet_unit).
+ */
+KTEST(iommu_hpet_entry_replacement_flushes_the_old_entry_first)
+{
+    const struct pci_device *edu = NULL;
+    for (size_t i = 0; i < pci_device_count() && edu == NULL; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->vendor_id == EDU_VENDOR && d->device_id == EDU_DEVICE)
+            edu = d;
+    }
+    if (edu == NULL || !iommu_active())
+        return;
+    if (iommu_ir_state(edu) != IOMMU_IR_ON) {
+        klog_info("iommu test: remapping is not on for edu's unit; skipped");
+        return;
+    }
+    uint16_t command = pci_read16(edu, 0x04);
+    iommu_test_hpet_unit(edu, 0x00F0);          /* a made-up HPET source id */
+
+    /* A lower entry taken, then the HPET's above it; the lower one freed. */
+    uint16_t low_entry = 0, first = 0, index = 0;
+    KCHECK_EQ(iommu_ir_map(edu, 0x41, 0, &low_entry), 1);
+    KCHECK_EQ(iommu_ir_map_hpet_nmi(0, &first), 1);
+    KCHECK(first > low_entry);
+    KCHECK(iommu_test_hpet_entry(&index));
+    KCHECK_EQ(index, first);
+    uint64_t lo = 0, hi = 0;
+    KCHECK(iommu_ir_entry(edu, first, &lo, &hi));
+    KCHECK(lo & 1);                             /* present */
+    iommu_ir_unmap(edu, low_entry);
+
+    /* 1. The replacement: a new entry (the lower, free one), and the old
+     * one empty in the table. */
+    uint16_t second = 0;
+    uint64_t flushes = iommu_test_remap_flushes();
+    KCHECK_EQ(iommu_ir_map_hpet_nmi(0, &second), 1);
+    KCHECK(second != first);
+    /* Two flushes: the old entry's (emptied) before it was freed, and the
+     * new one's (made). Before K1080 only the new one's. */
+    KCHECK_EQ(iommu_test_remap_flushes() - flushes, 2u);
+    KCHECK(iommu_ir_entry(edu, first, &lo, &hi));
+    KCHECK_EQ(lo, 0);
+    KCHECK_EQ(hi, 0);
+    KCHECK(iommu_ir_entry(edu, second, &lo, &hi));
+    KCHECK(lo & 1);
+    /* ... and the old one handed out again only after its flush. */
+    uint16_t reuse = 0;
+    KCHECK_EQ(iommu_ir_map(edu, 0x42, 0, &reuse), 1);
+    KCHECK_EQ(reuse, first);
+    iommu_ir_unmap(edu, reuse);
+
+    /* 2. The old entry's flush unconfirmed: the replacement fails, the
+     * old entry is empty and retired (never handed out again), the
+     * HPET holds no entry. */
+    iommu_test_fail_next_remap_flush(edu);
+    uint16_t third = 0xFFFF;
+    KCHECK_EQ(iommu_ir_map_hpet_nmi(0, &third), -EIO);
+    KCHECK_EQ(third, 0xFFFF);
+    KCHECK(!iommu_test_hpet_entry(&index));
+    KCHECK(iommu_ir_entry(edu, second, &lo, &hi));
+    KCHECK_EQ(lo, 0);
+    KCHECK(iommu_device_stopped(edu));
+    iommu_poll_faults();
+    KCHECK_EQ(iommu_test_release(edu), 0);
+    uint16_t after = 0;
+    KCHECK_EQ(iommu_ir_map(edu, 0x43, 0, &after), 1);
+    KCHECK(after != second);
+    iommu_ir_unmap(edu, after);
+
+    iommu_test_fail_next_remap_flush(NULL);
+    iommu_test_hpet_unit(NULL, 0);
+    iommu_test_release(edu);                    /* (-EINVAL if it was not stopped) */
+    pci_write16(edu, 0x04, command | 0x0400);   /* as it was, INTx kept off (K66) */
+}
+
+/*
+ * K1070 (audit 10, platform 8): an unmap on a failed IOMMU unit used to do
+ * nothing and say 0 - dma.c then zeroed the buffer and gave its pages back
+ * to the page allocator while the device's tables still named them. Now
+ * the tables are cleared all the same, and the pages of a freed buffer are
+ * kept out of circulation for good (no invalidation can be confirmed); a
+ * mapping of someone else's pages is cleared and said. The unit's failure
+ * is pretended for edu alone (the real unit carries the test disks).
+ */
+KTEST(iommu_unmap_on_a_failed_unit_clears_the_tables_and_keeps_the_pages)
+{
+    const struct pci_device *edu = NULL;
+    for (size_t i = 0; i < pci_device_count() && edu == NULL; i++) {
+        const struct pci_device *d = pci_device_at(i);
+        if (d->vendor_id == EDU_VENDOR && d->device_id == EDU_DEVICE)
+            edu = d;
+    }
+    if (edu == NULL || !iommu_active())
+        return;
+    uint16_t command = pci_read16(edu, 0x04);
+    dma_addr_t address;
+    uint8_t *buffer = dma_alloc_coherent(edu, PAGE_SIZE, 0, &address);
+    KCHECK(buffer != NULL);
+    if (buffer == NULL)
+        return;
+    KCHECK(iommu_test_mapped(edu, address));
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+
+    iommu_test_unmap_unit_failed(edu);
+    dma_free_coherent(buffer, PAGE_SIZE);
+    dma_get_stats(&after);
+    KCHECK(!iommu_test_mapped(edu, address));           /* out of the tables */
+    KCHECK_EQ(after.buffers, before.buffers - 1);
+    KCHECK_EQ(after.kept_pages, before.kept_pages + 1);  /* never reused */
+
+    /* A mapping of the caller's page: out of the tables, and said. */
+    phys_addr_t page = pmm_alloc_page();
+    KCHECK(page != PHYS_NULL);
+    if (page != PHYS_NULL) {
+        dma_addr_t mapped;
+        KCHECK_EQ(dma_map_phys(edu, page, PAGE_SIZE, DMA_FROM_DEVICE, &mapped), 0);
+        KCHECK(iommu_test_mapped(edu, mapped));
+        dma_unmap_phys(edu, mapped, PAGE_SIZE);
+        KCHECK(!iommu_test_mapped(edu, mapped));
+        struct dma_stats later;
+        dma_get_stats(&later);
+        KCHECK_EQ(later.unconfirmed_unmaps, after.unconfirmed_unmaps + 1);
+        /* (The test's own page: the device is not reaching it - it was
+         * never started - so it may go back.) */
+        pmm_free_page(page);
+    }
+    iommu_test_unmap_unit_failed(NULL);
+
+    /* A working unit: freed as before. */
+    buffer = dma_alloc_coherent(edu, PAGE_SIZE, 0, &address);
+    KCHECK(buffer != NULL);
+    if (buffer != NULL) {
+        dma_get_stats(&before);
+        dma_free_coherent(buffer, PAGE_SIZE);
+        dma_get_stats(&after);
+        KCHECK_EQ(after.kept_pages, before.kept_pages);
+        KCHECK(!iommu_test_mapped(edu, address));
+    }
+    pci_write16(edu, 0x04, command | 0x0400);
 }

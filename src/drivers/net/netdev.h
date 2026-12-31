@@ -206,6 +206,14 @@ bool netdev_tx_hung(struct netdev_tx_watch *w, bool pending, bool link_up, uint6
 
 /* For everyone: send a frame (counts it), and look at the adapters. */
 int  netdev_transmit(struct netdev *dev, const void *frame, size_t length);
+/* The same, waiting while the card's send ring is full (-EAGAIN) - at
+ * most `timeout_ms` in all, then -ETIMEDOUT: a card that stopped sending
+ * (hung, being restarted, given up) never holds its caller for ever
+ * (K1070: the network benchmark spun without a limit). It spins: for the
+ * benchmarks and tests, which measure the ring; *busy counts the -EAGAIN
+ * answers (may be NULL). */
+int  netdev_transmit_waiting(struct netdev *dev, const void *frame, size_t length,
+                             uint64_t timeout_ms, uint64_t *busy);
 size_t         netdev_count(void);
 struct netdev *netdev_at(size_t index);
 

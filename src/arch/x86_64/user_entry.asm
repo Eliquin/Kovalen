@@ -3,7 +3,7 @@
 ;
 ;   syscall_entry  where the CPU jumps when a program executes `syscall`
 ;   user_enter     the very first jump of a new program into ring 3
-;   user_copy_raw / user_strnlen_raw
+;   user_copy_raw / user_strnlen_raw / user_touch_writable_raw
 ;                  touching user memory without crashing if it's bad
 ; =============================================================================
 
@@ -230,7 +230,25 @@ user_strnlen_raw:
     ret
 EXTABLE_ENTRY user_strnlen_raw.read, user_strnlen_raw.fault
 
-; The two instructions above that touch user memory. A kernel-mode page
+; long user_touch_writable_raw(void *address)
+; Prove one program byte writable without changing it (K1071, audit 11
+; net-correctness: a read and a write-back of the byte lost whatever another
+; thread of the program wrote in between). A locked OR with 0 is one atomic
+; read-modify-write: a write access to the page (so a missing page is filled
+; in and a copy-on-write page copied, as for a real write), which leaves the
+; byte exactly as it is, whatever another processor does to it meanwhile.
+global user_touch_writable_raw
+user_touch_writable_raw:
+.touch:
+    lock or byte [rdi], 0       ; <- may fault
+    xor eax, eax
+    ret
+.fault:
+    mov rax, -EFAULT
+    ret
+EXTABLE_ENTRY user_touch_writable_raw.touch, user_touch_writable_raw.fault
+
+; The three instructions above that touch user memory. A kernel-mode page
 ; fault fills in a program's page (demand paging, copy on write) only when
 ; it happened at one of these (mm/fault.c, audit MM-17); a fault at any
 ; other entry of the exception table - an MSR or a probe - is never a user
@@ -239,7 +257,7 @@ section .rodata
 align 8
 global user_access_instructions
 user_access_instructions:
-    dq user_copy_raw.copy, user_strnlen_raw.read
+    dq user_copy_raw.copy, user_strnlen_raw.read, user_touch_writable_raw.touch
 section .text
 
 section .note.GNU-stack noalloc noexec nowrite progbits

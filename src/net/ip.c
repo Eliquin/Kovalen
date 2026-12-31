@@ -28,7 +28,10 @@
  * 64 KiB (the "ping of death"), pieces that overlap with different data
  * (the "teardrop" family - which copy is the real one?), a flood of
  * first pieces that never complete. So: at most IP_REASSEMBLY_SLOTS
- * datagrams at once (the oldest gives way), each forgotten after 30 s,
+ * datagrams at once (the oldest gives way), at most
+ * IP_REASSEMBLY_PER_SOURCE of them from one sender (its own oldest gives
+ * way: one sender's flood can't push the others out, K1071), each
+ * forgotten after 30 s,
  * and a piece that overlaps another with different bytes throws the
  * whole datagram away (as RFC 5722 does for IPv6). Exact repeats are
  * harmless and ignored. A datagram whose first piece carries IP options
@@ -1152,17 +1155,35 @@ static bool refused_piece(const uint8_t *ip, uint64_t now_ms)
 }
 
 /* Lock held: a slot for a new datagram, with `buffer` (allocated by the
- * caller, without the lock): a free one, or the oldest - thrown away, so
- * a flood of first pieces can't lock others out; its buffer goes to
- * *evicted for the caller to free. */
+ * caller, without the lock). A sender that holds IP_REASSEMBLY_PER_SOURCE
+ * already gets its own oldest (K1071, audit 11: with four slots shared,
+ * one sender's first pieces pushed every other sender's datagrams out);
+ * any other gets a free one, or the oldest of all - thrown away, so a
+ * flood of first pieces can't lock others out. The thrown-away slot's
+ * buffer goes to *evicted for the caller to free. (A sender that forges
+ * many source addresses is limited only by the slots as a whole; the
+ * firewall's flood guard sees it.) */
 static struct reassembly *slot_start(const uint8_t *ip, uint32_t adapter, uint8_t *buffer,
                                      uint64_t now_ms, uint8_t **evicted)
 {
-    struct reassembly *r = NULL;
-    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS && (r == NULL || r->used); i++) {
+    uint32_t source = be32(ip + 12);
+    struct reassembly *r = NULL, *own = NULL;
+    size_t own_count = 0;
+    for (size_t i = 0; i < IP_REASSEMBLY_SLOTS; i++) {
         struct reassembly *s = &slots[i];
+        if (s->used && s->source == source) {
+            own_count++;
+            if (own == NULL || s->started_ms < own->started_ms)
+                own = s;
+        }
+        if (r != NULL && !r->used)
+            continue;                           /* a free one: taken */
         if (!s->used || r == NULL || s->started_ms < r->started_ms)
             r = s;
+    }
+    if (own_count >= IP_REASSEMBLY_PER_SOURCE) {
+        r = own;
+        COUNT(reassembly_source_limited);
     }
     if (r->used) {
         COUNT(reassembly_failed);

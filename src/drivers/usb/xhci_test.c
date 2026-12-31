@@ -201,6 +201,10 @@ struct fake_xhci {
     volatile uint64_t storm_rings[32];  /* xhci_test_fake_rings            */
     volatile uint64_t storm_posted;
     uint64_t ev_phys;
+    /* K1070, a late event (late_script): 1 waits for the first transfer on
+     * the ring at context index late_dci, then names a TRB of no transfer
+     * of it with success; 2 a few turns on, completes the real one short. */
+    volatile uint32_t late_step, late_dci, late_turns;
     /* K1141: the controller it runs, and whether the runner stops both at
      * the test's end (ktest_at_end) - a failed check never leaves this
      * thread running on a test's memory. */
@@ -436,6 +440,37 @@ static void storm_post(struct fake_xhci *f)
     }
 }
 
+/* A Transfer Event (type 32) for slot 1's endpoint `dci`. */
+static void post_transfer(struct fake_xhci *f, uint64_t param, uint32_t status, uint32_t dci)
+{
+    volatile struct ftrb *e = &f->ev[f->ev_index];
+    e->param = param;
+    e->status = status;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    e->control = 32u << 10 | 1u << 24 | dci << 16 | f->ev_cycle;
+    if (++f->ev_index == f->ev_size) {
+        f->ev_index = 0;
+        f->ev_cycle ^= 1;
+    }
+}
+
+static void late_script(struct fake_xhci *f)
+{
+    uint64_t ring = f->storm_rings[f->late_dci & 31];
+    if (ring == 0)
+        return;
+    const volatile struct ftrb *t = phys_to_virt(ring);
+    if (f->late_step == 1 && (t[0].control & 1) && ((t[0].control >> 10) & 0x3F) == 1) {
+        /* An earlier transfer's late answer: TRB 100 was never used. */
+        post_transfer(f, ring + 100 * sizeof(struct ftrb), 1u << 24, f->late_dci);
+        f->late_turns = 0;
+        f->late_step = 2;
+    } else if (f->late_step == 2 && ++f->late_turns >= 3) {
+        post_transfer(f, ring, 13u << 24 | 100, f->late_dci);     /* short by 100 */
+        f->late_step = 3;
+    }
+}
+
 static int fake_xhci_main(void *argument)
 {
     struct fake_xhci *f = argument;
@@ -488,6 +523,8 @@ static int fake_xhci_main(void *argument)
             run_commands(f);
             if (f->storm)
                 storm_post(f);
+            if (f->late_step == 1 || f->late_step == 2)
+                late_script(f);
         }
         thread_sleep_ms(1);
     }
@@ -2266,4 +2303,41 @@ KTEST(xhci_a_flapping_port_rests_after_its_replug_limit)
     fake_xhci_stop(&f, x);
     dma_get_stats(&after);
     KCHECK_EQ(after.buffers, before.buffers);
+}
+
+/*
+ * K1070 (audit 10, drivers): a bulk transfer took the first event for its
+ * endpoint as its own completion, whichever TRB it named - an earlier
+ * transfer's answer that came after the 5 ms drain of a time-out's
+ * recovery (or a hostile device's) ended it early, with the full length
+ * counted as moved. Now an event naming none of the transfer's TRBs is
+ * stale: passed over, counted, and the real completion (short by 100
+ * bytes here) is the one that counts.
+ */
+KTEST(a_usb_bulk_transfer_passes_over_an_earlier_transfers_late_event)
+{
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    if (x == NULL)
+        return;
+    KCHECK_EQ(xhci_test_fake_device(x, false), 0);
+    for (uint32_t dci = 1; dci <= 4; dci++)
+        xhci_test_fake_set_endpoint(x, dci, 1);         /* running */
+    uint64_t phys[32];
+    xhci_test_fake_rings(x, phys);
+    f.storm_rings[3] = phys[3];                         /* bulk IN */
+    f.late_dci = 3;
+    uint64_t stale = xhci_test_stale_bulk_events();
+    __atomic_store_n(&f.late_step, 1, __ATOMIC_RELEASE);
+    uint32_t actual = 0;
+    uint32_t code = xhci_test_fake_bulk_in(x, 4096, &actual);
+    KCHECK_EQ(code, 1u);                                /* a short one: success */
+    KCHECK_EQ(actual, 4096u - 100u);                    /* the real answer's length */
+    KCHECK_EQ(f.late_step, 3u);
+    KCHECK_EQ(xhci_test_stale_bulk_events(), stale + 1);
+    struct xhci_fake_status st;
+    xhci_test_fake_status(x, &st);
+    KCHECK(!st.failed && !st.broken);
+    fake_xhci_stop(&f, x);
 }
