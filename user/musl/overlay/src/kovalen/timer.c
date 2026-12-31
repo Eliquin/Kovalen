@@ -3,8 +3,8 @@
  *
  * Kovalen's kernel has no timers that send signals. The layer keeps a
  * table of them and one helper thread - a bare kernel thread
- * (THREAD_CREATE, no TLS, every signal blocked: it never runs program
- * code) - that sleeps on a futex until the earliest deadline, then sends
+ * (THREAD_CREATE, no TLS of its own, every signal blocked: it never runs
+ * program code) - that sleeps on a futex until the earliest deadline, then sends
  * each timer's signal (SIGNAL_SEND to the process, or SIGNAL_SEND_THREAD
  * for musl's SIGEV_THREAD_ID) and re-arms the periodic ones. A change to
  * the table wakes it. The thread is made on the first timer and lives as
@@ -180,6 +180,18 @@ static void helper(void *unused)
 	}
 }
 
+/*
+ * The helper's thread pointer. It uses no TLS variable, but the layer is
+ * built with -fstack-protector-strong (audit 14), and a protected
+ * function reads its canary at %fs:0x28 - with no FS base at all the
+ * helper died on its first protected frame (a NULL read at 0x28), and
+ * with it every program that used alarm, a POSIX timer or a timerfd
+ * (found by the fresh review's test runs). So it gets a block of its own
+ * laid out as musl's thread header begins: the self pointer at 0, the
+ * process's canary at 0x28 (copied from the starting thread's).
+ */
+static uint64_t helper_tcb[8] __attribute__((aligned(64)));
+
 static long start_helper(void)
 {
 	int s = 0;
@@ -204,9 +216,14 @@ static long start_helper(void)
 	 * handler (it has no TLS for one). */
 	uint64_t all = ~0ull, saved;
 	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, &all, &saved);
+	uint64_t canary;
+	__asm__ volatile("mov %%fs:0x28, %0" : "=r"(canary));
+	helper_tcb[0] = (uint64_t)(unsigned long)helper_tcb;
+	helper_tcb[5] = canary;                 /* offset 0x28 */
 	struct thread_create request = {
 		.entry = (uint64_t)(unsigned long)helper,
 		.stack_top = (uint64_t)stack + size,
+		.tls = (uint64_t)(unsigned long)helper_tcb,
 	};
 	long id = KV2(SYS_THREAD, THREAD_CREATE_EX, &request);
 	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_SETMASK, &saved, 0);

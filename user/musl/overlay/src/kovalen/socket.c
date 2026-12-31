@@ -481,10 +481,18 @@ hidden long __kv_sendmsg(long fd, const struct kv_msghdr *m, long flags)
 		char *buffer = scratch_get(&sc, stack, total);
 		if (!buffer)
 			return -KE_NOMEM;
+		/* Each length read once and clamped to what is left of
+		 * `total` (fresh review of audit 14, F3): another thread that
+		 * grows an iov entry or iovlen after iov_total measured them
+		 * must not make this copy run past the buffer sized by it. */
 		unsigned long at = 0;
-		for (int i = 0; i < m->iovlen; i++) {
-			__builtin_memcpy(buffer + at, m->iov[i].base, m->iov[i].length);
-			at += m->iov[i].length;
+		int pieces = m->iovlen;
+		for (int i = 0; i < pieces && at < total; i++) {
+			unsigned long len = m->iov[i].length;
+			if (len > total - at)
+				len = total - at;
+			__builtin_memcpy(buffer + at, m->iov[i].base, len);
+			at += len;
 		}
 		r = __kv_sendto(fd, buffer, (long)total, flags, m->name, m->namelen);
 		scratch_put(&sc);

@@ -341,23 +341,34 @@ hidden long __kv_pselect(long n, void *r_in, void *w_in, void *e_in, const void 
 			return -KE_INVAL;
 	}
 	/* As many entries as descriptors asked about (audit 14: not
-	 * KV_FD_MAX of them, 8 KiB of a thread's stack for every select). */
+	 * KV_FD_MAX of them, 8 KiB of a thread's stack for every select).
+	 * The sets are read ONCE, into a copy both passes use (fresh review
+	 * of audit 14, F2): read twice, another thread or a signal handler
+	 * setting bits in between made the second pass write past the
+	 * array the first one sized. */
 	const int bits = 8 * sizeof(unsigned long);
+	enum { SET_WORDS = (KV_FD_MAX + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long)) };
+	unsigned long r_set[SET_WORDS], w_set[SET_WORDS], e_set[SET_WORDS];
+	int words = (int)((n + bits - 1) / bits);
+	for (int i = 0; i < words; i++) {
+		r_set[i] = rs ? __atomic_load_n(&rs[i], __ATOMIC_RELAXED) : 0;
+		w_set[i] = ws ? __atomic_load_n(&ws[i], __ATOMIC_RELAXED) : 0;
+		e_set[i] = es ? __atomic_load_n(&es[i], __ATOMIC_RELAXED) : 0;
+	}
 	int asked = 0;
 	for (int fd = 0; fd < n; fd++) {
 		unsigned long m = 1ul << (fd % bits);
-		if ((rs && (rs[fd / bits] & m)) || (ws && (ws[fd / bits] & m)) ||
-		    (es && (es[fd / bits] & m)))
+		if ((r_set[fd / bits] | w_set[fd / bits] | e_set[fd / bits]) & m)
 			asked++;
 	}
 	struct kv_pollfd fds[asked > 0 ? asked : 1];
 	int count = 0;
-	for (int fd = 0; fd < n; fd++) {
+	for (int fd = 0; fd < n && count < asked; fd++) {
 		unsigned long m = 1ul << (fd % bits);
 		short ev = 0;
-		if (rs && (rs[fd / bits] & m)) ev |= L_POLLIN;
-		if (ws && (ws[fd / bits] & m)) ev |= L_POLLOUT;
-		if (es && (es[fd / bits] & m)) ev |= L_POLLPRI;
+		if (r_set[fd / bits] & m) ev |= L_POLLIN;
+		if (w_set[fd / bits] & m) ev |= L_POLLOUT;
+		if (e_set[fd / bits] & m) ev |= L_POLLPRI;
 		if (!ev)
 			continue;
 		fds[count].fd = fd;
@@ -379,7 +390,6 @@ hidden long __kv_pselect(long n, void *r_in, void *w_in, void *e_in, const void 
 	for (int i = 0; i < count; i++)
 		if (fds[i].revents & L_POLLNVAL)
 			return -KE_BADF;
-	int words = (int)((n + bits - 1) / bits);
 	for (int i = 0; i < words; i++) {
 		if (rs) rs[i] = 0;
 		if (ws) ws[i] = 0;

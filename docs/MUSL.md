@@ -627,7 +627,13 @@ and `process/posix_spawn{,p}.c`.
   musl's cancellation handler does) is obeyed. `SIGCANCEL` never gets
   `SA_RESTART`; when it lands at the end of a cancellable call that
   returned `EINTR`, the trampoline shows musl the instruction pointer of
-  the `syscall` instruction, so musl acts on the cancel. Since K238:
+  the `syscall` instruction, so musl acts on the cancel. A delivery that
+  finds SIG_DFL in the table (the action changed after the kernel queued
+  it) ends the program the kernel's way only while the table still says
+  SIG_DFL, judged with a compare-exchange and checked again after the
+  kernel call; a handler another thread installed meanwhile keeps its
+  place in the kernel and gets the signal (fresh review of audit 14, F4).
+  Since K238:
   * `sigtimedwait`, `sigwaitinfo` and `sigwait` are the kernel's
     `SIGNAL_WAIT`: one sleep until a signal of the set is pending (it is
     taken, with its info, and no handler runs), another signal comes
@@ -659,7 +665,11 @@ and `process/posix_spawn{,p}.c`.
     (`kill(-pid)`) is `ESRCH`, as each program reports itself as its own
     group.
 * **Timers** (`timer.c`): one helper thread of the layer (made with
-  `THREAD_CREATE_EX`, every signal blocked, its own mapped stack) sleeps
+  `THREAD_CREATE_EX`, every signal blocked, its own mapped stack, and a
+  small thread block as its FS base holding the process's stack canary at
+  0x28, which the stack protector reads: with none, its first protected
+  frame was a NULL read and every program with a timer crashed - found
+  after audit 14) sleeps
   with `FUTEX_WAIT_NS` until the next deadline and sends the signal to
   the process or thread. 32 timers; slot 0 is `setitimer`/`alarm`.
   A `timer_create` timer's signal carries a value naming the timer
@@ -733,8 +743,10 @@ and `process/posix_spawn{,p}.c`.
   on to the program (SIGTERM, SIGINT, SIGHUP, ... - audit 14); other
   threads, timers and SIGKILL/SIGSTOP are not covered (K1240: exec in
   place in the kernel). File actions: any number of `addopen`s, each
-  descriptor closed at the end; a descriptor 3 or up an action opened is
-  remembered for a later `adddup2`; a joined path too long is
+  descriptor closed at the end; a descriptor 3 or up an action opened or
+  dup'ed is remembered for a later `adddup2`, and one an `addclose`
+  closed makes a later `adddup2` from it EBADF, as in the child on Linux
+  (fresh review of audit 14, N2); a joined path too long is
   ENAMETOOLONG; `posix_spawnp` tries only a `PATH` folder that has the
   name, so the file actions run once. The child starts with nothing
   blocked and every signal at its default: `POSIX_SPAWN_SETSIGDEF` always
@@ -758,7 +770,19 @@ and `process/posix_spawn{,p}.c`.
   `AT_SYMLINK_NOFOLLOW` change the file the path names when its last part
   is not a link, and refuse a link with EOPNOTSUPP (Kovalen links have no mode or owner of
   their own; `FILE_BENEATH_CHMOD` / `FILE_BENEATH_CHOWN`, abi/file.h);
-  an unknown flag is EINVAL.
+  an unknown flag is EINVAL. `fchmod` and `fchown` (and `fchownat` with
+  AT_EMPTY_PATH) change the open file itself: `FILE_BENEATH_RIGHTS` on
+  its folder, which acts only while the fd's name is still that very file
+  (fresh review of audit 14, F1: by name, a root program's
+  mkstemp-fchown-rename in a folder others write could have its fchown
+  land on a hard link to another file put at that name). A file renamed
+  or replaced since it was opened gives ESTALE where Linux would still
+  change it; `fchown(fd, -1, -1)` changes nothing and returns 0.
+* **select's sets and sendmsg's pieces** (fresh review of audit 14, F2,
+  F3): `select`/`pselect` read the three sets once into a copy, and
+  `sendmsg` of a datagram reads each piece's length once and never copies
+  past the total it measured, so another thread changing them during the
+  call can't make libc write past its own buffers.
 
 ### 5.6 Phase 3: what the layer adds
 
@@ -1105,10 +1129,10 @@ dispatcher, so a program calling it directly gets the same answers.
 | `fadvise64` | **2 (done)** | 0 (advice; EBADF for a bad fd) |
 | `fallocate` | **2 (done)** | EOPNOTSUPP (posix_fallocate falls back to writing) |
 | `fchdir` | **2 (done)** | `CHDIR` to the fd's path |
-| `fchmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchmod` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms: `FILE_BENEATH_RIGHTS`, only while the fd's name is that file, else ESTALE; F1); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `fchmodat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `fchmodat2` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
-| `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
+| `fchown` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms: `FILE_BENEATH_RIGHTS`, only while the fd's name is that file, else ESTALE; F1); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `fchownat` | **2 (done)** | `CHMOD` / `CHOWN` by path (fd forms through the fd's path); AT_SYMLINK_NOFOLLOW (and lchown) on a link EOPNOTSUPP, unknown flags EINVAL (audit 14, section 5.6) |
 | `fdatasync` | **2 (done)** | `FILE_SYNC` on the descriptor's handle, as fsync (a file's size and entry are written with its data anyway); EINVAL for a pipe, socket or the console |
 | `flock` | **2 (done)** | `SYS_LOCK` (advisory, per open file) |

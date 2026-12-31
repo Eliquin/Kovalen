@@ -72,6 +72,15 @@ programs of its account share (`WM_ACCOUNT_SCREENS`); -ENFILE: the desktop's tab
 is full but for the few slots kept for the system's own windows, the
 file chooser and the root dialog among them).
 
+**Not frozen yet (the next lock, v1.8).** FILE_BENEATH_RIGHTS with
+`struct file_rights` and FILE_RIGHTS_KEEP (abi/file.h, 12 entries; the
+fresh review of audit 14, F1): the owner and mode of a name beneath a
+folder, set only while the name is the very file a handle holds - how a
+saver settles its still-open temporary (`file_rights_beneath` in
+kovalen.h; `user/lib/safesave.c`, `settings.c`, musl's `fchmod` and
+`fchown`). A release kernel refuses these until
+`tools/app_interface.py freeze-additions` writes `v1.8.lock`.
+
 The app-facing headers are `src/abi/` (system calls, files, processes,
 threads, memory, signals, clocks, pipes, sockets, network, sound,
 display, input, clipboard, log, exceptions, camera, the program mark) and

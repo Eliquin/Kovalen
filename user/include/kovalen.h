@@ -343,6 +343,13 @@ static inline int file_chmod_beneath(int base, const char *path, uint32_t mode)
 /* Root: give `path` (not a link: -ELOOP) to uid and gid (audit 14). */
 static inline int file_chown_beneath(int base, const char *path, uint32_t uid, uint32_t gid)
 { return KV_BENEATH(FILE_BENEATH_CHOWN, base, path, uid, gid); }
+/* The owner (root only) and mode of `path`, only if it is the very file
+ * `held` is open on (else -ESTALE; a link: -ELOOP): a saver settles its
+ * still-open temporary with it (FILE_BENEATH_RIGHTS; FILE_RIGHTS_KEEP in
+ * a field leaves that part). */
+static inline int file_rights_beneath(int base, const char *path, int held,
+                                      const struct file_rights *rights)
+{ return KV_BENEATH(FILE_BENEATH_RIGHTS, base, path, (uintptr_t)rights, (uint64_t)held); }
 static inline int file_replace_ex(const char *from, const char *to, unsigned flags,
                                   const struct file_replace_expect *expect)
 { return (int)syscall4(SYS_FILE_REPLACE, from, to, flags, expect); }

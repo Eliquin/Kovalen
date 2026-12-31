@@ -545,14 +545,16 @@ static int copy_file(const char *from, const char *typed_to, uint64_t *copied, b
     vfs_close(in);
     if (err == 0)
         err = vfs_file_sync(out);       /* on the disk before it takes the name */
-    vfs_close(out);
-    if (err == 0)
-        err = vfs_temp_settle(temporary, to,
+    if (err == 0) {
+        /* (Settled while still open, then closed: vfs_temp_settle.) */
+        err = vfs_temp_settle(out, temporary, to,
                               replacing ? existing.mode & FILE_MODE_BITS : VFS_NEW_FILE_MODE,
                               replacing, replacing ? existing.uid : 0,
                               replacing ? existing.gid : 0);
-    else
+    } else {
+        vfs_close(out);
         vfs_unlink(temporary);          /* the destination is as it was */
+    }
     kfree(to);
     return err;
 }

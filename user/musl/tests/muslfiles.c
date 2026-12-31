@@ -216,6 +216,39 @@ static void check_files(void)
 	      errno == EINVAL);
 	CHECK(fchownat(AT_FDCWD, DIR_ "/b.txt", (uid_t)-1, (gid_t)-1, AT_SYMLINK_NOFOLLOW) == 0 ||
 	      errno == EPERM);      /* (chown is root's; the name is not a link) */
+	/* fchmod and fchown act on the open file itself, by its name only
+	 * while that name is still this file (fresh review of audit 14,
+	 * F1: FILE_BENEATH_RIGHTS); both -1 change nothing. */
+	int own_fd = open(DIR_ "/b.txt", O_RDONLY);
+	CHECK(own_fd >= 0);
+	CHECK(fchmod(own_fd, 0604) == 0);
+	CHECK(stat(DIR_ "/b.txt", &st) == 0 && (st.st_mode & 0777) == 0604);
+	CHECK(fchown(own_fd, (uid_t)-1, (gid_t)-1) == 0);
+	errno = 0;
+	CHECK(fchown(own_fd, getuid(), getgid()) == 0 || errno == EPERM);
+	CHECK(fchmod(own_fd, 0600) == 0);
+	close(own_fd);
+	errno = 0;
+	CHECK(fchmod(own_fd, 0600) == -1 && errno == EBADF);
+	/* The hole F1 closes, with no timing: /dev/shm lets an open file's
+	 * name go (as Unix does), so the name is removed and a hard link to
+	 * another file put there. fchmod and fchown must not reach that file
+	 * (ESTALE: the fd's file has no name now); by name they did. */
+	int shm_fd = open("/dev/shm/muslfiles-temp", O_RDWR | O_CREAT | O_EXCL, 0600);
+	CHECK(shm_fd >= 0);
+	int victim_fd = open("/dev/shm/muslfiles-victim", O_RDWR | O_CREAT | O_EXCL, 0600);
+	CHECK(victim_fd >= 0);
+	close(victim_fd);
+	CHECK(unlink("/dev/shm/muslfiles-temp") == 0);
+	CHECK(link("/dev/shm/muslfiles-victim", "/dev/shm/muslfiles-temp") == 0);
+	errno = 0;
+	CHECK(fchmod(shm_fd, 0666) == -1 && errno == ESTALE);
+	errno = 0;
+	CHECK(fchown(shm_fd, getuid(), getgid()) == -1 && (errno == ESTALE || errno == EPERM));
+	CHECK(stat("/dev/shm/muslfiles-victim", &st) == 0 && (st.st_mode & 0777) == 0600);
+	close(shm_fd);
+	unlink("/dev/shm/muslfiles-temp");
+	unlink("/dev/shm/muslfiles-victim");
 
 	/* stdio on top. */
 	FILE *f = fopen(DIR_ "/c.txt", "w+");
@@ -698,6 +731,26 @@ static void check_shell(const char *self)
 	char *sh[] = { "sh", "-c", "exit 4", NULL };
 	CHECK(posix_spawnp(&pid, "sh", NULL, NULL, sh, envp) == 0);
 	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 4);
+	/* A descriptor the actions closed is closed for a later adddup2 too
+	 * (fresh review of audit 14, N2): EBADF, as in the child on Linux -
+	 * not our own open descriptor of that number. */
+	CHECK(pipe(p) == 0);
+	posix_spawn_file_actions_t fc;
+	posix_spawn_file_actions_init(&fc);
+	posix_spawn_file_actions_addclose(&fc, p[1]);
+	posix_spawn_file_actions_adddup2(&fc, p[1], 1);
+	CHECK(posix_spawnp(&pid, "sh", &fc, NULL, sh, envp) == EBADF);
+	posix_spawn_file_actions_destroy(&fc);
+	/* Opened again by the actions after the close: found again. */
+	posix_spawn_file_actions_init(&fc);
+	posix_spawn_file_actions_addclose(&fc, p[1]);
+	posix_spawn_file_actions_addopen(&fc, p[1], "/dev/null", O_WRONLY, 0);
+	posix_spawn_file_actions_adddup2(&fc, p[1], 1);
+	CHECK(posix_spawnp(&pid, "sh", &fc, NULL, sh, envp) == 0);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 4);
+	posix_spawn_file_actions_destroy(&fc);
+	close(p[0]);
+	close(p[1]);
 	posix_spawn_file_actions_destroy(&fa);
 }
 

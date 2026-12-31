@@ -183,18 +183,66 @@ static void fill_kinds(int sig, const struct signal_info *ki, struct kv_siginfo 
  * as it would have. (Before, the trampoline called address 0 or 1 and
  * the program died of SIGSEGV instead.)
  */
+static void trampoline(int sig, struct signal_info *ki, struct signal_context *kc);
+
+/* The kernel's action for what the table holds for `sig` now (handler
+ * `h`): as sigaction sets it. */
+static void kernel_action_of(int sig, unsigned long h, struct signal_action *k)
+{
+	__builtin_memset(k, 0, sizeof *k);
+	unsigned long f = __atomic_load_n(&actions[sig].flags, __ATOMIC_RELAXED);
+	k->mask = actions[sig].mask;
+	k->flags = ((f & L_SA_RESTART) && sig != L_SIGCANCEL ? SIGNAL_RESTART : 0) |
+	           (f & L_SA_NODEFER ? SIGNAL_NODEFER : 0) |
+	           (f & L_SA_RESETHAND ? SIGNAL_RESETHAND : 0) |
+	           (f & L_SA_ONSTACK ? SIGNAL_ONSTACK : 0);
+	if (h == L_SIG_DFL || h == L_SIG_IGN) {
+		k->handler = h == L_SIG_DFL ? SIGNAL_DEFAULT : SIGNAL_IGNORE;
+	} else {
+		k->handler = (uint64_t)(unsigned long)trampoline;
+		k->restorer = (uint64_t)(unsigned long)__restore_rt;
+	}
+}
+
+/*
+ * (Fresh review of audit 14, F4.) The default is put in the kernel only
+ * while the table still says SIG_DFL, judged with a compare-exchange as
+ * the SA_RESETHAND path does, and checked again after the kernel call: a
+ * handler another thread installs meanwhile (table first, then kernel)
+ * would otherwise be overwritten in the kernel by this default for good,
+ * and a terminating signal kill the program with a handler installed. If
+ * the table changed, the kernel gets the table's action back and the
+ * signal is sent again, for the new handler to take (or dropped if it is
+ * now ignored), instead of ending the program.
+ */
 static void act_without_handler(int sig, unsigned long handler)
 {
 	if (handler == L_SIG_IGN || sig == L_SIGCHLD || sig == SIGMEMORY)
 		return;
-	struct signal_action dfl;
-	__builtin_memset(&dfl, 0, sizeof dfl);
-	dfl.handler = SIGNAL_DEFAULT;
 	uint64_t bit = SIGNAL_BIT(sig);
-	__atomic_store_n(&actions[sig].handler, L_SIG_DFL, __ATOMIC_RELEASE);
-	KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &dfl, 0);
+	long self = KV1(SYS_THREAD, THREAD_SELF);
+	struct signal_action k;
+	unsigned long now = L_SIG_DFL;
+	if (__atomic_compare_exchange_n(&actions[sig].handler, &now, L_SIG_DFL, 0,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		__builtin_memset(&k, 0, sizeof k);
+		k.handler = SIGNAL_DEFAULT;
+		KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &k, 0);
+		now = __atomic_load_n(&actions[sig].handler, __ATOMIC_ACQUIRE);
+	}
+	if (now != L_SIG_DFL) {
+		/* A sigaction ran since the table said SIG_DFL: the kernel may
+		 * hold a default (ours, or the earlier signal(SIG_DFL)'s) that
+		 * its own kernel write hasn't replaced yet, or replaced before
+		 * ours. Put the table's action in (the same as its own write). */
+		kernel_action_of(sig, now, &k);
+		KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, &k, 0);
+		if (now != L_SIG_IGN)
+			KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, self, sig);
+		return;
+	}
 	KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_UNBLOCK, &bit, 0);
-	KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, KV1(SYS_THREAD, THREAD_SELF), sig);
+	KV3(SYS_SIGNAL, SIGNAL_SEND_THREAD, self, sig);
 }
 
 /* Every handler the program installs runs through here. */
