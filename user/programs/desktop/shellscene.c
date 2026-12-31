@@ -647,6 +647,11 @@ static int volume_scene(struct gfx_surface *screen, const char *folder)
            "a click on Apps folds the list");
     VCHECK(popup.rect.h == 118 + 36, "folded, the flyout is shorter: %d", popup.rect.h);
     if (desktop.settings != NULL) {
+        /* Saved once the burst is over (saving.c, audit 15 r4 X5). */
+        uint64_t scene_now = desktop.now;   /* the scenes after draw at their own time */
+        desktop.now += 3000;
+        (void)desk_save_tick();
+        desktop.now = scene_now;
         struct settings *again = settings_open_in(folder, "desktop");
         VCHECK(again != NULL && !settings_get_bool(again, "sound", "apps_open", true),
                "the folded list is kept");

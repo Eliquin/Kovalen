@@ -40,9 +40,11 @@
  * The data can contain anything - a damaged download, a file made to
  * attack decoders. Every decoder checks every length against the data
  * really there, refuses a picture over GFX_IMAGE_MAX_SIDE pixels wide or
- * high (or GFX_IMAGE_MAX_PIXELS in all) BEFORE allocating anything for
- * it, stops every loop after a bounded amount of work, and handles out of
- * memory. A bad file gives an error, never a crash or a hang. The
+ * high (or GFX_IMAGE_MAX_PIXELS in all), or one whose decoding would need
+ * more than GFX_IMAGE_MAX_MEMORY, BEFORE allocating anything for it,
+ * stops every loop after a bounded amount of work (and a scan or frame
+ * whose data has ended at once, so the work follows the data, not what a
+ * header claims), and handles out of memory. A bad file gives an error, never a crash or a hang. The
  * self-test (imgview --selftest) throws flipped bits, cut-off files and
  * random garbage at each decoder.
  *
@@ -62,6 +64,15 @@
  * 32 million pixels (128 MB of surface) in all. */
 #define GFX_IMAGE_MAX_SIDE    8192
 #define GFX_IMAGE_MAX_PIXELS  (32u * 1024 * 1024)
+/* The most memory one decode may take, its working memory and the
+ * output's pixels together, worked out from the headers and checked
+ * BEFORE anything is allocated (GFX_IMAGE_TOO_LARGE otherwise). The
+ * default holds the costliest real picture inside the pixel limits (a
+ * 32-megapixel progressive JPEG without subsampling, about 420 MB);
+ * a thumbnail gets far less, since it never needs the whole picture
+ * (a progressive JPEG decoded at 1/8 keeps one number per block). */
+#define GFX_IMAGE_MAX_MEMORY      (512ull << 20)
+#define GFX_THUMBNAIL_MAX_MEMORY  (128ull << 20)
 
 enum gfx_image_format {
     GFX_FORMAT_UNKNOWN = 0,
@@ -136,6 +147,10 @@ struct gfx_decode_options {
      * 4-byte aligned memory; gfx_image_free is then not for them. */
     void  *(*alloc_pixels)(void *context, size_t bytes);
     void    *alloc_context;
+    /* 0: GFX_IMAGE_MAX_MEMORY. The most this decode may allocate, pixels
+     * included; a picture that needs more is GFX_IMAGE_TOO_LARGE, found
+     * from its headers before anything is allocated. */
+    uint64_t max_memory;
 };
 
 /*
@@ -152,6 +167,15 @@ int gfx_image_decode(const void *data, size_t size, const struct gfx_decode_opti
  * edges). info->width/height are the original's. */
 int gfx_image_thumbnail(const void *data, size_t size, int32_t max_w, int32_t max_h,
                         struct gfx_surface *out, struct gfx_image_info *info);
+
+/* The same, with options: `progress` (cancel: GFX_IMAGE_CANCELLED),
+ * `max_memory` (0: GFX_THUMBNAIL_MAX_MEMORY, the thumbnail's own pixels
+ * included), `max_side`/`max_pixels` for the decoded picture and
+ * `strict`. scale_shift, keep_orientation and alloc_pixels are the
+ * thumbnail's to choose and are ignored. options may be NULL. */
+int gfx_image_thumbnail_with(const void *data, size_t size, int32_t max_w, int32_t max_h,
+                             const struct gfx_decode_options *options,
+                             struct gfx_surface *out, struct gfx_image_info *info);
 
 /* Free a surface made by the functions above. */
 void gfx_image_free(struct gfx_surface *s);

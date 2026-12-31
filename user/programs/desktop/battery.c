@@ -334,7 +334,7 @@ static void choose_mode(uint32_t profile)
     if (profile >= HWINFO_PROFILE_COUNT || profile == chosen_profile())
         return;
     settings_set_string(desktop.settings, "power", "profile", mode_keys[profile]);
-    settings_save(desktop.settings);    /* a failure: only not kept */
+    desk_save_soon();                   /* saving.c: off the screen's path */
     bt.profile_sent = 0;
     battery_settings_changed();         /* to the kernel, now */
     bt.next_poll = 0;
@@ -498,7 +498,7 @@ uint64_t battery_tick(void)
 {
     if (desktop.now < bt.next_poll)
         return bt.next_poll - desktop.now;
-    bt.next_poll = desktop.now + POLL_MS;
+    bt.next_poll = desk_beat_after(POLL_MS);    /* on the desktop's beat */
     if (bt.lid_sent == 0 || bt.profile_sent == 0 || bt.saver_sent == 0)
         battery_settings_changed();
     struct hwinfo_power now;

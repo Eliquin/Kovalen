@@ -1027,7 +1027,7 @@ uint64_t icons_tick(void)
         return jobs_busy() ? JOB_POLL_MS : UINT64_MAX;
     grid_check();
     if (desktop.now >= icons.next_poll) {
-        icons.next_poll = desktop.now + POLL_MS;
+        icons.next_poll = desk_beat_after(POLL_MS); /* on the desktop's beat */
         struct file_info info;
         int64_t now = 0;
         unix_time(&now);
@@ -2469,7 +2469,7 @@ void icons_sort(enum sort_key key)
         /* K1023: Auto arrange keeps the order itself; the places the person
          * had (unused while it is on) are left alone. */
         if (saved)
-            (void)settings_save(desktop.settings);
+            desk_save_soon();           /* saving.c: off the screen's path */
         reload();
         return;
     }
@@ -2478,7 +2478,7 @@ void icons_sort(enum sort_key key)
     relayout(false);
     store_current();                    /* kept: a refresh reads by name */
     if (saved)
-        (void)settings_save(desktop.settings);
+        desk_save_soon();               /* saving.c: off the screen's path */
 }
 
 /* ------------------------------------------------------- the self-test -- */

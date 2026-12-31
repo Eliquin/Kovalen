@@ -725,6 +725,21 @@ static void test_files(void)
             EXPECT(different, 0);
             gfx_surface_free(&again);
         }
+        /* A save over it that fails half way (the disk refuses the sync)
+         * leaves the old picture whole: a safe save, never written in
+         * place (audit 15, r2 F5). */
+        struct file_info before, after;
+        EXPECT(file_stat("/tmp/gfxtest.bmp", &before), 0);
+        file_save_fail_step = FILE_SAVE_FAIL_SYNC;
+        EXPECT(gfx_image_save("/tmp/gfxtest.bmp", &icon, gfx_rect_make(0, 0, 8, 8), false), -EIO);
+        file_save_fail_step = 0;
+        EXPECT(file_stat("/tmp/gfxtest.bmp", &after), 0);
+        EXPECT(after.size == before.size, 1);
+        EXPECT(gfx_image_load("/tmp/gfxtest.bmp", &again, NULL), 0);
+        if (again.pixels != NULL) {
+            EXPECT(again.width == 48 && again.height == 48, 1);
+            gfx_surface_free(&again);
+        }
         file_delete("/tmp/gfxtest.bmp");
         gfx_surface_free(&icon);
     }

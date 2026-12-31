@@ -9,8 +9,9 @@
  * thread that hands its list to the batch library (transfer/batch.c) and
  * follows it to its end, so the screen never stops. One runs at a time
  * (JOBS_AT_ONCE: every desktop job writes to the desktop's disk, where
- * transferk runs one job at a time anyway); the others wait in a queue
- * and start in the order they came. Nothing is refused for being busy.
+ * transferk runs one job at a time anyway), and beside them at most
+ * TRASH_JOBS_AT_ONCE Deletes; the others wait in a queue and start in the
+ * order they came. Nothing is refused for being busy.
  * Each worker has a transferk connection of its own (tx_header.conn),
  * beside the one transfers.c keeps for the panel.
  *
@@ -195,30 +196,37 @@ static int job_thread(void *argument)
 
 /* ------------------------------------------------------------- the queue -- */
 
-/* Copies and moves running (a Delete's Trash job isn't counted). */
-static size_t running_count(void)
+/* Jobs of one kind running (started, not handed back): copies and moves,
+ * or Deletes' Trash jobs. */
+static size_t running_count(bool trash)
 {
     size_t n = 0;
     for (struct desk_job *j = jobs.first; j != NULL; j = j->next)
-        n += j->started && !j->trash;
+        n += j->started && j->trash == trash;
     return n;
 }
 
 /* Give waiting jobs a worker, oldest first: copies and moves while fewer
- * than JOBS_AT_ONCE run, a Delete at once. */
+ * than JOBS_AT_ONCE run, Deletes while fewer than TRASH_JOBS_AT_ONCE run
+ * (a Delete doesn't wait behind a long copy, but many Deletes in a row -
+ * or a script driving the desktop - no longer start a thread each;
+ * audit 15, r3 F12). */
 static void start_waiting(void)
 {
-    size_t running = running_count();
+    size_t running = running_count(false), trashing = running_count(true);
     for (struct desk_job *j = jobs.first; j != NULL; j = j->next) {
         if (j->started || __atomic_load_n(&j->finished, __ATOMIC_ACQUIRE))
             continue;
-        if (!j->trash && running >= JOBS_AT_ONCE)
+        if (j->trash ? trashing >= TRASH_JOBS_AT_ONCE : running >= JOBS_AT_ONCE)
             continue;
         if (thread_create(&j->thread, job_thread, j) < 0)
             return;                     /* no thread now: the next poll   */
         j->started = true;
         j->start_order = ++jobs.sequence;
-        running += !j->trash;
+        if (j->trash)
+            trashing++;
+        else
+            running++;
     }
 }
 

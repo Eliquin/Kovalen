@@ -50,7 +50,9 @@ struct gfx_gif {
     uint32_t global[256];
     uint32_t global_count;
     uint8_t *indexes;               /* one frame's palette indexes          */
-    uint32_t *saved;                /* the canvas before a disposal-3 frame */
+    uint32_t *saved;                /* the canvas before a disposal-3 frame
+                                       (only saved_rect of it is kept)      */
+    struct gfx_rect saved_rect;     /* the part of the canvas it drew on    */
     struct gfx_rect last;           /* the last frame's rectangle...        */
     int      last_disposal;         /* ...and what to do with it            */
     const struct gfx_decode_options *options;

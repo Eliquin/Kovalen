@@ -9,7 +9,8 @@
  *   wmtest gone     opens a window and waits for WM_EVENT_GONE (the
  *                   kernel test kills the desktop meanwhile)
  *   wmtest frames   frame pacing: callbacks once per frame at the period,
- *                   none while hidden, a fast program paced, a stalled one
+ *                   none while hidden, a hidden window's present answered
+ *                   at once, a fast program paced, a stalled one
  *                   (wmtest stall) holding nobody up, a one-window change
  *                   repainting only its rectangle, no memory growth
  *   wmtest list     the window list: contents, change events, actions on
@@ -63,6 +64,8 @@
  *                   lens (src/proc/desktop_magnifier_test.c): refused
  *                   "not the Magnifier", the lens not shown (exit 3: not
  *                   even connected, as an agent)
+ *   wmtest buffer-size   the library's check of the shared memory under a
+ *                   window buffer (no desktop needed)
  *   wmtest snip-stranger  a program that is not Snip asks for a snip
  *                   (src/proc/desktop_snip_test.c): refused "not Snip",
  *                   no capture (exit 3: not even connected, as an agent)
@@ -915,6 +918,46 @@ static int frames_mode(void)
     CHECK(!next_frame(w, &f, 400));
     CHECK(wm_window_control(wm_window_id(w), WM_ACTION_ACTIVATE) == 0);
     CHECK(next_frame(w, &f, ANSWER_MS));
+
+    /* 3b. A present that damages nothing (its window minimized) is
+     *     answered at once (audit 15, r4 X9): before, its WM_EV_PRESENTED
+     *     waited for some unrelated frame - up to the library's 1 s
+     *     time-out on an idle desktop. A flip window shows it: it is
+     *     ready for the next frame only once the last one is answered. */
+    {
+        int err = 0;
+        struct wm_window *flip = wm_window_open("wmtest acks", 120, 90, WM_FLAG_FLIP, "app",
+                                                &err);
+        CHECK(flip != NULL);
+        if (flip != NULL) {
+            gfx_clear(wm_window_surface(flip), gfx_rgb(0x20, 0x40, 0x60));
+            CHECK(wm_window_present(flip, NULL, 0) == 0);
+            uint64_t until = uptime_ms() + ANSWER_MS;
+            while (!wm_window_ready(flip) && uptime_ms() < until)
+                wm_wait_event(&(struct wm_event){ 0 }, 10);
+            CHECK(wm_window_ready(flip));
+            CHECK(wm_window_control(wm_window_id(flip), WM_ACTION_MINIMIZE) == 0);
+            sleep_ms(300);              /* minimized, and the frames for it done */
+            uint64_t slowest = 0;
+            for (int i = 0; i < 3; i++) {
+                while (wm_wait_event(&(struct wm_event){ 0 }, 0) == 1)
+                    ;
+                gfx_clear(wm_window_surface(flip), gfx_rgb((uint8_t)(0x40 * i), 0x40, 0x60));
+                uint64_t sent = uptime_ms();
+                CHECK(wm_window_present(flip, NULL, 0) == 0);
+                while (!wm_window_ready(flip) && uptime_ms() - sent < 2000)
+                    wm_wait_event(&(struct wm_event){ 0 }, 5);
+                uint64_t took = uptime_ms() - sent;
+                if (took > slowest)
+                    slowest = took;
+                sleep_ms(150);
+            }
+            printf("wmtest frames: a hidden window's present answered within %lu ms\n",
+                   (unsigned long)slowest);
+            CHECK(slowest < 300);
+            wm_window_close(flip);
+        }
+    }
 
     /* 4. Only the change is repainted and copied: a 20 x 20 square. Both
      *    ways the frames can fall (K844): the present and the frame
@@ -3031,10 +3074,49 @@ static int keys_fit_mode(const char *path)
     return failures > 0;
 }
 
+/* The library's check of the window buffers the desktop sends (audit 15,
+ * r2 F9): shared memory smaller than the sizes say is refused before it
+ * is mapped, a flip window's buffer must hold both frames. No desktop
+ * needed: the check is on memory we make here. */
+static int buffer_size_mode(void)
+{
+    int shm = shm_create(4096);
+    if (shm < 0) {
+        printf("wmtest buffer-size: shm_create: %d\n", shm);
+        return 1;
+    }
+    int bad = 0;
+#define BUFFER_EXPECT(call, want) do { int got_ = (call); if (got_ != (want)) { \
+        printf("wmtest buffer-size: %s = %d, expected %d\n", #call, got_, want); bad++; } } while (0)
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 32, 32, 1), 0);           /* exactly 4096 */
+    BUFFER_EXPECT(wm_buffer_fits(shm, 16, 32, 32, 1), 0);           /* stride wider */
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 33, 32, 1), -EMSGSIZE);   /* a row too many */
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 32, 33, 1), -EMSGSIZE);
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 32, 32, 2), -EMSGSIZE);   /* flip: two frames */
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 16, 32, 2), 0);
+    BUFFER_EXPECT(wm_buffer_fits(shm, 4096, 4096, 4096, 1), -EMSGSIZE);
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 32, 16, 1), -EINVAL);     /* stride < width */
+    BUFFER_EXPECT(wm_buffer_fits(shm, 0, 32, 32, 1), -EINVAL);
+    BUFFER_EXPECT(wm_buffer_fits(shm, 32, 32, 32, 3), -EINVAL);
+    BUFFER_EXPECT(wm_buffer_fits(shm, WM_WINDOW_MAX_SIDE + 1, 1, WM_WINDOW_MAX_SIDE + 1, 1),
+                  -EINVAL);
+    int port = port_create();
+    if (port >= 0) {
+        BUFFER_EXPECT(wm_buffer_fits(port, 1, 1, 1, 1) < 0, 1);     /* not shared memory */
+        handle_close(port);
+    }
+#undef BUFFER_EXPECT
+    handle_close(shm);
+    printf("wmtest buffer-size: %s\n", bad == 0 ? "ok" : "FAILED");
+    return bad != 0;
+}
+
 int main(int argc, char **argv)
 {
     int r;
-    if (argc == 2 && strcmp(argv[1], "raw") == 0)
+    if (argc == 2 && strcmp(argv[1], "buffer-size") == 0)
+        r = buffer_size_mode();
+    else if (argc == 2 && strcmp(argv[1], "raw") == 0)
         r = raw_mode();
     else if (argc == 2 && strcmp(argv[1], "gone") == 0)
         r = gone_mode();

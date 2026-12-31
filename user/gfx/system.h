@@ -52,7 +52,9 @@ int gfx_image_load(const char *path, struct gfx_surface *out, const char **detai
 int gfx_file_read_all(const char *path, size_t max, uint8_t **data, size_t *size);
 
 /* Save rectangle r of s as a BMP (alpha: keep transparency, 32-bit;
- * else 24-bit). Replaces the file if it exists. 0 or a negative error. */
+ * else 24-bit). Replaces the file if it exists, as a safe save
+ * (file_save_atomic): on any failure, or a power cut, the old file stays
+ * whole. 0 or a negative error. */
 int gfx_image_save(const char *path, const struct gfx_surface *s, struct gfx_rect r,
                    bool alpha);
 

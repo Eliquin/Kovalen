@@ -49,6 +49,7 @@ struct client clients[MAX_CLIENTS];
 #define RETRY_MS        10      /* a busy program's backlog: try again    */
 #define REAP_MS         1000    /* look for finished children this often  */
 #define SETTINGS_MS     2000    /* look for changed settings this often    */
+#define WALLPAPER_START_WAIT_MS 2000 /* the first picture, before the first frame */
 #define WALLPAPER_DEFAULT "/res/wallpaper.png"
 
 /* ============================================================ clients == */
@@ -1385,6 +1386,36 @@ static bool read_input(void)
     }
 }
 
+/* ============================================================= the beat == */
+
+uint64_t desk_beat_after(uint64_t period)
+{
+    uint64_t at = desktop.now + (period > DESK_BEAT_EARLY_MS ? period - DESK_BEAT_EARLY_MS : 0);
+    return (at + DESK_BEAT_MS - 1) / DESK_BEAT_MS * DESK_BEAT_MS;
+}
+
+uint64_t desk_beat_wait(uint64_t period)
+{
+    uint64_t at = desk_beat_after(period);
+    return at > desktop.now ? at - desktop.now : 0;
+}
+
+/*
+ * A wait the loop is about to make, of a second or more, ends on the beat
+ * instead (up to DESK_BEAT_EARLY_MS early, or later by less than a beat):
+ * a time-out of a poll that counts "1000 ms from now" on its own clock
+ * (transferk's, transfers.c) is folded into the beat's wake-up. Shorter
+ * waits (animations, a pop-up's delay) are left alone.
+ */
+static uint64_t on_the_beat(uint64_t timeout)
+{
+    if (timeout == UINT64_MAX || timeout < DESK_BEAT_MS - DESK_BEAT_EARLY_MS)
+        return timeout;
+    if (timeout > UINT64_MAX / 2)
+        return timeout;
+    return desk_beat_wait(timeout);
+}
+
 /* =========================================================== start-up == */
 
 /*
@@ -1394,49 +1425,10 @@ static bool read_input(void)
  *                    "fit"     all of it, on the gradient (bands at the sides)
  *                    "stretch" the screen's shape, whatever the picture's
  * Behind it (and instead of it, when there is none or it can't be read) a
- * plain Windows 7-like blue gradient. Painted into the surface the desktop
- * keeps; nothing else changes, so a failure leaves a usable desktop.
+ * plain Windows 7-like blue gradient. The picture is decoded by a worker
+ * thread (wallpaper.c: an untrusted file never holds the main loop); the
+ * gradient shows until it is ready, and stays if it can't be shown.
  */
-static void paint_wallpaper(const char *file, const char *fit)
-{
-    struct gfx_surface *wp = &desktop.wallpaper;
-    gfx_fill_gradient(wp, gfx_surface_rect(wp), gfx_rgb(0x1B, 0x5A, 0x9C),
-                      gfx_rgb(0x0A, 0x24, 0x48), GFX_VERTICAL);
-    if (file[0] == '\0')
-        return;
-    struct gfx_surface image;
-    int err = gfx_image_load(file, &image, NULL);
-    if (err < 0) {
-        printf("desktop: can't show the wallpaper %s: %s\n", file, error_name(err));
-        return;
-    }
-    struct gfx_rect src = gfx_surface_rect(&image);
-    struct gfx_rect dst = gfx_surface_rect(wp);
-    int64_t lhs = (int64_t)image.width * desktop.height;
-    int64_t rhs = (int64_t)image.height * desktop.width;
-    if (strcmp(fit, "stretch") == 0) {
-        /* as it is: src and dst are both whole */
-    } else if (strcmp(fit, "fit") == 0) {
-        if (lhs > rhs) {                /* wider: bands above and below */
-            int32_t h = (int32_t)(rhs / image.width);
-            dst = gfx_rect_make(0, (desktop.height - h) / 2, desktop.width, h);
-        } else if (lhs < rhs) {         /* taller: bands at the sides   */
-            int32_t w = (int32_t)(lhs / image.height);
-            dst = gfx_rect_make((desktop.width - w) / 2, 0, w, desktop.height);
-        }
-    } else {                            /* "fill", and anything unknown */
-        if (lhs > rhs) {                /* wider: crop the sides        */
-            int32_t w = (int32_t)(rhs / desktop.height);
-            src = gfx_rect_make((image.width - w) / 2, 0, w, image.height);
-        } else if (lhs < rhs) {         /* taller: crop top and bottom  */
-            int32_t h = (int32_t)(lhs / desktop.width);
-            src = gfx_rect_make(0, (image.height - h) / 2, image.width, h);
-        }
-    }
-    if (src.w > 0 && src.h > 0 && dst.w > 0 && dst.h > 0)
-        gfx_blit_scaled(wp, dst, &image, src, GFX_SCALE_SMOOTH);
-    gfx_surface_free(&image);
-}
 
 /* Before the wallpapers became PNG files they were /res/wallpaper.bmp,
  * dusk.bmp and aurora.bmp; a setting saved then still finds its picture. */
@@ -1463,7 +1455,7 @@ static void update_wallpaper(void)
         return;
     strlcpy(desktop.wallpaper_shown, file, sizeof desktop.wallpaper_shown);
     strlcpy(desktop.wallpaper_fit, fit, sizeof desktop.wallpaper_fit);
-    paint_wallpaper(file, fit);
+    wallpaper_show(file, fit);          /* the gradient now, the picture later */
     damage_all();
 }
 
@@ -1474,9 +1466,13 @@ static bool load_wallpaper(void)
     /* No settings object (out of memory): the defaults, from the fallbacks. */
     desktop.settings = settings_open("desktop");
     desktop.system = settings_open(SYSTEM_PREFS_DOMAIN);
+    desk_settings_init();               /* a short lock wait (saving.c) */
     system_choices_refresh(true);       /* serial 1: differs from all-zero */
     desktop.wallpaper_shown[0] = '\x01';  /* matches no file: paint now */
     update_wallpaper();
+    /* The first frame normally shows the picture; a slow or hostile file
+     * can't hold the start longer than this (it comes when it is ready). */
+    wallpaper_wait(WALLPAPER_START_WAIT_MS);
     return true;
 }
 
@@ -1564,6 +1560,8 @@ static void shut_down(void)
     handle_close(desktop.port);
     handle_close(desktop.input);
     gfx_display_close(&desktop.display);
+    wallpaper_stop();
+    desk_save_flush();                  /* choices still waiting to be saved */
     gfx_surface_free(&desktop.wallpaper);
     settings_close(desktop.settings);
     settings_close(desktop.system);
@@ -1612,6 +1610,15 @@ int main(int argc, char **argv)
                    strcmp(argv[2], "windows") == 0) {
             /* Where closed windows come back (K193), without a screen. */
             return windows_selftest();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
+                   strcmp(argv[2], "wallpaper") == 0) {
+            /* The wallpaper's worker (audit 15, r2 F4), without a screen. */
+            return wallpaper_selftest();
+        } else if (strcmp(argv[i], "--selftest") == 0 && i == 1 && argc == 3 &&
+                   strcmp(argv[2], "saving") == 0) {
+            /* The choices saved after a burst, the short lock wait (audit
+             * 15, r4 X5), in /tmp. */
+            return saving_selftest();
         } else if (strcmp(argv[i], "--run-startup") == 0 && i == 1 &&
                    (argc == 2 || (argc == 4 && strcmp(argv[2], "--measure") == 0))) {
             /* The startup apps alone, without a screen (tests; by hand):
@@ -1629,7 +1636,8 @@ int main(int argc, char **argv)
             return startup_apps_run(false, measure);
         } else {
             printf("usage: desktop [--stats]   (--stats: show frame times, as Super+F)\n"
-                   "       desktop --selftest [trash-rename | places | jobs | windows]\n"
+                   "       desktop --selftest [trash-rename | places | jobs | windows | wallpaper |\n"
+                   "                          saving]\n"
                    "       desktop --selftest dialogs [--golden-out DIR]\n"
                    "       desktop --selftest shell [--golden-out DIR]\n"
                    "                         the desktop's dialogs and their pictures\n"
@@ -1649,8 +1657,8 @@ int main(int argc, char **argv)
     if (stats)
         stats_overlay_toggle();
 
-    uint64_t next_reap = desktop.now + REAP_MS;
-    uint64_t next_settings = desktop.now + SETTINGS_MS;
+    uint64_t next_reap = desk_beat_after(REAP_MS);
+    uint64_t next_settings = desk_beat_after(SETTINGS_MS);
     bool frames_shown = false, told_ready = false;
     while (!desktop.quit) {
         desktop.now = uptime_ms();
@@ -1701,6 +1709,15 @@ int main(int argc, char **argv)
         t = launcher_tick();            /* K1035: a drag's edge scrolling */
         if (t < timeout)
             timeout = t;
+        t = desk_save_tick();           /* choices saved after a burst (saving.c) */
+        if (t < timeout)
+            timeout = t;
+        t = wallpaper_tick();           /* a picture decoded by the worker */
+        if (t < timeout)
+            timeout = t;
+        t = portal_tick();              /* a root dialog's queued finish */
+        if (t < timeout)
+            timeout = t;
         if (desktop.now >= next_reap) {
             apps_reap();
             portal_reap();
@@ -1708,7 +1725,7 @@ int main(int argc, char **argv)
             portal_mic();
             portal_camera();
             portal_stop_key();
-            next_reap = desktop.now + REAP_MS;
+            next_reap = desk_beat_after(REAP_MS);
         }
         /* The root dialog holds the screen while it is up (K484): each
          * pass, after whatever the last batch of messages changed. */
@@ -1733,10 +1750,11 @@ int main(int argc, char **argv)
                 notify_settings_changed();  /* pop-ups, their place ([notifications]) */
             }
             system_choices_refresh(settings_refresh(desktop.system));
-            next_settings = desktop.now + SETTINGS_MS;
+            next_settings = desk_beat_after(SETTINGS_MS);
         }
         if (next_settings - desktop.now < timeout)
             timeout = next_settings - desktop.now;
+        timeout = on_the_beat(timeout);
 
         /* Busy programs' backlogs: retry soon. */
         for (int i = 0; i < MAX_CLIENTS; i++)
@@ -1797,6 +1815,17 @@ int main(int argc, char **argv)
             }
             told_ready = true;
             boot_warning_once();
+        }
+
+        /* Presents that damaged nothing are answered now, not at some
+         * later frame (compose.c), and what that queued is sent. */
+        if (compose_ack_idle()) {
+            for (int i = 0; i < MAX_CLIENTS; i++)
+                if (clients[i].used)
+                    flush_backlog(&clients[i]);
+            remove_doomed();
+            if (desktop.quit)
+                break;
         }
 
         /* Sleep until something happens. */

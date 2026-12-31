@@ -99,7 +99,7 @@ void layout_choose(enum desktop_layout layout)
     if (desktop.settings != NULL) {
         settings_set_string(desktop.settings, "layout", "style",
                             layout == LAYOUT_CLASSIC ? "classic" : "pantheon");
-        settings_save(desktop.settings);
+        desk_save_soon();               /* saving.c: off the screen's path */
     }
     if (layout != desktop.layout)
         layout_apply(layout);

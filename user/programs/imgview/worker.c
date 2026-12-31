@@ -354,7 +354,13 @@ static void job_scaled(const uint8_t *data, size_t size, const struct file_info 
     struct gfx_surface thumb;
     struct gfx_image_info info;
     memset(&info, 0, sizeof info);
-    int r = gfx_image_thumbnail(data, size, max_w, max_h, &thumb, &info);
+    /* With the progress function, so a CANCEL stops a slow decode (a big
+     * progressive JPEG, a hostile file) instead of waiting it out; the
+     * thumbnail's own memory limit applies (gfx/image.h). */
+    struct gfx_decode_options o;
+    memset(&o, 0, sizeof o);
+    o.progress = on_progress;
+    int r = gfx_image_thumbnail_with(data, size, max_w, max_h, &o, &thumb, &info);
     check_cancel();
     if (r == GFX_IMAGE_OK && cancelled)
         r = GFX_IMAGE_CANCELLED;

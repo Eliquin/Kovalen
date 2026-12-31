@@ -100,12 +100,18 @@ struct ticket {
     int      finish_port;               /* a Save's: SEND, or -1           */
     bool     told;                      /* a finish (keep or drop) went to
                                            the portal                      */
+    bool     finish_queued;             /* ... is waiting for room on its
+                                           port (portal_tick sends it)     */
+    bool     finish_commit;             /* ... keep (true) or drop         */
     char     path[FILE_PATH_MAX];       /* the answer's, in pieces         */
     uint32_t path_got;
     bool     placed;                    /* its window was put over the app's */
     uint64_t done_at;                   /* T_DONE since (desktop.now)      */
     char     program[WM_PROGRAM_MAX];   /* the asking program's name (root) */
 };
+
+/* A finish queued on a full portal port is tried again this often. */
+#define PORTAL_FINISH_RETRY_MS 5
 
 /* A portal owes nothing more after T_DONE; one still running this long
  * after is stopped, so a stuck one can't hold a slot for ever. A Save's
@@ -253,25 +259,53 @@ static void answer_saved(int64_t app_pid, uint32_t request, int status)
     client_send(c, &m, sizeof m, -1);
 }
 
-/* Tell a Save's portal to keep or drop the file. False if it can't be. */
+/* One try at sending the queued finish. */
+static void try_finish(struct ticket *t)
+{
+    struct wm_portal_finish m = { { WM_EV_PORTAL_FINISH, 0 }, t->id,
+                                  t->finish_commit ? 1u : 0u };
+    int err = port_send(t->finish_port, &m, sizeof m, NO_HANDLE, 0);
+    if (err == 0)
+        t->told = true;
+    if (err != -EAGAIN)
+        t->finish_queued = false;       /* sent, or it never will be */
+}
+
+/*
+ * Tell a Save's portal to keep or drop the file. False if it can't be.
+ * The portal waits on this port and nothing else, so it is never full for
+ * long - but the main loop never waits for it either (audit 15, r3 F11:
+ * this used to sleep up to 100 ms per ticket, holding every program and
+ * the frame clock): a full port queues the finish, and portal_tick sends
+ * it as soon as there is room, while the portal runs. When the portal
+ * ends first, portal_reap answers what is still owed (-EPIPE), as for any
+ * portal that went.
+ */
 static bool send_finish(struct ticket *t, bool commit)
 {
     if (t->finish_port < 0)
         return false;
-    struct wm_portal_finish m = { { WM_EV_PORTAL_FINISH, 0 }, t->id, commit ? 1u : 0u };
-    /* The portal waits on this port and nothing else: it is never full
-     * for long. One message, so a short retry is enough. */
-    for (int tries = 0; tries < 50; tries++) {
-        int err = port_send(t->finish_port, &m, sizeof m, NO_HANDLE, 0);
-        if (err == 0) {
-            t->told = true;
-            return true;
+    t->finish_commit = commit;
+    t->finish_queued = true;
+    try_finish(t);
+    return t->told || t->finish_queued;
+}
+
+uint64_t portal_tick(void)
+{
+    bool waiting = false;
+    for (int i = 0; i < WM_CHOOSE_TOTAL_MAX; i++) {
+        struct ticket *t = &tickets[i];
+        if (t->state == T_FREE || !t->finish_queued)
+            continue;
+        if (t->finish_port < 0) {
+            t->finish_queued = false;
+            continue;
         }
-        if (err != -EAGAIN)
-            return false;
-        sleep_ms(2);
+        try_finish(t);
+        waiting |= t->finish_queued;
     }
-    return false;
+    return waiting ? PORTAL_FINISH_RETRY_MS : UINT64_MAX;
 }
 
 static void ticket_release(struct ticket *t)
@@ -678,7 +712,7 @@ void portal_reap(void)
                  * removes the temporary file rather than being stopped
                  * with it (K485). */
                 if (t->state == T_DONE && t->mode == WM_CHOOSE_SAVE && t->finish_port >= 0 &&
-                    !t->told)
+                    !t->told && !t->finish_queued)
                     (void)send_finish(t, false);
                 if (t->state == T_DONE && desktop.now - t->done_at > DONE_GRACE_MS)
                     (void)kill(t->portal_pid);  /* reaped next time */
@@ -686,6 +720,7 @@ void portal_reap(void)
             }
             t->ended = true;
             t->ended_at = desktop.now;
+            t->finish_queued = false;   /* nobody left to tell */
             if (t->finish_port >= 0) {
                 handle_close(t->finish_port);
                 t->finish_port = -1;

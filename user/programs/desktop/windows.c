@@ -2028,6 +2028,36 @@ int windows_selftest(void)
           window_place_recall(&other, "window 3", work, &f, &max),
           "the new one and the rest are there");
 
+    /* Audit 15, r4 X10: a bare window (see-through corners) never hides
+     * the window under it; a full-screen one (opaque) does. */
+    {
+        struct gfx_surface saved_frame = desktop.display.frame;
+        struct window *saved_stack[2] = { stack[0], stack[1] };
+        int saved_count = stack_count;
+        desktop.display.frame.width = 1280;
+        desktop.display.frame.height = 800;
+        struct window low = test_window("low", gfx_rect_make(200, 200, 300, 200));
+        struct window top = test_window("top", gfx_rect_make(100, 100, 600, 500));
+        low.used = top.used = true;
+        top.bare = true;
+        stack[0] = &low;
+        stack[1] = &top;
+        stack_count = 2;
+        CHECK(!window_hides(&top, low.frame) && window_visible(&low),
+              "a bare window on top doesn't hide the one under it");
+        top.bare = false;
+        top.fullscreen = true;
+        CHECK(window_hides(&top, low.frame) && !window_visible(&low),
+              "an opaque full-screen window on top hides it");
+        top.minimized = true;
+        CHECK(!window_hides(&top, low.frame) && window_visible(&low),
+              "a minimized one hides nothing");
+        stack[0] = saved_stack[0];
+        stack[1] = saved_stack[1];
+        stack_count = saved_count;
+        desktop.display.frame = saved_frame;
+    }
+
     int failures = selftest_failures();
     printf("desktop selftest windows: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;

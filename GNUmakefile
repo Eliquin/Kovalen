@@ -1114,6 +1114,8 @@ include tools/fuzz/shortcut/fuzz.mk
 # ... and of the transfer engine's journal, read and resumed (TR1); adds
 # fuzz-transfer-quick.
 include tools/fuzz/transfer/fuzz.mk
+# ... and of the picture decoders (audit 15); adds fuzz-images-quick.
+include tools/fuzz/images/fuzz.mk
 
 # --- host tests: kernel library code checked on the build machine ---------
 # tests/host/string_test.c checks memcpy/memmove/memset (src/lib/string.c)
@@ -1573,6 +1575,25 @@ font-host-test: build/host/font_test $(FONTS)
 	@build/host/font_test res/fonts/fonts.kfp
 	@build/host/font_test res/fonts/display.kfp --display
 host-tests: font-host-test
+
+# The picture decoders' resource limits (tests/host/image_limits_test.c;
+# audit 15): the JPEG decompression bomb, every decoder within its
+# max_memory, a PNG with too little data, the JPEG DC prediction's
+# overflow, a GIF's disposal-3 frames, a thumbnail cancelled.
+IMAGE_HOST_SOURCES := $(addprefix user/gfx/,image.c inflate.c png.c jpeg.c gif.c exif.c bmp.c \
+                        surface.c blit.c)
+build/host/image_limits_test: tests/host/image_limits_test.c $(IMAGE_HOST_SOURCES) \
+                              $(wildcard user/gfx/*.h) GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	    -fno-sanitize-recover=all -Isrc -Iuser/include -Iuser \
+	    tests/host/image_limits_test.c $(IMAGE_HOST_SOURCES) -lm -o $@
+.PHONY: image-limits-host-test
+image-limits-host-test: build/host/image_limits_test
+	@printf '==> host check: '; build/host/image_limits_test > build/host/image_limits.log 2>&1 && \
+	    tail -n 1 build/host/image_limits.log || { cat build/host/image_limits.log; exit 1; }
+host-tests: image-limits-host-test
 
 # The login and lock screens' shared drawing (tests/host/login_test.c;
 # user/programs/login/backdrop.c): the first stage's golden images (the

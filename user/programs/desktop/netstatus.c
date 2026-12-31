@@ -100,7 +100,7 @@ uint64_t net_status_tick(void)
         return POLL_MS;
     if (desktop.now < ns.next_poll)
         return ns.next_poll - desktop.now;
-    ns.next_poll = desktop.now + POLL_MS;
+    ns.next_poll = desk_beat_after(POLL_MS);    /* on the desktop's beat */
     wifi_poll();
     struct net_status now;
     if (net_status(&now) < 0)
