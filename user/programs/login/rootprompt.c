@@ -104,16 +104,20 @@ void login_root_layout(const struct login_root_view *v, struct login_root_layout
     int32_t title_h = f.huge->line_height;
     int32_t note_h = gfx_text_wrapped_height(f.small, LOGIN_ROOT_NOTE, inner);
     int32_t label_h = f.small->line_height;
-    int32_t who_h = gfx_text_wrapped_height(f.bold, who, inner);
+    int32_t box_pad = px(v, 10);
+    /* The asker's path and title (its own words, partly) in a box of
+     * their own, below the kernel's marks (second review N3): wrapped on a
+     * space or '/', they can't form a line that reads as a mark. */
+    int32_t who_h = gfx_text_wrapped_height(f.bold, who, inner - 2 * box_pad);
     int32_t mark_h = gfx_text_wrapped_height(f.small, mark_text(v), inner);
     int32_t agent_h = v->agent != NULL && v->agent[0] != '\0' ? f.small->line_height : 0;
-    int32_t box_pad = px(v, 10);
     int32_t what_h = gfx_text_wrapped_height(f.body, v->what, inner - 2 * box_pad);
     int32_t field_h = px(v, FIELD_H), line_h = f.small->line_height;
     int32_t button_h = px(v, BUTTON_H);
     /* A new account's two fields (K1401), above root's. */
     int32_t new_h = v->new_account ? 2 * (label_h + field_h) + gap + gap * 2 : 0;
-    int32_t h = pad + title_h + gap / 2 + note_h + gap * 2 + label_h + who_h + mark_h +
+    int32_t h = pad + title_h + gap / 2 + note_h + gap * 2 + label_h + who_h + 2 * box_pad +
+                gap / 2 + mark_h +
                 agent_h + gap * 2 + label_h + what_h + 2 * box_pad + gap * 2 + new_h + label_h +
                 field_h + gap / 2 + line_h + gap * 2 + button_h + pad;
     int32_t x = (v->width - w) / 2;
@@ -151,12 +155,13 @@ void login_root_layout(const struct login_root_view *v, struct login_root_layout
     cy += note_h + gap * 2;
     l->who_label = gfx_rect_make(cx, cy, inner, label_h);
     cy += label_h;
-    l->who = gfx_rect_make(cx, cy, inner, who_h);
-    cy += who_h;
     l->mark = gfx_rect_make(cx, cy, inner, mark_h);
     cy += mark_h;
     l->agent = gfx_rect_make(cx, cy, inner, agent_h);
-    cy += agent_h + gap * 2;
+    cy += agent_h + gap / 2;
+    l->who_box = gfx_rect_make(cx, cy, inner, who_h + 2 * box_pad);
+    l->who = gfx_rect_make(cx + box_pad, cy + box_pad, inner - 2 * box_pad, who_h);
+    cy += who_h + 2 * box_pad + gap * 2;
     l->what_label = gfx_rect_make(cx, cy, inner, label_h);
     cy += label_h;
     l->what_box = gfx_rect_make(cx, cy, inner, what_h + 2 * box_pad);
@@ -340,7 +345,6 @@ void login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
                      color(v, KUI_C_TEXT_3));
     char who[512];
     login_root_who(v, who, sizeof who);
-    gfx_draw_text_wrapped(s, f.bold, l.who, who, GFX_ALIGN_LEFT, text);
     gfx_draw_text_wrapped(s, f.small, l.mark, mark_text(v), GFX_ALIGN_LEFT,
                           color(v, v->system ? KUI_C_GOOD : KUI_C_WARNING));
     if (l.agent.h > 0) {
@@ -348,6 +352,9 @@ void login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
         snprintf(line, sizeof line, "An agent's program: %s", v->agent);
         gfx_draw_text_in(s, f.small, l.agent, line, GFX_ALIGN_LEFT, color(v, KUI_C_AGENT));
     }
+    gfx_draw_round_rect(s, l.who_box, px(v, 6), v->high_contrast ? 2 : 1,
+                        color(v, KUI_C_FIELD_BORDER));
+    gfx_draw_text_wrapped(s, f.bold, l.who, who, GFX_ALIGN_LEFT, text);
 
     gfx_draw_text_in(s, f.small, l.what_label, "To do as root", GFX_ALIGN_LEFT,
                      color(v, KUI_C_TEXT_3));

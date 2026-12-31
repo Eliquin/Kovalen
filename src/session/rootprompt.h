@@ -95,9 +95,14 @@ void rootprompt_tick(void);
  * rescue console took over, the secure screen couldn't start); a grant
  * not yet collected is dropped the same way. */
 void rootprompt_refuse(int err, const char *why);
+/* The secure screen `pid` presented a frame (proc/syscall_display.c): the
+ * request it shows is on the display from now (Ctrl+Alt+Del arms
+ * LOGIN_SECURE_ROOT_ARM_MS after the first one). */
+void rootprompt_presented(int64_t pid);
 /* Ctrl+Alt+Del from the kernel's keyboard path (secure.c's handler): the
  * request on the screen may take root's password now, if the screen has
- * shown it for LOGIN_SECURE_ROOT_ARM_MS (K1400 review F1). */
+ * shown it on the display for LOGIN_SECURE_ROOT_ARM_MS (K1400 review F1,
+ * review 2 N2: from its first frame, rootprompt_presented). */
 void rootprompt_attention(void);
 /* The session ended: nothing is kept. */
 void rootprompt_logged_out(void);
@@ -157,6 +162,11 @@ int64_t rootprompt_test_answer_new(int64_t pid, const struct login_root_new_pass
                                    const char *password, uint64_t request);
 /* Mark the test request as one that creates an account. */
 /* Has Ctrl+Alt+Del opened the request's password field? */
+/* Nothing of a new account's password is kept in the prompt's state. */
+bool rootprompt_test_fresh_empty(void);
+/* How many times root's password was handed to accountk from a secure
+ * screen's answer (accountk's back-off is off in the tests). */
+uint64_t rootprompt_test_root_checks(void);
 bool rootprompt_test_attended(void);
 uint64_t rootprompt_test_wait(int64_t dialog, int64_t desktop, int64_t asker,
                               const struct rootprompt_job *job);

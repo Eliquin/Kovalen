@@ -1020,7 +1020,10 @@ sees, and a screen only the kernel can call up.**
   the request: `LOGIN_SECURE_ROOT_ATTENDED` in what INFO returns); no
   program receives it, so a program's copy of the prompt can never open
   its field. A press counts only `LOGIN_SECURE_ROOT_ARM_MS` (0.7 s)
-  after the screen took the request - a press from before it showed
+  after the screen's first frame with the request is on the display
+  (the display tells the prompt, `rootprompt_presented`; second review
+  N2: a press on a program's copy while the real screen was still
+  starting doesn't count) - a press from before it showed
   doesn't - and each request needs its own. A password sent before it
   is refused unchecked (-ENOTREADY: no wrong try counted against root);
   Cancel and Esc need no press. What Ctrl+Alt+Del does: on the root
@@ -1034,13 +1037,16 @@ sees, and a screen only the kernel can call up.**
   the secure screen"; K1401): a create request (flag
   `LOGIN_SECURE_ROOT_NEW_ACCOUNT`) shows the new account's password,
   twice, above root's, behind the same press. The screen checks the
-  rules first (at least `LOGIN_NEW_PASSWORD_MIN`, the same twice, a
+  rules first (at least `LOGIN_NEW_PASSWORD_MIN` characters, the same twice, a
   clear message, the second field emptied) and answers with a `struct
   login_root_new_password` in `LOGIN_SECURE_ROOT_ANSWER`; the kernel
   checks it again before root's password (-EINVAL ended and the same,
-  -ERANGE too short, neither counted against root), refuses a create
+  -ERANGE fewer than 4 characters, a control byte or root's built-in
+  password - accountk's own rule, so the job never fails on it - neither
+  counted against root), refuses a create
   answer without it and any other answer with it (-EINVAL), keeps it
-  with the grant, wipes it on every end, and gives it to `settings
+  with the grant, wipes it on every end (a grant dropped by a lock
+  included, at once), and gives it to `settings
   --create-account` as its standard input on a pipe the kernel makes and
   closes (session/rootrun.c `give_new_password`). The request must ask
   for the job's input to be inherited (`PIPE_SPAWN_INHERIT`, else

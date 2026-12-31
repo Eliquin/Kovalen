@@ -86,7 +86,9 @@ static struct {
     uint64_t deadline;                  /* uptime: runs out / dropped       */
     int      refusal;                   /* REFUSED: the dialog's answer     */
     uint32_t uid;                       /* the person, for the log          */
-    uint64_t shown_at;                  /* uptime the screen took it        */
+    uint64_t shown_at;                  /* uptime of the screen's first frame
+                                         * on the display with it (0: none
+                                         * yet; review 2 N2)                */
     bool     new_account;               /* it creates an account (K1401)    */
     char     fresh[LOGIN_ROOT_NEW_PASSWORD_MAX + 1]; /* GRANTED: that account's
                                          * password, typed on the screen, for
@@ -139,6 +141,7 @@ static bool end_request(uint64_t seq, int err, const char *why)
         st.refusal = err;
         st.seq = next_seq++;            /* a late answer to it changes nothing */
         st.deadline = timer_uptime_ms() + ROOTPROMPT_COLLECT_MS;
+        secure_zero(st.fresh, sizeof st.fresh);     /* nothing kept (N4) */
     }
     spin_unlock_irqrestore(&prompt_lock, f);
     if (ours)
@@ -279,6 +282,10 @@ int rootprompt_describe_asker(int64_t pid, uint32_t person_uid, struct login_sec
     process_put(p);
     return err;
 }
+
+#ifndef KOVALEN_RELEASE
+static uint64_t root_checks;            /* rootprompt_test_root_checks() */
+#endif
 
 static struct mutex begin_mutex = MUTEX_INIT(begin_mutex, "root prompt begin");
 static int64_t begin_locked(struct process *me, const struct login_root_ask *ask,
@@ -487,7 +494,7 @@ static bool bind_locked(int64_t pid, uint64_t request)
     if (st.phase == ROOTPROMPT_WAITING && st.screen == 0) {
         st.phase = ROOTPROMPT_SHOWN;
         st.screen = pid;
-        st.shown_at = timer_uptime_ms();
+        st.shown_at = 0;                /* armed from its first frame (N2) */
     }
     return st.phase == ROOTPROMPT_SHOWN && st.screen == pid;
 }
@@ -514,12 +521,26 @@ void rootprompt_screen_ended(void)
  * counts for the request on the screen if that screen has had it for
  * LOGIN_SECURE_ROOT_ARM_MS - a press from before it showed, or in its
  * first moment, does not (owner, 31 December 2026, K1400 review F1). */
+void rootprompt_presented(int64_t pid)
+{
+    /* The screen showing the request has put a frame on the display: from
+     * now on the person can see it, and only from now does the 0.7 s
+     * before a Ctrl+Alt+Del counts (second review N2: a press on a
+     * program's copy while the real screen was still starting must not
+     * open the real field). Only the first frame for this request. */
+    uint64_t now = timer_uptime_ms();
+    uint64_t f = spin_lock_irqsave(&prompt_lock);
+    if (pid != 0 && st.phase == ROOTPROMPT_SHOWN && st.screen == pid && st.shown_at == 0)
+        st.shown_at = now != 0 ? now : 1;
+    spin_unlock_irqrestore(&prompt_lock, f);
+}
+
 void rootprompt_attention(void)
 {
     uint64_t now = timer_uptime_ms();
     uint64_t f = spin_lock_irqsave(&prompt_lock);
     if (st.phase == ROOTPROMPT_SHOWN && st.screen != 0 && session_is_secure_screen(st.screen) &&
-        now >= st.shown_at + LOGIN_SECURE_ROOT_ARM_MS)
+        st.shown_at != 0 && now >= st.shown_at + LOGIN_SECURE_ROOT_ARM_MS)
         st.attended = true;
     spin_unlock_irqrestore(&prompt_lock, f);
 }
@@ -538,6 +559,9 @@ void rootprompt_refuse(int err, const char *why)
         st.refusal = err;
         st.seq = next_seq++;
         st.deadline = timer_uptime_ms() + ROOTPROMPT_COLLECT_MS;
+        /* A new account's password goes with the grant at once (second
+         * review N4), not when the dialog collects the refusal. */
+        secure_zero(st.fresh, sizeof st.fresh);
     }
     spin_unlock_irqrestore(&prompt_lock, f);
     if (granted)
@@ -583,7 +607,13 @@ void rootprompt_tick(void)
         return;
     }
     if (open) {
-        if (now >= deadline)
+        /* A lock (or the rescue console) that came while the request was
+         * being begun - after begin's check, before WAITING - found
+         * nothing to refuse (second review N5): refused here, so no second
+         * secure screen asks for root's password right after an unlock. */
+        if (session_locked() || session_rescue_active())
+            end_request(seq, -ECANCELED, "the session was locked");
+        else if (now >= deadline)
             end_request(seq, -ETIMEDOUT, "no answer in time");
         else if (!alive(asker))
             end_request(seq, -ECANCELED, "the program that asked has ended");
@@ -709,7 +739,9 @@ int64_t rootprompt_answer(int64_t pid, const char *user_password, uint64_t reque
 
 /* A new account's password as typed twice on the screen (K1401): the
  * kernel's rules, before root's password is looked at. 0, -EINVAL (not
- * ended inside its field, or not the same twice), -ERANGE (too short). */
+ * ended inside its field, or not the same twice), -ERANGE (fewer than
+ * LOGIN_NEW_PASSWORD_MIN characters, a control byte, or root's built-in
+ * password: account_new_password_acceptable). */
 int rootprompt_new_password_ok(const struct login_root_new_password *n)
 {
     if (memchr(n->password, '\0', sizeof n->password) == NULL ||
@@ -717,7 +749,16 @@ int rootprompt_new_password_ok(const struct login_root_new_password *n)
         return -EINVAL;
     if (strcmp(n->password, n->again) != 0)
         return -EINVAL;
-    if (strlen(n->password) < LOGIN_NEW_PASSWORD_MIN)
+    /* The accounts' own rule (no control byte - a newline would cut the
+     * line `settings --create-account` reads - and not root's built-in
+     * password), and the minimum in characters, not bytes (second review
+     * N6): refused here, before root's grant is spent on a job that would
+     * fail. */
+    size_t characters = 0;
+    for (const char *c = n->password; *c != '\0'; c++)
+        if (((unsigned char)*c & 0xC0) != 0x80)
+            characters++;
+    if (characters < LOGIN_NEW_PASSWORD_MIN || !account_new_password_acceptable(n->password))
         return -ERANGE;
     return 0;
 }
@@ -780,6 +821,12 @@ static int64_t answer_from(int64_t pid, const struct login_root_new_password *us
         secure_zero(&fresh, sizeof fresh);
         return got == -ENAMETOOLONG ? -EACCES : (int)got;
     }
+#ifndef KOVALEN_RELEASE
+    /* Every time root's password reaches accountk from here (tests: the
+     * gates before it - Ctrl+Alt+Del, the new account's rules - must
+     * keep a refused answer from ever counting; second review N1). */
+    __atomic_add_fetch(&root_checks, 1, __ATOMIC_RELAXED);
+#endif
     int verdict = account_must_change_password("root") ? -ENOKEY
                 : account_check_password("root", secret, NULL);
     secure_zero(secret, sizeof secret);
@@ -851,6 +898,22 @@ int64_t rootprompt_test_collect(int64_t dialog, const struct rootprompt_job *job
     uint32_t uid = st.uid;
     spin_unlock_irqrestore(&prompt_lock, f);
     return r == 0 ? still_wanted(dialog, uid, asker, desktop) : r;
+}
+
+bool rootprompt_test_fresh_empty(void)
+{
+    uint64_t f = spin_lock_irqsave(&prompt_lock);
+    bool empty = true;
+    for (size_t i = 0; i < sizeof st.fresh; i++)
+        if (st.fresh[i] != 0)
+            empty = false;
+    spin_unlock_irqrestore(&prompt_lock, f);
+    return empty;
+}
+
+uint64_t rootprompt_test_root_checks(void)
+{
+    return __atomic_load_n(&root_checks, __ATOMIC_RELAXED);
 }
 
 bool rootprompt_test_attended(void)

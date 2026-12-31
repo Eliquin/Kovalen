@@ -1600,22 +1600,25 @@ carries this into apps:
   carries a password is the old way: refused (-EPERM) and logged.
   The secure screen answers only the request it was started for (by
   number), shows the asking program's path with any byte the shown-text
-  rule refuses as `\xNN`, counts no key or click for its first 0.7 s
+  rule refuses as `\xNN`, in a box of its own below the kernel's marks
+  (so its own text, wrapped on a space or '/', can't pose as a mark;
+  second review N3), counts no key or click for its first 0.7 s
   (nor a key held from before), and offers Cancel only if the card can't
   fit the screen; a job longer than 12 rows is refused (-E2BIG, "too long
   to show whole on the secure screen"), as is any request while the
   session is locked (K1400 review). Root's password field opens only
   after the person presses Ctrl+Alt+Del on the secure screen (owner, 31
   December 2026: "Require Ctrl Alt Del"): the key no program ever
-  receives, noted by the kernel itself, 0.7 s after the screen showed
-  the request at the earliest and once per request. Until then the
+  receives, noted by the kernel itself, 0.7 s after the screen's first
+  frame with the request reached the display at the earliest and once
+  per request. Until then the
   field says "Locked: press Ctrl+Alt+Del" and typing goes nowhere; on a
   program's copy the same press brings up the real secure screen
   instead (docs/SERVICES.md section 14).
   A request that creates an account (K1401) shows two more fields above
   root's, "The new account's password" and "The same again", locked
   behind the same press; the screen checks them first (at least
-  LOGIN_NEW_PASSWORD_MIN characters, the same twice: "The two new
+  LOGIN_NEW_PASSWORD_MIN characters - not bytes - the same twice: "The two new
   passwords are not the same", the second field emptied, nothing asked
   of the kernel) and sends them with root's (`LOGIN_SECURE_ROOT_ANSWER`
   with a `struct login_root_new_password`). The kernel checks them

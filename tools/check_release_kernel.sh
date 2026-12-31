@@ -12,6 +12,8 @@
 #   - nor the test doors of the root prompt, the root dialog's checks and
 #     the secure screen (K1400 review F9: they forge a request's state, a
 #     grant, a lock, a program posing as the secure screen).
+#   - nor ps2_inject and the PS/2 test doors (K1400 review 2 N7: a key,
+#     Ctrl+Alt+Del included, that no person pressed).
 # Exit 0 when it holds none of these, 1 (with what was found) otherwise.
 set -u
 elf=$1
@@ -27,7 +29,7 @@ for list in kernel_tests kernel_benches; do
     fi
 done
 found=$(printf '%s\n' "$syms" | awk '{ print $3 }' |
-        grep -E '^(powercut_|ktest_volume_|ktest_app_|ktest_option|ktest_name_matches|ktest_run_inner|ktest_at_end|kbench_time|kbench_record|kbench_parallel|cmd_crash$|rootprompt_test_|rootrun_test_|session_secure_test_)' || true)
+        grep -E '^(powercut_|ktest_volume_|ktest_app_|ktest_option|ktest_name_matches|ktest_run_inner|ktest_at_end|kbench_time|kbench_record|kbench_parallel|cmd_crash$|rootprompt_test_|rootrun_test_|session_secure_test_|ps2_inject$|ps2_test_)' || true)
 if [ -n "$found" ]; then
     echo "error: $elf is a release kernel that holds test code:" >&2
     printf '    %s\n' $found >&2

@@ -673,6 +673,12 @@ bool ps2_send_async(int port, uint8_t byte)
     return ok;
 }
 
+/* Not in a release kernel (K1400 review 2 N7; GNUmakefile's
+ * RELEASE_VARIANT_SOURCES): ps2_inject could make a key - Ctrl+Alt+Del
+ * included - that no person pressed, and the test doors below replace
+ * the controller's ports. Only kernel tests and benchmarks call them;
+ * tools/check_release_kernel.sh checks they are gone. */
+#ifndef KOVALEN_RELEASE
 /* How long ps2_inject waits for the byte before it to be read. A byte is
  * read within microseconds of its interrupt; 100 ms only bounds a stuck
  * controller. */
@@ -786,6 +792,7 @@ void ps2_test_start_back_off(unsigned tries)
     wait_queue_wake_all(&recovery_queue);   /* (interrupts are off here) */
     spin_unlock_irqrestore(&recovery_lock, flags);
 }
+#endif /* KOVALEN_RELEASE */
 
 bool ps2_recovery_given_up(void)
 {

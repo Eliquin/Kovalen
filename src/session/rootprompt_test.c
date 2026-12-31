@@ -554,7 +554,7 @@ KTEST(root_prompt_waits_for_no_lock_and_drops_stale_grants)
     struct rootprompt_job job = job_of(&req);
     struct login_root_ask a = good_ask();
     int64_t while_locked = 1, granted_locked = 1, granted_refused = 1, granted_gone = 1,
-            granted_desktop = 1, phase_locked = -1;
+            granted_desktop = 1, phase_locked = -1, late_lock = 1, phase_late_lock = -1;
     bool was_locked = false;
     int64_t desktop = session_desktop_pid();
     if (dialog != NULL && asker != NULL) {
@@ -580,6 +580,13 @@ KTEST(root_prompt_waits_for_no_lock_and_drops_stale_grants)
         rootprompt_test_begin(d, desktop, k, &job);
         KCHECK_EQ(rootprompt_test_verdict(0), 0);
         granted_locked = rootprompt_test_collect(d, &job);
+        /* A lock that landed inside begin, after its check (review 2 N5):
+         * the request is left waiting behind the lock; the tick refuses
+         * it, so it never asks right after an unlock. */
+        (void)rootprompt_test_wait(d, desktop, k, &job);
+        rootprompt_tick();
+        phase_late_lock = rootprompt_test_phase();
+        late_lock = rootprompt_test_collect(d, &job);
         session_test_forget();          /* the lock goes with the session */
 
         /* Granted, then the program that asked ended. */
@@ -594,6 +601,8 @@ KTEST(root_prompt_waits_for_no_lock_and_drops_stale_grants)
     end_live(asker);
     KCHECK(dialog != NULL && asker != NULL);
     KCHECK(was_locked);
+    KCHECK_EQ(phase_late_lock, ROOTPROMPT_REFUSED);
+    KCHECK_EQ(late_lock, -ECANCELED);
     KCHECK(!session_locked());
     KCHECK_EQ(while_locked, -ECANCELED);
     KCHECK_EQ(phase_locked, ROOTPROMPT_NONE);
@@ -736,9 +745,9 @@ KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
     struct rootprompt_job ja = job_of(&ra), jb = job_of(&rb);
     static const char wrong[] = "not root's password, ktest";
     bool waiting_press = true, early_press = true, info_opens = true, armed_press = false,
-         second_fresh = true, posed = false;
+         second_fresh = true, posed = false, unseen_press = true;
     int64_t before = 1, second_before = 1, cancel = 1, phase_before = -1, phase_cancel = -1;
-    uint64_t root_wait_before = account_wait_ms("root"), root_wait_after = 1;
+    uint64_t root_wait_before = rootprompt_test_root_checks(), root_wait_after = 1;
     if (dialog != NULL && asker != NULL && screen != NULL) {
         int64_t d = process_pid(dialog), k = process_pid(asker), sp = process_pid(screen);
         int64_t desktop = session_desktop_pid();
@@ -752,11 +761,20 @@ KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
          * up): nothing either. */
         ctrl_alt_del();
         early_press = rootprompt_test_attended();
-        /* A password now: refused, never checked or counted. */
-        before = rootprompt_answer(sp, wrong, a);
+        /* A password now: refused, never checked or counted (in kernel
+         * memory, so a check placed before the gate would really run). */
+        before = rootprompt_test_answer_new(sp, NULL, wrong, a);
         phase_before = rootprompt_test_phase();
-        root_wait_after = account_wait_ms("root");
-        /* Nothing the screen itself calls opens it. */
+        root_wait_after = rootprompt_test_root_checks();
+        /* Long after the screen took it, but before its first frame is
+         * on the display (review 2 N2: a press on a program's copy while
+         * the real screen starts): nothing. */
+        thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
+        ctrl_alt_del();
+        unseen_press = rootprompt_test_attended();
+        /* Its first frame; nothing the screen itself calls opens it. */
+        rootprompt_presented(sp);
+        rootprompt_presented(d);       /* not the screen: nothing */
         thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
         (void)rootprompt_info(sp, NULL);
         info_opens = rootprompt_test_attended();
@@ -770,9 +788,10 @@ KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
         uint64_t b = rootprompt_test_wait(d, desktop, k, &jb);
         session_secure_test_pose(screen, b);
         (void)rootprompt_info(sp, NULL);
+        rootprompt_presented(sp);
         thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
         second_fresh = rootprompt_test_attended();
-        second_before = rootprompt_answer(sp, wrong, b);
+        second_before = rootprompt_test_answer_new(sp, NULL, wrong, b);
         /* Refusing needs no press. */
         cancel = rootprompt_answer(sp, NULL, b);
         phase_cancel = rootprompt_test_phase();
@@ -789,10 +808,12 @@ KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
     KCHECK_EQ(before, -ENOTREADY);
     KCHECK_EQ(phase_before, ROOTPROMPT_SHOWN);
     KCHECK_EQ(root_wait_after, root_wait_before);  /* no wrong try counted */
+    KCHECK(!unseen_press);
     KCHECK(!info_opens);
     KCHECK(armed_press);
     KCHECK(!second_fresh);
     KCHECK_EQ(second_before, -ENOTREADY);
+    KCHECK_EQ(rootprompt_test_root_checks(), root_wait_before);
     KCHECK_EQ(cancel, 0);
     KCHECK_EQ(phase_cancel, ROOTPROMPT_REFUSED);
 }
@@ -814,6 +835,21 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
     strlcpy(n.password, "abc", sizeof n.password);
     strlcpy(n.again, "abc", sizeof n.again);
     KCHECK_EQ(rootprompt_new_password_ok(&n), -ERANGE);    /* too short */
+    /* The accounts' own rule and characters, not bytes (review 2 N6). */
+    static const char *const refused[] = {
+        "\xC3\xA9\xC3\xA9",                 /* two characters in four bytes */
+        "toor",                             /* root's built-in password */
+        "tab\there", "line\nbreak",          /* control bytes: a newline would
+                                             * cut the job's input line */
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        strlcpy(n.password, refused[i], sizeof n.password);
+        strlcpy(n.again, refused[i], sizeof n.again);
+        KCHECK_EQ(rootprompt_new_password_ok(&n), -ERANGE);
+    }
+    strlcpy(n.password, "\xC3\xA9t\xC3\xA9s", sizeof n.password);   /* 4 characters */
+    strlcpy(n.again, n.password, sizeof n.again);
+    KCHECK_EQ(rootprompt_new_password_ok(&n), 0);
     memset(n.password, 'a', sizeof n.password);            /* not ended */
     memcpy(n.again, n.password, sizeof n.again);
     KCHECK_EQ(rootprompt_new_password_ok(&n), -EINVAL);
@@ -828,15 +864,16 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
     memset(got, 'x', sizeof got);
     struct rootprompt_job job = { &req, sizeof req, "Create the account \"sam\"", "Create", true,
                                   got, sizeof got };
-    int64_t without = 1, with_on_other = 1, collected = 1, after = 1, mismatch = 1;
-    uint64_t root_wait_before = account_wait_ms("root"), root_wait_after = 1;
-    bool handed = false, gone = false;
+    int64_t without = 1, with_on_other = 1, collected = 1, after = 1, mismatch = 1, granted = 1;
+    uint64_t root_wait_before = rootprompt_test_root_checks(), root_wait_after = 1;
+    bool handed = false, gone = false, kept_while_granted = false, dropped_wiped = false;
     if (dialog != NULL && asker != NULL && screen != NULL) {
         int64_t d = process_pid(dialog), k = process_pid(asker), sp = process_pid(screen);
         int64_t desktop = session_desktop_pid();
         uint64_t a = rootprompt_test_wait(d, desktop, k, &job);
         session_secure_test_pose(screen, a);
         (void)rootprompt_info(sp, NULL);
+        rootprompt_presented(sp);
         thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
         ctrl_alt_del();
         /* Root's password without the new account's: refused unchecked. */
@@ -848,21 +885,31 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
         strlcpy(slip.password, "sunny day", sizeof slip.password);
         strlcpy(slip.again, "sunny dax", sizeof slip.again);
         mismatch = rootprompt_test_answer_new(sp, &slip, "not root's password, ktest", a);
-        root_wait_after = account_wait_ms("root");
+        root_wait_after = rootprompt_test_root_checks();
         /* As if the screen's answer was right: kept, then handed over once
          * with the grant, and wiped. */
-        KCHECK_EQ(rootprompt_test_verdict_new(0, "sunny day"), 0);
+        granted = rootprompt_test_verdict_new(0, "sunny day");
         collected = rootprompt_test_collect(d, &job);
         handed = strcmp(got, "sunny day") == 0;
         memset(got, 'x', sizeof got);
         after = rootprompt_test_collect(d, &job);
-        gone = got[0] == 'x';                     /* nothing given a second time */
+        gone = got[0] == 'x' && rootprompt_test_fresh_empty();  /* nothing kept or given */
+        /* A grant dropped (a lock before the dialog collected it): the
+         * password goes at once, not when the refusal is collected
+         * (review 2 N4). */
+        rootprompt_test_begin(d, desktop, k, &job);     /* shown, no screen */
+        kept_while_granted = rootprompt_test_verdict_new(0, "sunny day") == 0 &&
+                             !rootprompt_test_fresh_empty();
+        rootprompt_refuse(-ECANCELED, "the session was locked (test)");
+        dropped_wiped = rootprompt_test_fresh_empty();
+        (void)rootprompt_test_collect(d, &job);
 
         /* Another request: a new account's password is no part of it. */
         struct rootprompt_job plain = job_of(&req);
         uint64_t b = rootprompt_test_wait(d, desktop, k, &plain);
         session_secure_test_pose(screen, b);
         (void)rootprompt_info(sp, NULL);
+        rootprompt_presented(sp);
         thread_sleep_ms(LOGIN_SECURE_ROOT_ARM_MS + 100);
         ctrl_alt_del();
         with_on_other = rootprompt_test_answer_new(sp, &n, "not root's password, ktest", b);
@@ -877,9 +924,12 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
     KCHECK_EQ(without, -EINVAL);
     KCHECK_EQ(mismatch, -EINVAL);
     KCHECK_EQ(root_wait_after, root_wait_before);
+    KCHECK_EQ(granted, 0);
     KCHECK_EQ(collected, 0);
     KCHECK(handed);
     KCHECK_EQ(after, -ENOENT);
     KCHECK(gone);
+    KCHECK(kept_while_granted);
+    KCHECK(dropped_wiped);
     KCHECK_EQ(with_on_other, -EINVAL);
 }

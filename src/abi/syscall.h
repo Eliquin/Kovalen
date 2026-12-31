@@ -425,7 +425,9 @@ enum syscall_number {
                                          * before root's password: -EINVAL
                                          * missing or not the same twice,
                                          * -ERANGE shorter than
-                                         * LOGIN_NEW_PASSWORD_MIN (nothing
+                                         * LOGIN_NEW_PASSWORD_MIN
+                                         * characters, a control byte or
+                                         * root's built-in one (nothing
                                          * counted against root). Kept by
                                          * the kernel and handed to the job
                                          * on its input; never to a program.
@@ -567,8 +569,9 @@ struct login_root_ask {
                                          * the screen takes its new password
                                          * too, twice (K1401)               */
 #define LOGIN_SECURE_ROOT_ARM_MS  700u  /* a Ctrl+Alt+Del (and any key) counts
-                                         * this long after the screen took
-                                         * the request, not before          */
+                                         * this long after the screen's
+                                         * first frame with the request is
+                                         * on the display, not before      */
 #define LOGIN_SECURE_ROOT_WHAT_MAX 2560u
 /* How much job the secure screen shows whole: its lines, each counted as
  * one row per LOGIN_SECURE_ROOT_ROW_BYTES bytes (rounded up), at most

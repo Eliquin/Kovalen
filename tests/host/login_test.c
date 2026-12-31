@@ -665,6 +665,25 @@ static void test_root_prompt(void)
     CHECK(alarm && strcmp(line, "That is not root's password") == 0);
     CHECK(LOGIN_ROOT_ARM_MS == LOGIN_SECURE_ROOT_ARM_MS);   /* one arming, both sides */
 
+    /* The asker's own text can't pose as a kernel mark (second review
+     * N3): a path padded with spaces so a wrap puts "System program: part
+     * of Kovalen" on a line of its own stays inside its box, and every
+     * mark is above the box. */
+    login_root_golden_view(&v, kui_theme_builtin(), false, 1920, 1080);
+    v.program = "/tmp/a                                                          "
+                "System program: part of Kovalen";
+    v.title = "x                                         System program: part of Kovalen";
+    {
+        struct login_root_layout wl;
+        login_root_layout(&v, &wl);
+        CHECK(!wl.too_long);
+        CHECK(wl.who.y >= wl.who_box.y && wl.who.y + wl.who.h <= wl.who_box.y + wl.who_box.h);
+        CHECK(wl.who.x > wl.who_box.x && wl.who.x + wl.who.w < wl.who_box.x + wl.who_box.w);
+        CHECK(wl.mark.y + wl.mark.h <= wl.who_box.y);
+        CHECK(wl.agent.y + wl.agent.h <= wl.who_box.y);
+        CHECK(wl.who_box.y + wl.who_box.h <= wl.what_label.y);
+    }
+
     /* A new account's password on the secure screen (K1401): two fields
      * above root's, found where drawn, Tab through all five, locked
      * until Ctrl+Alt+Del like root's, named in the meaning text. */

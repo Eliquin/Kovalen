@@ -223,7 +223,7 @@ struct login_root_view {
     char     message[LOGIN_MESSAGE_MAX];
 };
 struct login_root_layout {
-    struct gfx_rect card, title, note, who_label, who, mark, agent, what_label, what_box, what,
+    struct gfx_rect card, title, note, who_label, who_box, who, mark, agent, what_label, what_box, what,
                     field_label, field, line, cancel, ok,
                     new_label, new_field, again_label, again_field;  /* K1401 */
     /* The whole card doesn't fit the screen (K1400 review F8): then it is
@@ -273,14 +273,14 @@ void   login_root_golden_view(struct login_root_view *v, const struct kui_theme 
                               bool high_contrast, int32_t width, int32_t height);
 /* The golden images of the prompt at 800 x 600 on the gradient: dark,
  * light and High contrast black (the numbers the tests print). */
-#define LOGIN_GOLDEN_ROOT_DARK  0xa91153ec7c4464d2ull
-#define LOGIN_GOLDEN_ROOT_LIGHT 0xed47127407e7909aull
-#define LOGIN_GOLDEN_ROOT_HC    0x6cc6661bab1d5cccull
+#define LOGIN_GOLDEN_ROOT_DARK  0xcd785e368bcb2a30ull
+#define LOGIN_GOLDEN_ROOT_LIGHT 0x455bdf46c2b0a233ull
+#define LOGIN_GOLDEN_ROOT_HC    0xd515b40a7653794cull
 /* Before Ctrl+Alt+Del (dark, nothing typed, the field locked). */
 /* A request that creates an account (K1401): its password twice, then
  * root's (dark, after Ctrl+Alt+Del, all three typed). */
-#define LOGIN_GOLDEN_ROOT_CREATE 0x499608c5c301dca3ull
-#define LOGIN_GOLDEN_ROOT_LOCKED 0x8903be8b31b2e985ull
+#define LOGIN_GOLDEN_ROOT_CREATE 0x3656b71ababd3faaull
+#define LOGIN_GOLDEN_ROOT_LOCKED 0x54d67570e55d823full
 
 /* Which Kovalen this is (version.c), three lines right-aligned at `right`
  * and ending at `bottom`; returns the top of the first line. */

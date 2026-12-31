@@ -55,6 +55,7 @@
 #include "session/homes.h"
 #include "session/session.h"
 #include "session/secure.h"
+#include "session/rootprompt.h"
 #include "proc/syscall_display.h"
 #include "security/security.h"
 #include "sched/thread.h"
@@ -346,6 +347,9 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     KCHECK(dialog_up());
     KCHECK(secure_screen_ready());      /* at once: no field in the window */
     int64_t screen = session_secure_test_screen_pid();
+    /* Root's password reaching accountk, counted by the prompt itself
+     * (accountk's waits are off in tests: review 2 N1). */
+    uint64_t checks = rootprompt_test_root_checks();
     attention_key();                    /* the keys go to the new password */
     type("sunny day");
     tap(KEY_TAB);
@@ -356,13 +360,14 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     thread_sleep_ms(1500);
     KCHECK(!account_there(NEW_ACCOUNT));
     KCHECK_EQ(session_secure_test_screen_pid(), screen);   /* still asking */
-    KCHECK_EQ(account_wait_ms("root"), 0);                  /* nothing checked */
+    KCHECK_EQ(rootprompt_test_root_checks(), checks);       /* root's not checked */
     /* The same again (the second field was emptied; Enter goes on to
      * root's, which still holds the wrong one): refused by the kernel. */
     type("sunny day");
     tap(KEY_ENTER);
     tap(KEY_ENTER);
     thread_sleep_ms(1500);              /* checked and refused there */
+    KCHECK_EQ(rootprompt_test_root_checks(), checks + 1);   /* now it was */
     KCHECK(!account_there(NEW_ACCOUNT));
     KCHECK_EQ(session_secure_test_screen_pid(), screen);   /* still asking */
     KCHECK_EQ(display_cover_pid(), screen);
@@ -378,20 +383,23 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     KCHECK_EQ(finish_asking(10000), 0);
 
     /* Delete it again, its home with it. Root's password typed before
-     * Ctrl+Alt+Del goes nowhere (the field is locked; the kernel would
-     * refuse it too): nothing happens, the screen stays. Then the key,
-     * and the password works. */
+     * Ctrl+Alt+Del goes nowhere: the screen's field is locked, so it
+     * never even asks the kernel (whose own refusal, -ENOTREADY, is the
+     * KTEST root_prompt_takes_a_password_only_after_ctrl_alt_del's).
+     * Nothing happens, the screen stays. Then the key, and the password
+     * works. */
     step_asking = ask("4", NEW_ACCOUNT, true);
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
     KCHECK(secure_screen_ready());
     screen = session_secure_test_screen_pid();
+    checks = rootprompt_test_root_checks();
     type(ROOT_TEST_PASSWORD);
     tap(KEY_ENTER);
     thread_sleep_ms(1500);
     KCHECK(account_there(NEW_ACCOUNT));
     KCHECK_EQ(session_secure_test_screen_pid(), screen);   /* still asking, locked */
-    KCHECK_EQ(account_wait_ms("root"), 0);                  /* no wrong try counted */
+    KCHECK_EQ(rootprompt_test_root_checks(), checks);       /* never checked */
     attention_key();
     type(ROOT_TEST_PASSWORD);
     tap(KEY_ENTER);
