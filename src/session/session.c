@@ -625,6 +625,12 @@ static void say_accounts_locked(uint32_t locked)
     if (vault_present())
         kprintf("Log in as root with the encrypted homes' recovery key as the password: it\n"
                 "becomes root's password, and the accounts are written again.\n");
+    else if (vault_noted_missing())
+        kprintf("This computer has encrypted homes, but their disk is missing or can't be\n"
+                "read (a system disk says they were moved into one): put that disk back,\n"
+                "then log in as root with the recovery key as the password. Root's password\n"
+                "is not reset without them (if they are gone for good, delete the note\n"
+                "Kovalen/ENCRYPTED on the system disk from another computer).\n");
     else if (session_rescue_active())
         kprintf("This computer has no encrypted homes: here, at the rescue console, root may\n"
                 "be given a new password - log in as root and leave the password empty.\n");
@@ -644,7 +650,9 @@ static void say_accounts_locked(uint32_t locked)
  */
 static bool rescue_recovery(struct cred *who)
 {
-    if (!session_rescue_active() || vault_present() || account_store_locked() == 0)
+    /* vault_known, not vault_present (K1186): encrypted homes whose disk
+     * is missing or can't be read must not look like none. */
+    if (!session_rescue_active() || vault_known() || account_store_locked() == 0)
         return false;
     char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\nRecovery: choose root's new password (at least %d characters, not the\n"
@@ -726,8 +734,8 @@ static bool login_console(void)
         kprintf("Password: ");
         enum shell_secret how = shell_read_secret(secret, sizeof secret);
         enum console_login_step step = session_console_login_step(
-            name, how, secret, session_rescue_active() && !vault_present() &&
-                               account_store_locked() != 0);
+            name, how, secret, session_rescue_active() && account_store_locked() != 0 &&
+                               !vault_known());
         if (step == CONSOLE_LOGIN_ASK_AGAIN) {
             /* Ctrl+C or too long: start over, not a wrong try (finding 12). */
             secure_zero(secret, sizeof secret);
@@ -887,6 +895,7 @@ static void logout(void)
     shell_console_reset("/");
     vfs_sync_all();
     kprintf("\f");                     /* nothing of theirs left on the screen */
+    console_forget_secrets();          /* ... nor in its scrollback (K1220) */
     if (someone)
         klog_info("Session: '%s' logged out", name);
 }

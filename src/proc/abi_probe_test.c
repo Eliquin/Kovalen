@@ -30,6 +30,8 @@
 #include "abi/agent.h"
 #include "lib/errno.h"
 #include "drivers/serial.h"
+#include "drivers/screen.h"
+#include "drivers/scrollback.h"
 
 /* Run `program` (abiprobe or the v1-era abiv1era) with `mode` (NULL:
  * the default checks) as `cred` (NULL: the kernel's own, root); its exit
@@ -174,6 +176,24 @@ KTEST(agent_grants_refuse_reserved_fields)
  * SYS_CONSOLE_WRITE, which copies the console's text to the serial port.
  * CONSOLE_WRITE_SCREEN_ONLY keeps it off the serial port; only the
  * foreground program may use it; unknown flag bits are refused. */
+/* Does a line of the console's scrollback hold `length` `ch` in a row? */
+static bool scrollback_holds_run(uint32_t ch, unsigned length)
+{
+    uint64_t count = screen_scrollback_count();
+    for (uint64_t back = 1; back <= count; back++) {
+        const struct sb_cell *line = screen_scrollback_line(back);
+        if (line == NULL)
+            break;
+        unsigned run = 0;
+        for (uint64_t i = 0; i < screen_columns(); i++) {
+            run = sb_cell_char(line[i]) == ch ? run + 1 : 0;
+            if (run >= length)
+                return true;
+        }
+    }
+    return false;
+}
+
 KTEST(console_write_screen_only_keeps_text_off_the_serial_port)
 {
     const char *argv[] = { "abiprobe", "screen-only" };
@@ -196,4 +216,9 @@ KTEST(console_write_screen_only_keeps_text_off_the_serial_port)
     process_set_foreground(0);          /* the test owns the console again */
     KCHECK_EQ(code, 0);
     KCHECK(serial_bytes_written() - serial_before < 1000);
+    /* K1220: its end wiped that text from the screen and the scrollback -
+     * the screen's lines go in (as `clear`) and no line holds a run of
+     * its 49 'S'. */
+    kprintf("\f");
+    KCHECK(!scrollback_holds_run('S', 40));
 }

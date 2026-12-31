@@ -85,6 +85,37 @@ void scrollback_keep_flagged(struct scrollback *sb, uint32_t flags)
     sb->next = (oldest + kept) % sb->capacity;
 }
 
+uint32_t scrollback_forget_flagged(struct scrollback *sb, uint32_t flags)
+{
+    if (sb->capacity == 0 || sb->width == 0 || flags == 0)
+        return 0;
+    /* The same in-place walk as scrollback_keep_flagged (kept <= i: a
+     * line moves down only into a slot already read), keeping the lines
+     * WITHOUT the flags. */
+    uint32_t oldest = (sb->next + sb->capacity - sb->count) % sb->capacity;
+    uint32_t kept = 0, before = sb->count;
+    for (uint32_t i = 0; i < before; i++) {
+        uint32_t from = (oldest + i) % sb->capacity;
+        const struct sb_cell *line = sb->cells + (size_t)from * sb->width;
+        if ((sb_line_flags(line) & flags) != 0)
+            continue;
+        uint32_t to = (oldest + kept) % sb->capacity;
+        if (to != from)
+            memcpy(sb->cells + (size_t)to * sb->width, line, (size_t)sb->width * sizeof *line);
+        kept++;
+    }
+    sb->count = kept;
+    sb->next = (oldest + kept) % sb->capacity;
+    /* Wipe every slot not holding a kept line: the forgotten lines, the
+     * copies left behind by the moves, and whatever older lines a
+     * scrollback_clear or an earlier wrap left there. */
+    for (uint32_t i = kept; i < sb->capacity; i++) {
+        uint32_t slot = (oldest + i) % sb->capacity;
+        memset(sb->cells + (size_t)slot * sb->width, 0, (size_t)sb->width * sizeof *sb->cells);
+    }
+    return before - kept;
+}
+
 const struct sb_cell *scrollback_line(const struct scrollback *sb, uint32_t back)
 {
     if (back == 0 || back > sb->count)

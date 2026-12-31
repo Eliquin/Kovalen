@@ -28,6 +28,7 @@
 #define ROW         22
 
 static struct {
+    bool                    fixed;      /* net_use_fixed: never asked      */
     bool                    known;      /* asked at least once             */
     struct net_status       status;
     uint64_t                next_poll;
@@ -77,6 +78,8 @@ bool net_icon_shown(void)
 
 static void wifi_poll(void)
 {
+    if (ns.fixed)
+        return;                         /* (no Wi-Fi in the fixed pictures) */
     struct net_wifi_status now;
     if (wifi_status(&now) < 0)
         return;                         /* a kernel without Wi-Fi ops */
@@ -93,6 +96,8 @@ static void wifi_poll(void)
 
 uint64_t net_status_tick(void)
 {
+    if (ns.fixed)
+        return POLL_MS;
     if (desktop.now < ns.next_poll)
         return ns.next_poll - desktop.now;
     ns.next_poll = desktop.now + POLL_MS;
@@ -798,6 +803,12 @@ static void net_flyout_closed(void)
     damage(bar_rect());
 }
 
+void net_use_fixed(void)
+{
+    memset(&ns, 0, sizeof ns);          /* no status asked: "No network adapter" */
+    ns.fixed = true;
+}
+
 void net_flyout_toggle(struct gfx_rect anchor)
 {
     if (popup.kind == POPUP_NETWORK) {
@@ -806,6 +817,15 @@ void net_flyout_toggle(struct gfx_rect anchor)
     }
     int n = net_info(cards, sizeof cards / sizeof cards[0]);
     card_count = n < 0 ? 0 : n > 4 ? 4 : n;
+    if (ns.fixed)
+        for (int i = 0; i < card_count; i++) {
+            /* What a lease gave, and the traffic so far: not the card's. */
+            struct net_adapter_info *a = &cards[i];
+            a->ipv4 = a->netmask = a->gateway = a->dns = a->lease_seconds = 0;
+            a->flags &= ~(uint32_t)NET_ADAPTER_IPV4;
+            a->rx_packets = a->rx_bytes = a->tx_packets = a->tx_bytes = 0;
+            a->rx_dropped = a->tx_dropped = a->rx_errors = a->link_changes = 0;
+        }
     wifi_poll();
     if (wifi_present()) {
         if (ns.wifi.state >= NET_WIFI_DISCONNECTED &&

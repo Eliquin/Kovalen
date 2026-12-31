@@ -26,6 +26,7 @@
 #include "mm/memory.h"
 #include "mm/vmm.h"                 /* USER_SPACE_END */
 #include "lib/klog.h"
+#include "lib/sha256.h"             /* secure_zero */
 #include "mm/mem_stats.h"
 #include "proc/uaccess.h"
 #include "proc/object.h"
@@ -121,7 +122,9 @@ static int64_t sys_console_write(uint64_t text, uint64_t length, uint64_t flags,
             if (taken < 0)
                 return done > 0 ? (int64_t)done : taken;
         } else if (screen_only) {
+            __atomic_store_n(&self()->secret_on_screen, true, __ATOMIC_RELEASE);
             console_write_program_screen_only(chunk, piece, note);
+            secure_zero(chunk, piece);  /* (the key: not left on the stack) */
             note = NULL;                /* once per call */
         } else {
             console_write_program(chunk, piece);    /* K1072: a program's text */

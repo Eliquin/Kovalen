@@ -12,8 +12,9 @@
  *   The first program of a foreground pipeline gets the keyboard
  *   (SYS_CONSOLE_MODE's CONSOLE_FOREGROUND_SET, G8d): it reads what is
  *   typed and may set the console's mode. When it ends the kernel gives
- *   the keyboard back to kosh by itself. Meanwhile kosh looks 20 times a
- *   second for Ctrl+C (CONSOLE_INTERRUPTS), as the kernel's shell did
+ *   the keyboard back to kosh by itself. Meanwhile kosh sleeps on the
+ *   programs' handles and a Ctrl+C watch (CONSOLE_INTERRUPT_WATCH, K1081;
+ *   it looked 20 times a second), as the kernel's shell does
  *   (shell/jobs.c): each press sends SIGINT to the job - the program with
  *   the keyboard and everything it started (CONSOLE_FOREGROUND_SIGNAL),
  *   and the pipeline's other programs - and the third press in a row ends
@@ -292,16 +293,31 @@ static bool collect(struct started *s)
     return true;
 }
 
+/* A Ctrl+C watch for count `mark` (CONSOLE_INTERRUPT_WATCH, K1081), or
+ * -1 when there can't be one (no free handle, the console gone): the wait
+ * then looks every 50 ms, as before. */
+static int open_watch(int64_t mark)
+{
+    if (mark < 0)
+        return -1;
+    int64_t h = console_call(CONSOLE_INTERRUPT_WATCH, (uint64_t)mark);
+    return h < 0 ? -1 : (int)h;
+}
+
 /* Wait until every program of a foreground pipeline has ended, minding
- * Ctrl+C (above). The last one's exit code. */
+ * Ctrl+C (above). The last one's exit code. Event-driven (K1081): the
+ * wait sleeps on the programs' handles and a Ctrl+C watch together, so
+ * a shell waiting for a long program never wakes until something
+ * happens (it looked 20 times a second). */
 static int wait_pipeline(struct started *programs, size_t count)
 {
     bool watch = kosh.interactive;
     int64_t mark = watch ? console_call(CONSOLE_INTERRUPTS, 0) : 0;
+    int watcher = watch ? open_watch(mark) : -1;
     unsigned presses = 0;
     bool killed = false;
     for (;;) {
-        struct handle_wait items[KOSH_COMMANDS_MAX];
+        struct handle_wait items[KOSH_COMMANDS_MAX + 1];
         size_t n = 0;
         for (size_t i = 0; i < count; i++)
             if (!collect(&programs[i]))
@@ -309,7 +325,12 @@ static int wait_pipeline(struct started *programs, size_t count)
                                                    .wanted = HANDLE_READABLE };
         if (n == 0)
             break;
-        long r = handle_wait(items, n, watch ? 50 : TIMEOUT_FOREVER);
+        /* The watch only until the programs are killed: after that it
+         * would stay ready (a hang-up) and the wait would spin. */
+        bool watching = watcher >= 0 && !killed;
+        if (watching)
+            items[n++] = (struct handle_wait){ .handle = watcher, .wanted = HANDLE_READABLE };
+        long r = handle_wait(items, n, watching || !watch || killed ? TIMEOUT_FOREVER : 50);
         if (r < 0 && r != -EINTR && r != -ETIMEDOUT && r != -EAGAIN) {
             /* Can't wait: don't spin. Collect them the slow way. */
             for (size_t i = 0; i < count; i++)
@@ -326,6 +347,10 @@ static int wait_pipeline(struct started *programs, size_t count)
         if (!hung_up && (now < 0 || now == mark))
             continue;
         mark = now;
+        if (watcher >= 0) {                     /* ready for good: a new one */
+            handle_close(watcher);
+            watcher = hung_up ? -1 : open_watch(mark);
+        }
         if (!hung_up)
             printf("^C\n");
         if (hung_up || ++presses >= 3) {
@@ -340,6 +365,8 @@ static int wait_pipeline(struct started *programs, size_t count)
                     signal_send(programs[i].pid, SIGINT);
         }
     }
+    if (watcher >= 0)
+        handle_close(watcher);
     return programs[count - 1].code;
 }
 

@@ -869,7 +869,19 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
  *                               the program that handed it over (-EPERM),
  *                               -ESRCH if it has ended, -EINVAL for any
  *                               other signal
- * An agent may make none of the three (docs/AGENTS.md: the console is the
+ *   CONSOLE_INTERRUPT_WATCH     a2 = a count CONSOLE_INTERRUPTS gave: a new
+ *                               handle (RIGHT_READ) that SYS_HANDLE_WAIT
+ *                               reports HANDLE_READABLE once the caller's
+ *                               console's count is no longer a2, and
+ *                               HANDLE_HUNG_UP once its terminal window is
+ *                               gone - so a shell waiting for its programs
+ *                               sleeps until one ends or Ctrl+C is pressed,
+ *                               instead of asking 20 times a second (K1081).
+ *                               It stays readable until closed: take the
+ *                               new count and make a new one. A count above
+ *                               INT64_MAX: -EINVAL; -EMFILE: no free handle.
+ *                               An app interface addition (v1.8).
+ * An agent may make none of these (docs/AGENTS.md: the console is the
  * person's; a shell run by an agent reads a pipe, not the keyboard).
  */
 #define CONSOLE_LINE_MODE           (1u << 0)
@@ -886,6 +898,7 @@ _Static_assert(sizeof(struct console_info) == 16, "struct console_info is ABI");
 #define CONSOLE_INTERRUPTS          5u
 #define CONSOLE_FOREGROUND_SIGNAL   6u
 #define CONSOLE_MODE_GIVE_BACK      7u
+#define CONSOLE_INTERRUPT_WATCH     9u
 #define CONSOLE_MODE_DEPTH          8u
 #define CONSOLE_LINE_MAX            1024u   /* longest line in line mode */
 struct console_mode {
@@ -967,6 +980,9 @@ struct port_message_who {
  *                          HUNG_UP  = the connection is over
  *   sound stream           WRITABLE = a quarter of its buffer is free
  *     (abi/audio.h)
+ *   Ctrl+C watch           READABLE = the console's Ctrl+C count is no
+ *     (CONSOLE_INTERRUPT_WATCH)       longer the one it was made for
+ *                          HUNG_UP  = its terminal window is gone (K1081)
  *   anything else          never ready (only INVALID if not a handle)
  */
 struct handle_wait {

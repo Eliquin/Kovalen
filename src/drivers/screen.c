@@ -247,6 +247,17 @@ static struct decoder parked_decoder = { .state = TEXT, .fresh = true };
 static uint64_t kernel_rows[KERNEL_ROWS_MAX / 64];
 static uint64_t kept_rows[KERNEL_ROWS_MAX / 64];
 
+/* SECRETS ARE FORGOTTEN (K1220): rows text for the screen only was drawn
+ * into (screen_text_secret, around console_write_screen_only: the
+ * encrypted homes' recovery key). They move with their cells; a secret
+ * row that goes into the history is flagged SB_LINE_SECRET there, and
+ * screen_forget_secrets blanks the rows still on the screen and removes
+ * and wipes the flagged history lines - so the next person at the console
+ * can't page back to the key. Rows past KERNEL_ROWS_MAX can't be marked:
+ * screen_forget_secrets then blanks the whole grid below it. */
+static uint64_t secret_rows[KERNEL_ROWS_MAX / 64];
+static bool     secret_text;            /* screen_text_secret(true) now    */
+
 /* The mouse pointer. */
 #define POINTER_W 11
 #define POINTER_H 17
@@ -412,6 +423,15 @@ static bool row_kept(uint64_t row)
     return row < KERNEL_ROWS_MAX && (kept_rows[row / 64] >> (row % 64) & 1);
 }
 
+static bool row_secret(uint64_t row)
+{
+    return row < KERNEL_ROWS_MAX && (secret_rows[row / 64] >> (row % 64) & 1);
+}
+
+/* Secret text drawn in a row past the marks (a screen over 9216 pixels
+ * high): screen_forget_secrets can't tell which, so it blanks them all. */
+static bool secret_unmarked;
+
 static void remember_line(uint64_t row);
 
 /*
@@ -443,6 +463,11 @@ static void row_touched(uint64_t row, bool drawing)
     set_row_bit(kept_rows, row, false);     /* it changes now */
     if (text_source == SCREEN_TEXT_KERNEL && drawing)
         set_row_mark(row, true);
+    if (secret_text && drawing) {
+        set_row_bit(secret_rows, row, true);
+        if (row >= KERNEL_ROWS_MAX)
+            secret_unmarked = true;
+    }
 }
 
 /* Draw one character into text cell (col, row), in the current colours:
@@ -528,7 +553,9 @@ static void remember_line(uint64_t row)
     if (grid != NULL && !row_kept(row))
         scrollback_push_flags(&history, grid_at(win_left, row),
                               (uint32_t)(win_right - win_left), blank_cell(),
-                              row_marked(row) ? SB_LINE_KERNEL : 0);
+                              (row_marked(row) ? SB_LINE_KERNEL : 0) |
+                              (row_secret(row) || (row >= KERNEL_ROWS_MAX && secret_unmarked)
+                               ? SB_LINE_SECRET : 0));
     set_row_mark(row, false);
     set_row_bit(kept_rows, row, false);
 }
@@ -617,9 +644,11 @@ static void scroll(void)
     for (uint64_t r = win_top; r + 1 < win_bottom; r++) {
         set_row_mark(r, row_marked(r + 1));
         set_row_bit(kept_rows, r, row_kept(r + 1));
+        set_row_bit(secret_rows, r, row_secret(r + 1));
     }
     set_row_mark(win_bottom - 1, false);
     set_row_bit(kept_rows, win_bottom - 1, false);
+    set_row_bit(secret_rows, win_bottom - 1, false);
     uint64_t first = win_top * CHAR_H;                     /* pixel rows */
     uint64_t count = (win_bottom - win_top - 1) * CHAR_H;
     if (can_lag()) {
@@ -892,6 +921,42 @@ void screen_scrollback_stop(void)
     flush_stale();
 }
 
+void screen_text_secret(bool on)
+{
+    secret_text = on;
+}
+
+uint64_t screen_forget_secrets(void)
+{
+    if (fb == NULL)
+        return 0;
+    settle();                           /* (lagging pixels come from the cells) */
+    show_live();                        /* (the history may be on the screen) */
+    /* The pixels saved under the arrow may hold part of the key: put them
+     * back first, so the blanking covers them and the arrow saves blank. */
+    bool had_pointer = pointer_drawn;
+    pointer_restore();
+    uint64_t forgotten = 0;
+    /* The rows on the screen: cells and pixels, the whole row (the text
+     * window may have changed since the key was drawn). */
+    for (uint64_t r = 0; r < rows; r++) {
+        if (!row_secret(r) && !(secret_unmarked && r >= KERNEL_ROWS_MAX))
+            continue;
+        if (grid != NULL)
+            for (uint64_t c = 0; c < columns; c++)
+                *grid_at(c, r) = sb_cell_make(' ', default_fg, default_bg);
+        fill_rect(0, r * CHAR_H, fb_width, CHAR_H, default_bg);
+        set_row_bit(secret_rows, r, false);
+        forgotten++;
+    }
+    secret_unmarked = false;
+    if (had_pointer)
+        pointer_draw();
+    if (grid != NULL)
+        forgotten += scrollback_forget_flagged(&history, SB_LINE_SECRET);
+    return forgotten;
+}
+
 /* How many lines the history gets: SCROLLBACK_LINES, unless that is more
  * than SCROLLBACK_MAX_BYTES (a very wide screen). */
 static uint32_t history_capacity(void)
@@ -964,6 +1029,7 @@ static void clear_everything(void)
             grid[i] = sb_cell_make(' ', fg_color, bg_color);
     memset(kernel_rows, 0, sizeof kernel_rows);
     memset(kept_rows, 0, sizeof kept_rows);     /* (callers kept them first) */
+    memset(secret_rows, 0, sizeof secret_rows); /* (kept flagged SB_LINE_SECRET) */
     if (had_pointer)
         pointer_draw();
 }
@@ -1581,6 +1647,8 @@ void screen_fuzz_forget(void)
     parked_decoder = (struct decoder){ .state = TEXT, .fresh = true };
     memset(kernel_rows, 0, sizeof kernel_rows);
     memset(kept_rows, 0, sizeof kept_rows);
+    memset(secret_rows, 0, sizeof secret_rows);
+    secret_text = secret_unmarked = false;
     fg_color = default_fg = COLOR_GRAY;
     bg_color = default_bg = COLOR_BLUE;
     cursor_col = cursor_row = saved_col = saved_row = 0;

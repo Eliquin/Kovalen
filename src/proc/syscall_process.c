@@ -397,21 +397,15 @@ static int64_t spawn_request(const struct process_spawn *request_in,
         process_get_cwd(me, here);
         if (vfs_join(here, cwd_buffer, path) < 0)
             return -ENOENT;
-        struct file_info info;
-        int err = vfs_stat(path, &info);
-        if (err == 0 && info.type != FILE_TYPE_DIR)
-            err = -ENOTDIR;
-        if (err == 0)
-            err = cred_check(&cred, &info, ACCESS_EXEC);
+        /* For the child's account, the way there too (K1217). */
+        int err = vfs_work_folder(&cred, path, cwd_buffer);
         if (err < 0)
             return err;
-        strlcpy(cwd_buffer, path, sizeof cwd_buffer);
         cwd = cwd_buffer;
     } else if (as != NULL) {
-        process_get_cwd(me, cwd_buffer);
-        struct file_info info;
-        if (vfs_stat(cwd_buffer, &info) < 0 || info.type != FILE_TYPE_DIR ||
-            cred_check(&cred, &info, ACCESS_EXEC) < 0)
+        char here[FILE_PATH_MAX];
+        process_get_cwd(me, here);
+        if (vfs_work_folder(&cred, here, cwd_buffer) < 0)
             strlcpy(cwd_buffer, "/", sizeof cwd_buffer);
         cwd = cwd_buffer;
     }

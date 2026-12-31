@@ -757,11 +757,22 @@ static void write_screen_only(const char *text, size_t length, const char *seria
         serial_putc(serial_note[i]);
     if (program)
         screen_text_source(SCREEN_TEXT_PROGRAM);    /* as write_text (K1072) */
+    screen_text_secret(true);           /* its rows are forgotten later (K1220) */
     for (size_t i = 0; i < length; i++)
         screen_putc(text[i]);
+    screen_text_secret(false);
     if (program)
         screen_text_source(SCREEN_TEXT_KERNEL);
     console_unlock();
+}
+
+uint64_t console_forget_secrets(void)
+{
+    KASSERT(!in_interrupt());
+    console_lock_for_output();
+    uint64_t n = screen_forget_secrets();
+    console_unlock();
+    return n;
 }
 
 void console_write_screen_only(const char *text, size_t length, const char *serial_note)

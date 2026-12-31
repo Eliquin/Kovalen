@@ -1176,6 +1176,11 @@ uint64_t net_status_tick(void);
 bool net_icon_shown(void);
 void draw_net_glyph(struct gfx_surface *s, float cx, float cy, uint32_t color);
 void net_flyout_toggle(struct gfx_rect anchor);
+/* The reference pictures (shellscene.c, K1109): from now on the network
+ * drop-down shows the machine's cards as they are without an address -
+ * nothing a lease, an earlier test's netk or a Wi-Fi adapter left - and
+ * the panel's status is never asked; the same picture every time. */
+void net_use_fixed(void);
 
 /* The sound volume on the panel (volume.c). */
 uint64_t volume_tick(void);

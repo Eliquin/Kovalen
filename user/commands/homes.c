@@ -139,6 +139,14 @@ static void show_recovery_key(const char *key)
     }
     command_print(&c, "\nIt opens the encrypted homes if every password is forgotten (log in "
                       "as root\nwith it as the password). It is shown only now.\n");
+    /* The kernel wipes it from the screen and the scrollback when this
+     * program ends (K1220): wait until it is written down. Whatever ends
+     * the wait (Enter, Ctrl+C, no keyboard) ends it the same way. */
+    char typed[64];
+    (void)command_read_password("Press Enter once it is written down: it is then wiped from the "
+                                "screen and its scrollback. ", typed, sizeof typed);
+    command_wipe(typed, sizeof typed);
+    command_print(&c, "\n");
 }
 
 /* ------------------------------------------------------------ status -- */

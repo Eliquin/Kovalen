@@ -114,8 +114,11 @@ static void open_for(const char *name)
         panel_open_part("power");
     else if (strcmp(name, "shell-notify") == 0)
         panel_open_part("bell");
-    else if (strcmp(name, "shell-network") == 0)
+    else if (strcmp(name, "shell-network") == 0) {
+        /* the cards without what a lease or an earlier test left (K1109) */
+        net_use_fixed();
         panel_open_part("network");
+    }
     else if (strcmp(name, "shell-volume") == 0) {
         /* made-up apps, the same every time (the machine's own master) */
         volume_use_fixed(&scene_sound, scene_programs, 3);

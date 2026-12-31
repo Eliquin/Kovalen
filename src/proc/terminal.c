@@ -163,6 +163,7 @@ static void terminal_handle_closed(struct kobject *object, uint32_t rights)
     wait_queue_wake_all(&t->writers);
     wait_queue_wake_all(&t->foreground_waiters);
     spin_unlock_irqrestore(&t->lock, flags);
+    poll_notify(terminal_interrupt_key(t));     /* watches: HUNG_UP (K1081) */
 }
 
 static uint32_t terminal_poll(struct kobject *object, uint32_t rights)
@@ -364,6 +365,11 @@ struct console_state *terminal_console(struct terminal *t)
     return &t->console;
 }
 
+const void *terminal_interrupt_key(struct terminal *t)
+{
+    return &t->interrupts;
+}
+
 uint64_t terminal_interrupts(struct terminal *t)
 {
     uint64_t flags = spin_lock_irqsave(&t->lock);
@@ -445,8 +451,10 @@ bool terminal_process_ended(struct terminal *t, int64_t pid)
         wait_queue_wake_all(&t->readers);   /* K1066 */
     }
     spin_unlock_irqrestore(&t->lock, flags);
-    if (shell)
+    if (shell) {
         poll_notify(&t->object);        /* the window: HUNG_UP */
+        poll_notify(terminal_interrupt_key(t));     /* watches (K1081) */
+    }
     return shell;
 }
 
@@ -507,6 +515,7 @@ void terminal_shell_ended(struct terminal *t)
     wait_queue_wake_all(&t->foreground_waiters);
     spin_unlock_irqrestore(&t->lock, flags);
     poll_notify(&t->object);
+    poll_notify(terminal_interrupt_key(t));     /* watches (K1081) */
 }
 
 /* ------------------------------------------------------ system calls -- */
@@ -557,13 +566,24 @@ bool terminal_test_type(struct terminal *t, const char *bytes, size_t n)
  * only: shell/shell.c). */
 #define TERMINAL_SHELL_PROGRAM "/bin/kosh"
 
-/* May `cred` work in folder `path` (absolute, normalised)? A folder that
- * exists and that it may enter (x), as `cd` checks. */
-static bool folder_usable(const struct cred *cred, const char *path)
+/* May `cred` work in folder `path` (absolute, normalised)? The checks
+ * `cd` (SYS_CHDIR) makes - search on the way, private folders, an agent's
+ * grants, links resolved (vfs_work_folder, K1217); `out` gets the resolved
+ * path. */
+static bool folder_usable(const struct cred *cred, const char *path, char *out)
 {
-    struct file_info info;
-    return vfs_stat(path, &info) == 0 && info.type == FILE_TYPE_DIR &&
-           cred_check(cred, &info, ACCESS_EXEC) == 0;
+    return vfs_work_folder(cred, path, out) == 0;
+}
+
+void terminal_start_folder(const struct cred *cred, const char *self_cwd, const char *typed,
+                           char *out)
+{
+    char asked[FILE_PATH_MAX];
+    if (typed != NULL && typed[0] != '\0' && vfs_join(self_cwd, typed, asked) == 0 &&
+        folder_usable(cred, asked, out))
+        return;
+    if (!folder_usable(cred, self_cwd, out))
+        strlcpy(out, "/", FILE_PATH_MAX);
 }
 
 int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -577,23 +597,17 @@ int64_t sys_terminal_open(uint64_t cwd_address, uint64_t a2, uint64_t a3, uint64
      * account may enter (gone since, a file, no x) - the caller's own
      * folder (a terminal opened from the desktop starts in the person's
      * home), else "/". */
-    char self_cwd[FILE_PATH_MAX], cwd[FILE_PATH_MAX];
+    char self_cwd[FILE_PATH_MAX], cwd[FILE_PATH_MAX], typed[FILE_PATH_MAX];
     process_get_cwd(self, self_cwd);
     if (self_cwd[0] != '/')
         strlcpy(self_cwd, "/", sizeof self_cwd);
-    strlcpy(cwd, self_cwd, sizeof cwd);
+    typed[0] = '\0';
     if (cwd_address != 0) {
-        char typed[FILE_PATH_MAX];
         long n = copy_string_from_user(typed, (const char *)cwd_address, sizeof typed);
         if (n < 0)
             return n;
-        char asked[FILE_PATH_MAX];
-        if (typed[0] != '\0' && vfs_join(self_cwd, typed, asked) == 0 &&
-            folder_usable(&cred, asked))
-            strlcpy(cwd, asked, sizeof cwd);
     }
-    if (!folder_usable(&cred, cwd))
-        strlcpy(cwd, "/", sizeof cwd);
+    terminal_start_folder(&cred, self_cwd, typed, cwd);
 
     /* Counted against the account its shell runs as: the caller's. */
     uint32_t uid = cred.uid;
@@ -738,6 +752,8 @@ int64_t sys_terminal_write(uint64_t h, uint64_t data, uint64_t size, uint64_t ki
             else if (n > 0)
                 put = put_input_locked(t, bytes, n);
             spin_unlock_irqrestore(&t->lock, flags);
+            if (interrupt)
+                poll_notify(terminal_interrupt_key(t));     /* the shell's watch (K1081) */
             /* The input is full: stop at this key and say how much was
              * taken, so the window can send the rest later (audit 6:
              * the keys past a full buffer were dropped, all reported

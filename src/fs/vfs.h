@@ -62,6 +62,7 @@
 struct block_device;
 struct filesystem;
 struct vfs_file;
+struct cred;
 
 /* For fs_ops' open only, never from a program (outside FILE_OPEN_FLAGS):
  * the open is FILE_TRUNCATE's, and the VFS truncates the file to 0 right
@@ -481,6 +482,16 @@ int  vfs_link(const char *existing, const char *path);
  * `out` must hold FILE_PATH_MAX bytes. 0, -ELOOP, -EACCES (a link the
  * caller may not follow), -EINVAL, -ENAMETOOLONG. */
 int  vfs_realpath(const char *path, bool follow_last, char *out);
+/* vfs_stat with the checks made for `cred` instead of the calling thread
+ * (search on the way, private folders, an agent's grants). */
+int  vfs_stat_as(const struct cred *cred, const char *path, struct file_info *out);
+/* May `cred` work in folder `path` (absolute)? The checks SYS_CHDIR makes
+ * (K1217): the path resolved (links replaced, as `pwd -P`: into `out`,
+ * FILE_PATH_MAX bytes), every folder on the way searchable for `cred`, no
+ * private folder or agent's limit in the way - on the path as given and
+ * the resolved one - and the last part a folder it may enter (x). 0,
+ * -ENOENT, -ENOTDIR, -EACCES, -ELOOP, ... */
+int  vfs_work_folder(const struct cred *cred, const char *path, char *out);
 int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
 int  vfs_rmdir(const char *path);

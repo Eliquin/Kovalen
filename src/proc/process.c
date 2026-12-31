@@ -1515,6 +1515,10 @@ void process_exit(int exit_code)
      * (CONSOLE_FOREGROUND_SET) - also before the shell hears of the end,
      * so the shell can read its next line at once. */
     foreground_process_ended(p);
+    /* Text it showed for the screen only (the recovery key) does not stay
+     * for the next person to page back to (K1220). */
+    if (__atomic_load_n(&p->secret_on_screen, __ATOMIC_ACQUIRE))
+        console_forget_secrets();
 
     /* 1. Close every handle: ports it receives on die, objects it was the
      *    last user of are freed. */

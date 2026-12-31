@@ -38,6 +38,7 @@ enum kobject_type {
     KOBJECT_RGROUP = 12,    /* a resource group (proc/syscall_process.c) */
     KOBJECT_AUDIO_CAPTURE = 13, /* a microphone stream (drivers/audio/capture.c) */
     KOBJECT_CAMERA = 14,    /* a camera stream (drivers/camera/camera.c) */
+    KOBJECT_CONSOLE_WATCH = 15, /* a console's Ctrl+C watch (proc/console_mode.c) */
     KOBJECT_ANY  = 0,       /* handle_get only: "whatever type it is" */
 };
 
