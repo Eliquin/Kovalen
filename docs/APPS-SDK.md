@@ -48,7 +48,12 @@ with `struct file_rights` and FILE_RIGHTS_KEEP (rights set only on the file a
 handle holds), ESHUTTINGDOWN, `struct hwinfo_shutdown` (HWINFO_POWER v4) and
 CONSOLE_INTERRUPT_WATCH, and the live islands (WM_ISLAND_SET, WM_ISLAND_CLEAR,
 WM_EV_ISLAND, their structs with `generation`, the WM_ISLAND_* constants and rules;
-K1310 step 2) (497 entries;
+K1310 step 2), the media sessions (WM_MEDIA_SET/CLEAR/ART, WM_EV_MEDIA,
+their structs and the WM_MEDIA_* constants and rules; K1310 step 3), the
+secure-screen root prompt (LOGIN_SECURE_ROOT_INFO/ANSWER, struct
+login_root_ask and struct login_secure_root; K1400, K1401) and the lock
+screen's look (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK, struct login_lock_look;
+K1420) (687 entries;
 kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,

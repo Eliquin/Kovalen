@@ -340,6 +340,7 @@ hwinfo.h:type(struct hwinfo_shutdown, save_since_ms) 2930216532891176188
 hwinfo.h:type(struct hwinfo_shutdown, waiting_for) 8297014472822945881
 net.h:NET_IPV4(1, 2, 3, 4) 16909060
 protocol.h:WM_EV_ISLAND 137
+protocol.h:WM_EV_MEDIA 138
 protocol.h:WM_ISLANDS_PER_PROGRAM 4
 protocol.h:WM_ISLAND_BODY_MAX 96
 protocol.h:WM_ISLAND_BUSY 65534
@@ -384,9 +385,60 @@ protocol.h:WM_ISLAND_SECONDS_MAX 604800
 protocol.h:WM_ISLAND_SET 42
 protocol.h:WM_ISLAND_TITLE_MAX 48
 protocol.h:WM_ISLAND_URGENT 2
+protocol.h:WM_MEDIA_ALBUM_MAX 48
+protocol.h:WM_MEDIA_ART 46
+protocol.h:WM_MEDIA_ARTIST_MAX 48
+protocol.h:WM_MEDIA_ART_MAX 128
+protocol.h:WM_MEDIA_CAN_KNOWN 31
+protocol.h:WM_MEDIA_CAN_NEXT 4
+protocol.h:WM_MEDIA_CAN_PLAY_PAUSE 2
+protocol.h:WM_MEDIA_CAN_PREVIOUS 1
+protocol.h:WM_MEDIA_CAN_SEEK 8
+protocol.h:WM_MEDIA_CAN_STOP 16
+protocol.h:WM_MEDIA_CLEAR 45
+protocol.h:WM_MEDIA_EV_NEXT 2
+protocol.h:WM_MEDIA_EV_PLAY_PAUSE 1
+protocol.h:WM_MEDIA_EV_PREVIOUS 3
+protocol.h:WM_MEDIA_EV_REFUSED 6
+protocol.h:WM_MEDIA_EV_SEEK 4
+protocol.h:WM_MEDIA_EV_STOP 5
+protocol.h:WM_MEDIA_FROM_ISLAND 1
+protocol.h:WM_MEDIA_FROM_KEY 2
+protocol.h:WM_MEDIA_NEW_MAX 4
+protocol.h:WM_MEDIA_NEW_WINDOW_MS 10000
+protocol.h:WM_MEDIA_PAUSED 2
+protocol.h:WM_MEDIA_PAUSED_KEEP_MS 120000
+protocol.h:WM_MEDIA_PLAYING 1
+protocol.h:WM_MEDIA_REDRAW_HZ 4
+protocol.h:WM_MEDIA_RULE_ALBUM 7
+protocol.h:WM_MEDIA_RULE_ART 10
+protocol.h:WM_MEDIA_RULE_ARTIST 6
+protocol.h:WM_MEDIA_RULE_CONTROLS 3
+protocol.h:WM_MEDIA_RULE_ICON 8
+protocol.h:WM_MEDIA_RULE_LAST 15
+protocol.h:WM_MEDIA_RULE_LIMIT 11
+protocol.h:WM_MEDIA_RULE_NONE 0
+protocol.h:WM_MEDIA_RULE_NO_SESSION 13
+protocol.h:WM_MEDIA_RULE_RATE 15
+protocol.h:WM_MEDIA_RULE_RESERVED 9
+protocol.h:WM_MEDIA_RULE_SIZE 1
+protocol.h:WM_MEDIA_RULE_STATE 2
+protocol.h:WM_MEDIA_RULE_SWITCHED_OFF 14
+protocol.h:WM_MEDIA_RULE_TIME 4
+protocol.h:WM_MEDIA_RULE_TITLE 5
+protocol.h:WM_MEDIA_RULE_UNNAMED 12
+protocol.h:WM_MEDIA_SESSIONS_MAX 16
+protocol.h:WM_MEDIA_SET 44
+protocol.h:WM_MEDIA_STOPPED 3
+protocol.h:WM_MEDIA_TIME_MAX 604800000
+protocol.h:WM_MEDIA_TITLE_MAX 64
 protocol.h:alignof(struct wm_ev_island) 4
+protocol.h:alignof(struct wm_ev_media) 4
 protocol.h:alignof(struct wm_island_clear) 4
 protocol.h:alignof(struct wm_island_set) 4
+protocol.h:alignof(struct wm_media_art) 4
+protocol.h:alignof(struct wm_media_clear) 4
+protocol.h:alignof(struct wm_media_set) 4
 protocol.h:offsetof(struct wm_ev_island, button) 16
 protocol.h:offsetof(struct wm_ev_island, error) 20
 protocol.h:offsetof(struct wm_ev_island, generation) 28
@@ -394,6 +446,13 @@ protocol.h:offsetof(struct wm_ev_island, header) 0
 protocol.h:offsetof(struct wm_ev_island, id) 8
 protocol.h:offsetof(struct wm_ev_island, rule) 24
 protocol.h:offsetof(struct wm_ev_island, what) 12
+protocol.h:offsetof(struct wm_ev_media, error) 20
+protocol.h:offsetof(struct wm_ev_media, header) 0
+protocol.h:offsetof(struct wm_ev_media, origin) 12
+protocol.h:offsetof(struct wm_ev_media, position_ms) 16
+protocol.h:offsetof(struct wm_ev_media, reserved) 28
+protocol.h:offsetof(struct wm_ev_media, rule) 24
+protocol.h:offsetof(struct wm_ev_media, what) 8
 protocol.h:offsetof(struct wm_island_clear, header) 0
 protocol.h:offsetof(struct wm_island_clear, id) 8
 protocol.h:offsetof(struct wm_island_clear, reserved) 12
@@ -408,9 +467,32 @@ protocol.h:offsetof(struct wm_island_set, kind) 12
 protocol.h:offsetof(struct wm_island_set, progress) 14
 protocol.h:offsetof(struct wm_island_set, seconds_left) 16
 protocol.h:offsetof(struct wm_island_set, title) 24
+protocol.h:offsetof(struct wm_media_art, header) 0
+protocol.h:offsetof(struct wm_media_art, height) 14
+protocol.h:offsetof(struct wm_media_art, reserved) 20
+protocol.h:offsetof(struct wm_media_art, stride) 16
+protocol.h:offsetof(struct wm_media_art, track) 8
+protocol.h:offsetof(struct wm_media_art, width) 12
+protocol.h:offsetof(struct wm_media_clear, header) 0
+protocol.h:offsetof(struct wm_media_clear, reserved) 8
+protocol.h:offsetof(struct wm_media_set, album) 136
+protocol.h:offsetof(struct wm_media_set, artist) 88
+protocol.h:offsetof(struct wm_media_set, controls) 9
+protocol.h:offsetof(struct wm_media_set, header) 0
+protocol.h:offsetof(struct wm_media_set, icon) 184
+protocol.h:offsetof(struct wm_media_set, length_ms) 20
+protocol.h:offsetof(struct wm_media_set, position_ms) 16
+protocol.h:offsetof(struct wm_media_set, reserved) 10
+protocol.h:offsetof(struct wm_media_set, state) 8
+protocol.h:offsetof(struct wm_media_set, title) 24
+protocol.h:offsetof(struct wm_media_set, track) 12
 protocol.h:sizeof(struct wm_ev_island) 32
+protocol.h:sizeof(struct wm_ev_media) 32
 protocol.h:sizeof(struct wm_island_clear) 16
 protocol.h:sizeof(struct wm_island_set) 256
+protocol.h:sizeof(struct wm_media_art) 24
+protocol.h:sizeof(struct wm_media_clear) 16
+protocol.h:sizeof(struct wm_media_set) 232
 protocol.h:type(struct wm_ev_island, button) 4228560087959233995
 protocol.h:type(struct wm_ev_island, error) 3143511548502526014
 protocol.h:type(struct wm_ev_island, generation) 4228560087959233995
@@ -418,6 +500,13 @@ protocol.h:type(struct wm_ev_island, header) 810741221391130928
 protocol.h:type(struct wm_ev_island, id) 4228560087959233995
 protocol.h:type(struct wm_ev_island, rule) 4228560087959233995
 protocol.h:type(struct wm_ev_island, what) 4228560087959233995
+protocol.h:type(struct wm_ev_media, error) 3143511548502526014
+protocol.h:type(struct wm_ev_media, header) 810741221391130928
+protocol.h:type(struct wm_ev_media, origin) 4228560087959233995
+protocol.h:type(struct wm_ev_media, position_ms) 4228560087959233995
+protocol.h:type(struct wm_ev_media, reserved) 4228560087959233995
+protocol.h:type(struct wm_ev_media, rule) 4228560087959233995
+protocol.h:type(struct wm_ev_media, what) 4228560087959233995
 protocol.h:type(struct wm_island_clear, header) 810741221391130928
 protocol.h:type(struct wm_island_clear, id) 4228560087959233995
 protocol.h:type(struct wm_island_clear, reserved) 4228560087959233995
@@ -432,6 +521,25 @@ protocol.h:type(struct wm_island_set, kind) 8770437006160779238
 protocol.h:type(struct wm_island_set, progress) 2856468399610700180
 protocol.h:type(struct wm_island_set, seconds_left) 4228560087959233995
 protocol.h:type(struct wm_island_set, title) 8297014472822945881
+protocol.h:type(struct wm_media_art, header) 810741221391130928
+protocol.h:type(struct wm_media_art, height) 2856468399610700180
+protocol.h:type(struct wm_media_art, reserved) 4228560087959233995
+protocol.h:type(struct wm_media_art, stride) 4228560087959233995
+protocol.h:type(struct wm_media_art, track) 4228560087959233995
+protocol.h:type(struct wm_media_art, width) 2856468399610700180
+protocol.h:type(struct wm_media_clear, header) 810741221391130928
+protocol.h:type(struct wm_media_clear, reserved) 4649728679154797629
+protocol.h:type(struct wm_media_set, album) 8297014472822945881
+protocol.h:type(struct wm_media_set, artist) 8297014472822945881
+protocol.h:type(struct wm_media_set, controls) 8770437006160779238
+protocol.h:type(struct wm_media_set, header) 810741221391130928
+protocol.h:type(struct wm_media_set, icon) 8297014472822945881
+protocol.h:type(struct wm_media_set, length_ms) 4228560087959233995
+protocol.h:type(struct wm_media_set, position_ms) 4228560087959233995
+protocol.h:type(struct wm_media_set, reserved) 2856468399610700180
+protocol.h:type(struct wm_media_set, state) 8770437006160779238
+protocol.h:type(struct wm_media_set, title) 7006638621408375791
+protocol.h:type(struct wm_media_set, track) 4228560087959233995
 security_app.h:SECURITY_ALLOW_REMOVABLE 1
 security_app.h:SECURITY_APPS_MAX 128
 security_app.h:SECURITY_APP_CHECK 12
@@ -491,9 +599,91 @@ security_app.h:type(struct security_status, store) 1936117769192265618
 socket.h:SOCKET_CALL_DONTWAIT 65536
 socket.h:SOCKET_OP_MASK 65535
 syscall.h:CONSOLE_INTERRUPT_WATCH 9
+syscall.h:LOGIN_LOCK_LOOK 14
+syscall.h:LOGIN_LOCK_LOOK_24H 1
+syscall.h:LOGIN_LOCK_LOOK_ALL 3
+syscall.h:LOGIN_LOCK_LOOK_HIGH_CONTRAST 2
+syscall.h:LOGIN_LOCK_LOOK_VERSION 1
+syscall.h:LOGIN_ROOT_ASK_VERSION 1
+syscall.h:LOGIN_ROOT_ASK_WAIT_MS 120000
+syscall.h:LOGIN_ROOT_LOOK_ALL 3
+syscall.h:LOGIN_ROOT_LOOK_HIGH_CONTRAST 2
+syscall.h:LOGIN_ROOT_LOOK_LIGHT 1
+syscall.h:LOGIN_ROOT_NEW_PASSWORD_MAX 71
 syscall.h:LOGIN_ROOT_RULE_ALLOWED#text 2599874857107403252
 syscall.h:LOGIN_ROOT_RULE_JOBS#text 1694126074858072000
 syscall.h:LOGIN_ROOT_RULE_PRINTS#text 8835107720862429845
 syscall.h:LOGIN_ROOT_RULE_SERVICE#text 4834507196513746392
 syscall.h:LOGIN_ROOT_RULE_TEST#text 638307280150007654
 syscall.h:LOGIN_ROOT_RULE_WRITES#text 6526262810576135785
+syscall.h:LOGIN_ROOT_TITLE_MAX 64
+syscall.h:LOGIN_SECURE_LOOK 15
+syscall.h:LOGIN_SECURE_ROOT 3
+syscall.h:LOGIN_SECURE_ROOT_AGENT 2
+syscall.h:LOGIN_SECURE_ROOT_ANSWER 13
+syscall.h:LOGIN_SECURE_ROOT_ARM_MS 700
+syscall.h:LOGIN_SECURE_ROOT_ATTENDED 4
+syscall.h:LOGIN_SECURE_ROOT_INFO 12
+syscall.h:LOGIN_SECURE_ROOT_NEW_ACCOUNT 8
+syscall.h:LOGIN_SECURE_ROOT_ROW_BYTES 56
+syscall.h:LOGIN_SECURE_ROOT_SYSTEM 1
+syscall.h:LOGIN_SECURE_ROOT_WHAT_MAX 2560
+syscall.h:LOGIN_SECURE_ROOT_WHAT_ROWS 12
+syscall.h:alignof(struct login_lock_look) 4
+syscall.h:alignof(struct login_root_ask) 8
+syscall.h:alignof(struct login_root_new_password) 1
+syscall.h:alignof(struct login_secure_root) 8
+syscall.h:offsetof(struct login_lock_look, date_format) 9
+syscall.h:offsetof(struct login_lock_look, flags) 4
+syscall.h:offsetof(struct login_lock_look, reserved) 10
+syscall.h:offsetof(struct login_lock_look, version) 0
+syscall.h:offsetof(struct login_lock_look, week_start) 8
+syscall.h:offsetof(struct login_root_ask, asker) 8
+syscall.h:offsetof(struct login_root_ask, look) 4
+syscall.h:offsetof(struct login_root_ask, reserved) 20
+syscall.h:offsetof(struct login_root_ask, text_size) 16
+syscall.h:offsetof(struct login_root_ask, title) 24
+syscall.h:offsetof(struct login_root_ask, version) 0
+syscall.h:offsetof(struct login_root_new_password, again) 72
+syscall.h:offsetof(struct login_root_new_password, password) 0
+syscall.h:offsetof(struct login_secure_root, action) 416
+syscall.h:offsetof(struct login_secure_root, agent) 352
+syscall.h:offsetof(struct login_secure_root, asker) 16
+syscall.h:offsetof(struct login_secure_root, flags) 0
+syscall.h:offsetof(struct login_secure_root, look) 4
+syscall.h:offsetof(struct login_secure_root, person) 384
+syscall.h:offsetof(struct login_secure_root, program) 32
+syscall.h:offsetof(struct login_secure_root, request) 24
+syscall.h:offsetof(struct login_secure_root, seconds_left) 12
+syscall.h:offsetof(struct login_secure_root, text_size) 8
+syscall.h:offsetof(struct login_secure_root, title) 288
+syscall.h:offsetof(struct login_secure_root, what) 432
+syscall.h:sizeof(struct login_lock_look) 12
+syscall.h:sizeof(struct login_root_ask) 88
+syscall.h:sizeof(struct login_root_new_password) 144
+syscall.h:sizeof(struct login_secure_root) 2992
+syscall.h:type(struct login_lock_look, date_format) 8770437006160779238
+syscall.h:type(struct login_lock_look, flags) 4228560087959233995
+syscall.h:type(struct login_lock_look, reserved) 2856468399610700180
+syscall.h:type(struct login_lock_look, version) 4228560087959233995
+syscall.h:type(struct login_lock_look, week_start) 8770437006160779238
+syscall.h:type(struct login_root_ask, asker) 5613958682276620083
+syscall.h:type(struct login_root_ask, look) 4228560087959233995
+syscall.h:type(struct login_root_ask, reserved) 4228560087959233995
+syscall.h:type(struct login_root_ask, text_size) 4228560087959233995
+syscall.h:type(struct login_root_ask, title) 7006638621408375791
+syscall.h:type(struct login_root_ask, version) 4228560087959233995
+syscall.h:type(struct login_root_new_password, again) 7663158113953732702
+syscall.h:type(struct login_root_new_password, password) 7663158113953732702
+syscall.h:type(struct login_secure_root, action) 6361241788491730656
+syscall.h:type(struct login_secure_root, agent) 5166505856526543690
+syscall.h:type(struct login_secure_root, asker) 5613958682276620083
+syscall.h:type(struct login_secure_root, flags) 4228560087959233995
+syscall.h:type(struct login_secure_root, look) 4228560087959233995
+syscall.h:type(struct login_secure_root, person) 5166505856526543690
+syscall.h:type(struct login_secure_root, program) 1936117769192265618
+syscall.h:type(struct login_secure_root, request) 2930216532891176188
+syscall.h:type(struct login_secure_root, seconds_left) 4228560087959233995
+syscall.h:type(struct login_secure_root, text_size) 4228560087959233995
+syscall.h:type(struct login_secure_root, title) 7006638621408375791
+syscall.h:type(struct login_secure_root, what) 3412714870771723460
