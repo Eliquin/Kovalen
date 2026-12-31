@@ -947,6 +947,7 @@ int shell_scene(void)
     if (dir_create(folder) == 0) {
         failures += volume_scene(&screen, folder);
         failures += launcher_scene(&screen, folder);    /* K1030-K1033 */
+        failures += islands_scene(&screen, folder);     /* K1310 */
         struct op_report r;
         report_init(&r);
         delete_tree(folder, &r, NULL);

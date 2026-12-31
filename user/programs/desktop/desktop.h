@@ -1131,8 +1131,46 @@ void power_question_show(uint32_t seconds);
 void power_question_close(void);
 bool power_question_open(void);
 
-/* Notifications (notify.c): toasts, and the bell's list. */
+/* Notifications (notify.c): the islands that pop up (K1310), and the
+ * bell's list. */
 void notify(const char *title, const char *body, const char *icon);
+/* What a double-click on a notification's island opens. A program's
+ * always opens its sender (the subject the kernel checked: its window, or
+ * its app started); the desktop's own say here: the Transfers window, or
+ * a command line (program_launch: "settings power", "calendar"). */
+enum notify_open { NOTIFY_OPEN_NONE, NOTIFY_OPEN_SENDER, NOTIFY_OPEN_TRANSFERS,
+                   NOTIFY_OPEN_COMMAND };
+#define NOTIFY_COMMAND_MAX 64
+void notify_open(const char *title, const char *body, const char *icon, enum notify_open open,
+                 const char *command);
+/* [notifications] changed (the main loop's settings look): pop-ups on or
+ * off, the position and the distance are followed at once. */
+void notify_settings_changed(void);
+/* The privacy island came, went or changed size (micpill.c): lay the
+ * stack out again. */
+void notify_islands_changed(void);
+/* Where the privacy island goes (empty: it isn't up): always nearest the
+ * anchor, laid out with the others (islands.h). */
+struct gfx_rect notify_privacy_rect(void);
+/* The islands in words for an agent or a test (docs/AI.md 3.1), one line
+ * each: "island slot=N kind=... sender=... title=... body=... time_left=...
+ * actions=..." for those up, nearest the anchor first, then "waiting ..."
+ * lines. Returns the length written (cut to fit `size`). */
+size_t notify_islands_describe(char *out, size_t size);
+/* The rounded island surface with its shadow and an edge `width` px in
+ * `edge` (the theme's island tokens; the privacy island's red edge). */
+void draw_island_surface(struct gfx_surface *s, struct gfx_rect r, uint32_t edge, int32_t width);
+/* The shell scene's (shellscene.c): a program's notification without the
+ * per-app record (subject and pid as the kernel would name them); how
+ * many the bell's list holds; everything forgotten and the settings read
+ * again. */
+void notify_scene_from(const char *subject, int64_t pid, const char *title, const char *body,
+                       const char *icon);
+int  notify_bell_count(void);
+void notify_scene_reset(void);
+/* islandscene.c: the islands' pictures and behaviour in the shell scene,
+ * with a desktop.conf in `folder`; the failures. */
+int  islands_scene(struct gfx_surface *screen, const char *folder);
 /* A program's notification (WM_NOTIFY from `pid`): shown unless the
  * person switched its sender off; counted either way (notify.c "PER
  * APP"). notify_from_subject is the same for a sender already named (NULL:
@@ -1152,6 +1190,16 @@ void notify_draw(struct gfx_surface *s);
  * on, each with a Stop button. */
 uint64_t micpill_tick(void);
 void micpill_draw(struct gfx_surface *s);
+/* K1310: the indicator is the privacy island; its size when up (false:
+ * nothing is recording or filming, nor did in the last HOLD_MS). */
+bool micpill_island_size(int32_t *w, int32_t *h);
+/* Its words for notify_islands_describe ("name=... microphone=... camera=..."):
+ * the length, 0 when it isn't up. */
+size_t micpill_describe(char *out, size_t size);
+/* The shell scene's: show these as if the kernel had listed them (NULL, 0:
+ * none), held until the next call; micpill_tick then leaves them alone. */
+void micpill_scene(const struct audio_capture_entry *mic, size_t mic_count,
+                   const struct audio_capture_entry *camera, size_t camera_count);
 bool micpill_pointer(const struct input_event *e);
 size_t micpill_programs(void);
 size_t campill_programs(void);
@@ -1399,6 +1447,10 @@ struct shell_look {
     uint32_t disabled, hover;           /* TK9: faded text; a solid hover face */
     uint32_t pressed, selected;         /* TK9: the pressed face; a chosen
                                            day's (ROW_SELECTED, ON_ACCENT ink) */
+    /* K1310: the notification islands (notify.c, micpill.c) */
+    uint32_t island, island_edge, privacy_edge, button_danger_hover;
+    int32_t  radius_island;             /* their corners (size.radius-island) */
+    uint32_t motion_long;               /* ms a slide takes; 0: reduce motion */
 };
 extern struct shell_look look;
 /* Read the colours again (at start, and when desktop.choices change). */

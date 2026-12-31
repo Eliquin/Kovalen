@@ -1007,7 +1007,7 @@ static void reminders_check(void)
             continue;                   /* too late to be useful           */
         char title[CAL_TITLE_MAX], body[WM_NOTIFY_BODY_MAX];
         cal_reminder_text(&due[i], now, title, sizeof title, body, sizeof body);
-        notify(title, body, "calendar");
+        notify_open(title, body, "calendar", NOTIFY_OPEN_COMMAND, "calendar");
     }
     rem.shown_until = now;
     reminders_changed(now);

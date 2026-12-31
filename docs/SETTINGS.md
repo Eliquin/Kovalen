@@ -86,6 +86,16 @@ Privacy & Security.
   painter, so it is in no meaning tree (the rows say what each item is,
   not what it says). `[clipboard]` in the system domain; the desktop
   hands it to the kernel at login and on every change.
+- **Notifications > Pop-ups** (K1310, docs/NOTIFICATIONS.md): show pop-up
+  notifications (`popups`; off = the bell's list only), Position (follow
+  the panel, Top or Bottom) and Alignment (Left, Centre, Right; only for
+  Top or Bottom) - together `popup_position` - the distance from the panel
+  (`popup_distance`, 0-48 px), and how long a pop-up stays (4, 6, 10 or 30
+  s: `toast_seconds`, or "Until I close it": `toast_until_closed`), all in
+  `[notifications]` of the desktop domain, by the rules of
+  `user/include/desktop_prefs.h`. The desktop follows the place and the
+  switch at once. The privacy island (microphone, camera) shows whatever
+  this page says, and the page says so.
 - **Notifications > Apps**: every program that has sent a notification
   (the desktop's record, `notifyrecord` domain: shown and blocked counts,
   the last time), each with a switch (`notifications` domain, `[apps]`,

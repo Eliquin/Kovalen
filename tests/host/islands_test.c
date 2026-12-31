@@ -1,0 +1,281 @@
+/*
+ * islands_test.c - host checks of the notification islands' places and
+ * moves (user/lib/islands.c, K1310) and of the pop-up settings both the
+ * desktop and Settings read (user/include/desktop_prefs.h): every
+ * position setting with the panel at each edge, the distance at 0, 10,
+ * 48 and out of range, the stack of up to three with the gap, widths cut
+ * to the work area, the slide in from each edge, the eased move and its
+ * end, and hostile setting values. Then a few hundred thousand random
+ * work areas and sizes: never outside the work area along the stack's
+ * cross axis, never two overlapping, always in order away from the edge.
+ * Built with -Wall -Wextra -Werror and ASan/UBSan (make islands-host-test).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include "islands.h"
+
+static int failures, checks;
+
+#define CHECK(c)                                                              \
+    do {                                                                      \
+        checks++;                                                             \
+        if (!(c)) {                                                           \
+            failures++;                                                       \
+            if (failures < 40)                                                \
+                printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #c);         \
+        }                                                                     \
+    } while (0)
+
+static uint64_t seed = 0x9E3779B97F4A7C15ull;
+static uint64_t next(void)
+{
+    seed ^= seed << 13;
+    seed ^= seed >> 7;
+    seed ^= seed << 17;
+    return seed;
+}
+static int32_t rnd(int32_t lo, int32_t hi)
+{
+    return lo + (int32_t)(next() % (uint64_t)(hi - lo + 1));
+}
+
+static bool same_spot(struct island_spot s, enum island_edge e, enum island_align a)
+{
+    return s.edge == e && s.align == a;
+}
+
+static void check_prefs(void)
+{
+    /* positions: every name round-trips; unknown, NULL, near misses follow */
+    for (int i = 0; i < PREFS_POPUP_POSITIONS; i++)
+        CHECK(prefs_popup_position(prefs_popup_position_names[i]) == (enum prefs_popup_position)i);
+    CHECK(prefs_popup_position(NULL) == PREFS_POPUP_FOLLOW);
+    CHECK(prefs_popup_position("") == PREFS_POPUP_FOLLOW);
+    CHECK(prefs_popup_position("top") == PREFS_POPUP_FOLLOW);
+    CHECK(prefs_popup_position("top-centre") == PREFS_POPUP_FOLLOW);
+    CHECK(prefs_popup_position("top-center ") == PREFS_POPUP_FOLLOW);
+    CHECK(prefs_popup_position("TOP-LEFT") == PREFS_POPUP_FOLLOW);
+    CHECK(prefs_popup_position("bottom-right") == PREFS_POPUP_BOTTOM_RIGHT);
+    /* distance: 0..48, else the default */
+    CHECK(prefs_popup_distance(0) == 0);
+    CHECK(prefs_popup_distance(10) == 10);
+    CHECK(prefs_popup_distance(48) == 48);
+    CHECK(prefs_popup_distance(49) == PREFS_POPUP_DISTANCE_DEFAULT);
+    CHECK(prefs_popup_distance(-1) == PREFS_POPUP_DISTANCE_DEFAULT);
+    CHECK(prefs_popup_distance(INT64_MIN) == PREFS_POPUP_DISTANCE_DEFAULT);
+    CHECK(prefs_popup_distance(INT64_MAX) == PREFS_POPUP_DISTANCE_DEFAULT);
+    CHECK(PREFS_POPUP_DISTANCE_DEFAULT == 10);
+    /* duration: the seconds' rule, or 0 = until closed */
+    CHECK(prefs_popup_ms(6, false) == 6000);
+    CHECK(prefs_popup_ms(30, false) == 30000);
+    CHECK(prefs_popup_ms(31, false) == PREFS_TOAST_SECONDS_DEFAULT * 1000u);
+    CHECK(prefs_popup_ms(3, false) == PREFS_TOAST_SECONDS_DEFAULT * 1000u);
+    CHECK(prefs_popup_ms(6, true) == 0);
+    CHECK(prefs_popup_ms(-5, true) == 0);
+    for (int i = 0; i < PREFS_TOAST_CHOICE_COUNT; i++)
+        CHECK(prefs_toast_seconds(prefs_toast_choices[i]) == prefs_toast_choices[i]);
+    /* shown: pop-ups on and Do Not Disturb off, nothing else */
+    CHECK(prefs_popup_shown(true, false));
+    CHECK(!prefs_popup_shown(true, true));
+    CHECK(!prefs_popup_shown(false, false));
+    CHECK(!prefs_popup_shown(false, true));
+}
+
+static void check_spots(void)
+{
+    /* follow: top -> top centre, bottom -> bottom centre, sides -> top-aligned */
+    CHECK(same_spot(island_spot_for(PREFS_POPUP_FOLLOW, ISLAND_EDGE_TOP), ISLAND_EDGE_TOP,
+                    ISLAND_ALIGN_CENTER));
+    CHECK(same_spot(island_spot_for(PREFS_POPUP_FOLLOW, ISLAND_EDGE_BOTTOM), ISLAND_EDGE_BOTTOM,
+                    ISLAND_ALIGN_CENTER));
+    CHECK(same_spot(island_spot_for(PREFS_POPUP_FOLLOW, ISLAND_EDGE_LEFT), ISLAND_EDGE_LEFT,
+                    ISLAND_ALIGN_START));
+    CHECK(same_spot(island_spot_for(PREFS_POPUP_FOLLOW, ISLAND_EDGE_RIGHT), ISLAND_EDGE_RIGHT,
+                    ISLAND_ALIGN_START));
+    /* a chosen spot ignores the panel's edge */
+    for (int e = 0; e < 4; e++) {
+        enum island_edge f = (enum island_edge)e;
+        CHECK(same_spot(island_spot_for(PREFS_POPUP_TOP_CENTER, f), ISLAND_EDGE_TOP,
+                        ISLAND_ALIGN_CENTER));
+        CHECK(same_spot(island_spot_for(PREFS_POPUP_TOP_LEFT, f), ISLAND_EDGE_TOP,
+                        ISLAND_ALIGN_START));
+        CHECK(same_spot(island_spot_for(PREFS_POPUP_TOP_RIGHT, f), ISLAND_EDGE_TOP,
+                        ISLAND_ALIGN_END));
+        CHECK(same_spot(island_spot_for(PREFS_POPUP_BOTTOM_CENTER, f), ISLAND_EDGE_BOTTOM,
+                        ISLAND_ALIGN_CENTER));
+        CHECK(same_spot(island_spot_for(PREFS_POPUP_BOTTOM_LEFT, f), ISLAND_EDGE_BOTTOM,
+                        ISLAND_ALIGN_START));
+        CHECK(same_spot(island_spot_for(PREFS_POPUP_BOTTOM_RIGHT, f), ISLAND_EDGE_BOTTOM,
+                        ISLAND_ALIGN_END));
+    }
+    /* a value out of the enum: as follow */
+    CHECK(same_spot(island_spot_for(PREFS_POPUP_POSITIONS, ISLAND_EDGE_LEFT), ISLAND_EDGE_LEFT,
+                    ISLAND_ALIGN_START));
+}
+
+/* The known answers: a 1280 x 720 screen with a 28 px top panel. */
+static void check_known(void)
+{
+    struct island_box work = { 0, 28, 1280, 692 }, out[3];
+    int32_t w[3] = { 400, 360, 420 }, h[3] = { 60, 100, 60 };
+    struct island_spot top = { ISLAND_EDGE_TOP, ISLAND_ALIGN_CENTER };
+    CHECK(island_layout(work, top, 10, w, h, 3, out) == 3);
+    CHECK(out[0].x == 440 && out[0].y == 38 && out[0].w == 400 && out[0].h == 60);
+    CHECK(out[1].x == 460 && out[1].y == 38 + 60 + ISLAND_GAP && out[1].h == 100);
+    CHECK(out[2].x == 430 && out[2].y == 38 + 60 + 8 + 100 + 8);
+    /* distance 0 and 48 */
+    CHECK(island_layout(work, top, 0, w, h, 1, out) == 1 && out[0].y == 28);
+    CHECK(island_layout(work, top, 48, w, h, 1, out) == 1 && out[0].y == 76);
+    /* out of range distances pulled in */
+    CHECK(island_layout(work, top, -20, w, h, 1, out) == 1 && out[0].y == 28);
+    CHECK(island_layout(work, top, 500, w, h, 1, out) == 1 && out[0].y == 76);
+    /* corners: ISLAND_MARGIN from the side */
+    struct island_spot tl = { ISLAND_EDGE_TOP, ISLAND_ALIGN_START };
+    struct island_spot tr = { ISLAND_EDGE_TOP, ISLAND_ALIGN_END };
+    CHECK(island_layout(work, tl, 10, w, h, 1, out) == 1 && out[0].x == 12 && out[0].y == 38);
+    CHECK(island_layout(work, tr, 10, w, h, 1, out) == 1 && out[0].x == 1280 - 12 - 400);
+    /* bottom: rising, the next above */
+    struct island_spot bc = { ISLAND_EDGE_BOTTOM, ISLAND_ALIGN_CENTER };
+    struct island_box classic = { 0, 0, 1280, 680 };      /* a 40 px taskbar under it */
+    CHECK(island_layout(classic, bc, 10, w, h, 2, out) == 2);
+    CHECK(out[0].y == 680 - 10 - 60 && out[0].x == 440);
+    CHECK(out[1].y == 680 - 10 - 60 - 8 - 100);
+    struct island_spot bl = { ISLAND_EDGE_BOTTOM, ISLAND_ALIGN_START };
+    struct island_spot br = { ISLAND_EDGE_BOTTOM, ISLAND_ALIGN_END };
+    CHECK(island_layout(classic, bl, 4, w, h, 1, out) == 1 && out[0].x == 12 && out[0].y == 616);
+    CHECK(island_layout(classic, br, 4, w, h, 1, out) == 1 && out[0].x == 868);
+    /* a left panel 56 wide: from its edge, top-aligned, stacking down */
+    struct island_box left = { 56, 0, 1224, 720 };
+    struct island_spot ls = { ISLAND_EDGE_LEFT, ISLAND_ALIGN_START };
+    CHECK(island_layout(left, ls, 10, w, h, 2, out) == 2);
+    CHECK(out[0].x == 66 && out[0].y == 12 && out[1].x == 66 && out[1].y == 12 + 60 + 8);
+    struct island_box right = { 0, 0, 1224, 720 };
+    struct island_spot rs = { ISLAND_EDGE_RIGHT, ISLAND_ALIGN_START };
+    CHECK(island_layout(right, rs, 10, w, h, 2, out) == 2);
+    CHECK(out[0].x == 1224 - 10 - 400 && out[0].y == 12 && out[1].x == 1224 - 10 - 360);
+    /* side, centred and at the end: the stack as a whole */
+    struct island_spot lc = { ISLAND_EDGE_LEFT, ISLAND_ALIGN_CENTER };
+    CHECK(island_layout(left, lc, 10, w, h, 2, out) == 2);
+    CHECK(out[0].y == (720 - 168) / 2 && out[1].y == out[0].y + 68);
+    struct island_spot le = { ISLAND_EDGE_LEFT, ISLAND_ALIGN_END };
+    CHECK(island_layout(left, le, 10, w, h, 2, out) == 2);
+    CHECK(out[1].y + out[1].h == 720 - 12);
+    /* widths cut to the room; nothing laid out for bad counts or areas */
+    int32_t wide[1] = { 5000 }, tiny[1] = { -3 };
+    CHECK(island_layout(work, top, 10, wide, h, 1, out) == 1 && out[0].w == 1280 - 24 &&
+          out[0].x == 12);
+    CHECK(island_layout(work, top, 10, tiny, h, 1, out) == 1 && out[0].w == 1);
+    CHECK(island_layout(work, top, 10, w, h, 0, out) == 0);
+    CHECK(island_layout(work, top, 10, w, h, 4, out) == 0);
+    CHECK(island_layout(work, top, 10, w, h, -1, out) == 0);
+    struct island_box none = { 0, 0, 0, 720 };
+    CHECK(island_layout(none, top, 10, w, h, 1, out) == 0);
+    struct island_box narrow = { 0, 0, 10, 720 };
+    CHECK(island_layout(narrow, top, 10, w, h, 1, out) == 1 && out[0].w == 1);
+}
+
+static void check_moves(void)
+{
+    struct island_box to = { 440, 38, 400, 60 };
+    /* from under each edge: by its size and the distance */
+    struct island_box e = island_entry(to, ISLAND_EDGE_TOP, 10);
+    CHECK(e.x == 440 && e.y == 38 - 70 && e.w == 400 && e.h == 60);
+    e = island_entry(to, ISLAND_EDGE_BOTTOM, 10);
+    CHECK(e.y == 38 + 70);
+    e = island_entry(to, ISLAND_EDGE_LEFT, 10);
+    CHECK(e.x == 440 - 410 && e.y == 38);
+    e = island_entry(to, ISLAND_EDGE_RIGHT, 10);
+    CHECK(e.x == 440 + 410);
+    e = island_entry(to, ISLAND_EDGE_TOP, -5);
+    CHECK(e.y == 38 - 60);
+    /* the move: starts at from, ends at to, eased (past half way at half time) */
+    struct island_box from = island_entry(to, ISLAND_EDGE_TOP, 10);
+    struct island_box m = island_moving(from, to, 0, 250);
+    CHECK(m.y == from.y && m.x == from.x);
+    m = island_moving(from, to, 125, 250);
+    CHECK(m.y > from.y + (to.y - from.y) / 2 && m.y < to.y);
+    m = island_moving(from, to, 250, 250);
+    CHECK(m.y == to.y && m.x == to.x && m.w == to.w && m.h == to.h);
+    m = island_moving(from, to, 100000, 250);
+    CHECK(m.y == to.y);
+    /* reduce motion (0): at once */
+    m = island_moving(from, to, 0, 0);
+    CHECK(m.y == to.y && m.x == to.x);
+    /* monotonic, never past the end, both ways */
+    for (int dir = 0; dir < 2; dir++) {
+        struct island_box a = dir ? to : from, b = dir ? from : to;
+        int32_t last = a.y;
+        for (uint64_t t = 0; t <= 260; t++) {
+            struct island_box k = island_moving(a, b, t, 250);
+            bool ok = dir ? (k.y <= last && k.y >= b.y) : (k.y >= last && k.y <= b.y);
+            CHECK(ok);
+            last = k.y;
+        }
+        CHECK(last == b.y);
+    }
+}
+
+static void check_random(void)
+{
+    for (int round = 0; round < 300000; round++) {
+        struct island_box work = { rnd(-100, 400), rnd(-100, 400), rnd(1, 4000), rnd(1, 3000) };
+        struct island_spot spot = { (enum island_edge)rnd(0, 3), (enum island_align)rnd(0, 2) };
+        int n = rnd(1, 3);
+        int32_t d = rnd(-10, 60);
+        int32_t w[3], h[3];
+        for (int i = 0; i < 3; i++) {
+            w[i] = rnd(-10, 5000);
+            h[i] = rnd(0, 200);
+        }
+        struct island_box out[3];
+        CHECK(island_layout(work, spot, d, w, h, n, out) == n);
+        int32_t dist = d < 0 ? 0 : d > 48 ? 48 : d;
+        bool side = spot.edge == ISLAND_EDGE_LEFT || spot.edge == ISLAND_EDGE_RIGHT;
+        for (int i = 0; i < n; i++) {
+            CHECK(out[i].w >= 1 && out[i].h == h[i]);
+            if (work.w > 2 * ISLAND_MARGIN)
+                CHECK(out[i].w <= work.w - 2 * ISLAND_MARGIN);
+            /* across a top or bottom stack: inside the work area when it fits */
+            if (!side && work.w > 2 * ISLAND_MARGIN)
+                CHECK(out[i].x >= work.x && out[i].x + out[i].w <= work.x + work.w);
+            /* the first one exactly `distance` from its edge */
+            if (i == 0) {
+                switch (spot.edge) {
+                case ISLAND_EDGE_TOP:    CHECK(out[0].y == work.y + dist); break;
+                case ISLAND_EDGE_BOTTOM: CHECK(out[0].y + out[0].h == work.y + work.h - dist); break;
+                case ISLAND_EDGE_LEFT:   CHECK(out[0].x == work.x + dist); break;
+                case ISLAND_EDGE_RIGHT:  CHECK(out[0].x + out[0].w == work.x + work.w - dist); break;
+                }
+            } else {
+                /* each next one ISLAND_GAP further from the edge, no overlap */
+                switch (spot.edge) {
+                case ISLAND_EDGE_TOP:
+                case ISLAND_EDGE_LEFT:
+                case ISLAND_EDGE_RIGHT:
+                    CHECK(out[i].y == out[i - 1].y + out[i - 1].h + ISLAND_GAP);
+                    break;
+                case ISLAND_EDGE_BOTTOM:
+                    CHECK(out[i].y + out[i].h + ISLAND_GAP == out[i - 1].y);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+int main(void)
+{
+    check_prefs();
+    check_spots();
+    check_known();
+    check_moves();
+    check_random();
+    if (failures != 0) {
+        printf("islands: %d of %d checks FAILED\n", failures, checks);
+        return 1;
+    }
+    printf("islands: all %d checks passed\n", checks);
+    return 0;
+}

@@ -1056,7 +1056,7 @@ void portal_stop_key(void)
         snprintf(body, sizeof body, "Ctrl+Alt+Pause paused %u agent%s. Resume each one in "
                                     "Settings > AI and agents.", status.last_paused,
                  status.last_paused == 1 ? "" : "s");
-    notify("Agents paused", body, "info");
+    notify_open("Agents paused", body, "info", NOTIFY_OPEN_COMMAND, "settings security/agents");
 }
 
 void portal_init(void)

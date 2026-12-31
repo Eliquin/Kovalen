@@ -86,7 +86,7 @@ static void maybe_all_done(void)
         return;
     char body[WM_NOTIFY_BODY_MAX];
     tjobs_done_text(&d, body, sizeof body);
-    notify("Transfers done", body, "transfers");
+    notify_open("Transfers done", body, "transfers", NOTIFY_OPEN_TRANSFERS, NULL);
 }
 
 static void ask_states(void)

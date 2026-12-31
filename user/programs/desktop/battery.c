@@ -416,12 +416,13 @@ static void warning_changed(void)
     switch (bt.p.warning) {
     case HWINFO_POWER_WARN_LOW:
         snprintf(body, sizeof body, "Battery low (%u%%). Plug in the charger.", bt.p.warn_low);
-        notify("Battery low", body, "battery");
+        notify_open("Battery low", body, "battery", NOTIFY_OPEN_COMMAND, "settings power");
         break;
     case HWINFO_POWER_WARN_VERY_LOW:
         snprintf(body, sizeof body, "Kovalen will shut down at %u%%. Plug in the charger now.",
                  bt.p.shutdown_at);
-        notify("Battery very low", body, "battery");
+        notify_open("Battery very low", body, "battery", NOTIFY_OPEN_COMMAND,
+                    "settings power");
         if (bt.kept_box != 0 && window_find(bt.kept_box) == NULL)
             bt.kept_box = 0;            /* closed with OK meanwhile */
         if (bt.kept_box == 0) {

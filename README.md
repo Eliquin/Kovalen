@@ -770,7 +770,10 @@ laptop.
   wallpaper until Ctrl+Alt+Del, then your password, which only that
   screen sees, and a countdown after wrong ones; docs/SERVICES.md
   section 14); **notifications**
-  - toasts in the corner that programs post with `wm_notify()` or
+  - islands that drop in from the panel (docs/NOTIFICATIONS.md: at most
+  three, the microphone/camera privacy island first, X to close,
+  double-click to open the app that sent them, their place, distance and
+  time in Settings) that programs post with `wm_notify()` or
   `run notify TITLE TEXT`, kept in the bell's list; and its own Run, About
   and message windows.
   The window manager is an ordinary **user program** - a "server": other

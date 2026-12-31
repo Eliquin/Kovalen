@@ -109,6 +109,8 @@ static const struct kui_theme builtin_high_contrast = {
         [KUI_C_TITLE_BAR] = 0xFF000000u, [KUI_C_TITLE_BAR_AWAY] = 0xFF000000u,
         [KUI_C_WINDOW_EDGE] = 0xFFFFFFFFu, [KUI_C_WINDOW_EDGE_AWAY] = 0xFF3FF23Fu,
         [KUI_C_WINDOW_SHADOW] = 0x00000000u, [KUI_C_WINDOW_SHADOW_AWAY] = 0x00000000u,
+        [KUI_C_ISLAND] = 0xFF000000u, [KUI_C_ISLAND_EDGE] = 0xFFFFFFFFu,
+        [KUI_C_PRIVACY_EDGE] = 0xFFFF7070u,
     },
 };
 

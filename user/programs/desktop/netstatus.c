@@ -122,11 +122,13 @@ uint64_t net_status_tick(void)
             format_ipv4(address, sizeof address, now.ipv4);
             snprintf(text, sizeof text, "%s, address %s",
                      (now.flags & NET_STATUS_WIFI_PRIMARY) ? "Wi-Fi" : "Wired network", address);
-            notify("Connected", text, "info");
+            notify_open("Connected", text, "info", NOTIFY_OPEN_COMMAND, "settings network");
         } else if (now.state == NET_STATE_UNPLUGGED && !wifi_present()) {
-            notify("Network cable unplugged", "You are offline.", "info");
+            notify_open("Network cable unplugged", "You are offline.", "info",
+                        NOTIFY_OPEN_COMMAND, "settings network");
         } else if (now.state == NET_STATE_NO_ADAPTER && before.state != NET_STATE_NO_ADAPTER) {
-            notify("Network adapter gone", "You are offline.", "info");
+            notify_open("Network adapter gone", "You are offline.", "info",
+                        NOTIFY_OPEN_COMMAND, "settings network");
         }
     }
     return POLL_MS;
@@ -624,10 +626,12 @@ static void wifi_changed(const struct net_wifi_status *before, const struct net_
     char message[GFX_TEXT_SAFE_SIZE(sizeof now->message)];   /* K778 */
     gfx_text_safe(now->message, sizeof now->message, message, sizeof message);
     if (failed_now && now->message[0])
-        notify("Wi-Fi: not connected", message, "info");
+        notify_open("Wi-Fi: not connected", message, "info", NOTIFY_OPEN_COMMAND,
+                    "settings network/wifi");
     else if (now->state == NET_WIFI_UNAVAILABLE && before->state != NET_WIFI_UNAVAILABLE &&
              now->message[0])
-        notify("Wi-Fi unavailable", message, "info");
+        notify_open("Wi-Fi unavailable", message, "info", NOTIFY_OPEN_COMMAND,
+                    "settings network/wifi");
     if (now->state != before->state)
         wf.error[0] = '\0';
     if (popup.kind == POPUP_NETWORK) {

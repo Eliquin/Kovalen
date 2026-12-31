@@ -1496,6 +1496,20 @@ build/host/desk_icons_test: tests/host/desk_icons_test.c user/lib/desk_icons.c \
 desk-icons-host-test: build/host/desk_icons_test
 	@printf '==> host check: '; build/host/desk_icons_test
 host-tests: desk-icons-host-test
+# The notification islands' places and moves (user/lib/islands.c, K1310)
+# and the pop-up settings in desktop_prefs.h: every position with the
+# panel at each edge, the distance, the stack, the slide, random areas.
+build/host/islands_test: tests/host/islands_test.c user/lib/islands.c user/include/islands.h \
+                         user/include/desktop_prefs.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -Iuser/include -Isrc -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/islands_test.c user/lib/islands.c -o $@
+.PHONY: islands-host-test
+islands-host-test: build/host/islands_test
+	@printf '==> host check: '; build/host/islands_test
+host-tests: islands-host-test
 # The Applications launcher's settings and snug size (user/lib/
 # launcher_prefs.c, K1030-K1033): defaults, hostile values, the safe
 # minimum of Lock and Power, sizes for few and many apps, random rooms.

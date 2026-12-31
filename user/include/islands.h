@@ -1,0 +1,76 @@
+/*
+ * islands.h - where the notification islands go, and how they move
+ * (K1310; docs/NOTIFICATIONS.md). Pure arithmetic, no drawing and no
+ * system calls, so the host test (tests/host/islands_test.c) can check
+ * every edge, corner and distance; the desktop (desktop/notify.c,
+ * desktop/micpill.c) draws what it says.
+ *
+ *              panel (the anchor edge)
+ *     ===========================================
+ *                    | distance (0-48 px, the setting)
+ *           +-------------------------+
+ *           |  island 0 (nearest)     |   the privacy island, if up,
+ *           +-------------------------+   else the newest notification
+ *                    | ISLAND_GAP
+ *           +-------------------------+
+ *           |  island 1               |
+ *           +-------------------------+
+ *
+ * An island sits `distance` from its anchor edge (the work area's: the
+ * panel's or the taskbar's inner edge, or the screen's edge where there
+ * is no panel), the next one ISLAND_GAP further from the edge, and so
+ * on. Along the edge it is at the start, the centre or the end; a corner
+ * keeps ISLAND_MARGIN from the other screen edge. A side edge (a left or
+ * right panel) stacks downwards from the top (START), ISLAND_MARGIN under
+ * the work area's top: the islands' order then reads top to bottom as it
+ * does under a top panel, and a stack that grows never moves the ones
+ * already up (a centred stack would jump at every arrival).
+ */
+#ifndef KOVALEN_ISLANDS_H
+#define KOVALEN_ISLANDS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "desktop_prefs.h"
+
+#define ISLANDS_SHOWN   3       /* the owner: at most 3 up, the privacy one too */
+#define ISLAND_GAP      8       /* px between two islands                       */
+#define ISLAND_MARGIN   12      /* px from the screen side, for a corner        */
+
+enum island_edge { ISLAND_EDGE_TOP, ISLAND_EDGE_BOTTOM, ISLAND_EDGE_LEFT, ISLAND_EDGE_RIGHT };
+enum island_align { ISLAND_ALIGN_START, ISLAND_ALIGN_CENTER, ISLAND_ALIGN_END };
+
+struct island_spot {
+    enum island_edge  edge;     /* the anchor edge the islands come from      */
+    enum island_align align;    /* along it: left/top, centre, right/bottom   */
+};
+
+struct island_box {
+    int32_t x, y, w, h;
+};
+
+/* The spot for a position setting; `follow` is the edge the panel or the
+ * taskbar is on (used by PREFS_POPUP_FOLLOW only): top or bottom -> its
+ * centre, left or right -> its top (START). */
+struct island_spot island_spot_for(enum prefs_popup_position position, enum island_edge follow);
+
+/* Lay out `n` islands (n <= ISLANDS_SHOWN; [0] nearest the edge) of
+ * sizes w[i] x h[i] in the work area `work` at `spot`, `distance` px from
+ * the edge (pulled into 0..PREFS_POPUP_DISTANCE_MAX). Widths are cut to
+ * the work area less two margins (at least 1); heights are kept. Returns
+ * n, or 0 (nothing laid out) for n out of range or an empty work area. */
+int island_layout(struct island_box work, struct island_spot spot, int32_t distance,
+                  const int32_t *w, const int32_t *h, int n, struct island_box *out);
+
+/* Where an arriving island starts its slide: `to` moved towards the
+ * anchor edge by its own size and the distance, so it comes out from
+ * under the panel (the desktop clips islands to the work area). */
+struct island_box island_entry(struct island_box to, enum island_edge edge, int32_t distance);
+
+/* The box at `elapsed` ms of a `motion` ms move from `from` to `to`
+ * (eased out: fast, then settling). motion 0 (reduce motion, or a theme
+ * without motion) or elapsed >= motion: `to`. */
+struct island_box island_moving(struct island_box from, struct island_box to, uint64_t elapsed,
+                                uint32_t motion);
+
+#endif

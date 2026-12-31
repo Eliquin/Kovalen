@@ -135,15 +135,18 @@ kernel (`src/drivers/audio/mic_access.c`):
 - Every refusal says which rule decided (`AUDIO_MIC_INFO.rule`), in words
   an app shows as they are.
 
-**Seeing and stopping.** While anything records, the desktop shows a
-pill at the top of the screen: a red dot, "Recorder is using the
-microphone" (the subject the kernel verified, named as the question
+**Seeing and stopping.** While anything records, the desktop shows the
+**privacy island** (K1310, docs/NOTIFICATIONS.md; it was a pill at the
+top of the screen until then): a red-edged island, always first in the
+notifications' stack and drawn over every window, full screen too,
+whatever Do Not Disturb or "show pop-ups" say, with no X and no timer -
+a red dot, "Recorder is using the microphone" (the subject the kernel verified, named as the question
 window names it, never the name the program was started under; or how
 many apps), and **Stop**, which ends every listed
 stream (`AUDIO_CAPTURE_STOP`; readers drain, then get `-ECANCELED`). **No
 recording is too short to see:** the kernel keeps a program in the list
 for 3 s after its streams end (`streams = 0`), longer than the desktop's
-one-second look, and the pill stays at least 3 s after the last look
+one-second look, and the island stays at least 3 s after the last look
 that found anyone ("... used the microphone"). `AUDIO_MIC_INFO` also
 counts the streams opened since boot and says when one was last open.
 **Settings > Privacy & Security > Microphone** has the global mute (the

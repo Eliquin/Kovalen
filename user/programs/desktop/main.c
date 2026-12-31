@@ -1723,6 +1723,7 @@ int main(int argc, char **argv)
                 battery_settings_changed();
                 panel_settings_changed();
                 icons_settings_changed();   /* the saved places ([icons]) */
+                notify_settings_changed();  /* pop-ups, their place ([notifications]) */
             }
             system_choices_refresh(settings_refresh(desktop.system));
             next_settings = desktop.now + SETTINGS_MS;

@@ -397,6 +397,13 @@ static void test_desktop_prefs(void)
         CHECK_EQ(prefs_toast_seconds(prefs_toast_choices[i]), prefs_toast_choices[i]);
     CHECK(prefs_toast_shown(false));
     CHECK(!prefs_toast_shown(true));
+    CHECK(prefs_popup_shown(true, false));
+    CHECK(!prefs_popup_shown(true, true));
+    CHECK(!prefs_popup_shown(false, false));
+    CHECK_EQ(prefs_popup_distance(49), PREFS_POPUP_DISTANCE_DEFAULT);
+    CHECK(prefs_popup_position("top-left") == PREFS_POPUP_TOP_LEFT);
+    CHECK(prefs_popup_position("nowhere") == PREFS_POPUP_FOLLOW);
+    CHECK_EQ(prefs_popup_ms(6, true), 0);
 
     CHECK_EQ(prefs_idle_minutes(5), 5);
     CHECK_EQ(prefs_idle_minutes(0), 0);
@@ -1919,6 +1926,94 @@ static void test_notifications(void)
     (void)delete_tree(folder, &rep, NULL);
 }
 
+/* K1310: Settings > Notifications > Pop-ups, in a desktop.conf of the
+ * test's own - every row drawn; the switch, the two position rows (the
+ * alignment only for top or bottom, and kept when the edge changes), the
+ * distance (out of range refused), the time (incl. "Until I close it",
+ * and a choice of seconds turning it off again); hostile values in the
+ * file read as the defaults. */
+static void test_popups(void)
+{
+    const char *folder = "/tmp/settings-popups";
+    (void)dir_create(folder);
+    struct settings *was = app.desktop;
+    app.desktop = settings_open_in(folder, "desktop");
+    CHECK(app.desktop != NULL);
+    kui_app *a = NULL;
+    int r = settings_headless_start("notifications", 900, 1600, &a);
+    CHECK_EQ(r, 0);
+    if (r == 0) {
+        CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+        static const char *const rows[] = { "Pop-ups", "Show pop-up notifications", "Position",
+                                            "Alignment", "Distance from the panel",
+                                            "How long a pop-up stays", "Do Not Disturb" };
+        for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++)
+            CHECK(parts_anchor(rows[i]) != 0);
+        settings_headless_end(a);
+    }
+    struct kui_msg m = { .size = sizeof m };
+    const char *sec = "notifications";
+    /* defaults */
+    CHECK(settings_get_bool(app.desktop, sec, "popups", true));
+    /* the switch: off, then on */
+    m.value = 0;
+    page_notifications.update(200, 0, &m);                  /* ID_POPUPS */
+    CHECK(!settings_get_bool(app.desktop, sec, "popups", true));
+    m.value = 1;
+    page_notifications.update(200, 0, &m);
+    CHECK(settings_get_bool(app.desktop, sec, "popups", false));
+    /* position: Top, then Right; Bottom keeps Right; Follow; alignment
+     * refused while following */
+    page_notifications.update(201, 1, NULL);                /* ID_EDGE: Top */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""), "top-center") == 0);
+    page_notifications.update(202, 2, NULL);                /* ID_ALIGN: Right */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""), "top-right") == 0);
+    page_notifications.update(201, 2, NULL);                /* Bottom */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""),
+                 "bottom-right") == 0);
+    page_notifications.update(202, 0, NULL);                /* Left */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""),
+                 "bottom-left") == 0);
+    page_notifications.update(201, 0, NULL);                /* Follow the panel */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""), "taskbar") == 0);
+    page_notifications.update(202, 2, NULL);                /* no alignment then */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""), "taskbar") == 0);
+    page_notifications.update(201, 7, NULL);                /* no such edge */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""), "taskbar") == 0);
+    /* distance: 0..48 */
+    m.value = 0;
+    page_notifications.update(203, 0, &m);                  /* ID_DISTANCE */
+    CHECK_EQ(settings_get_int(app.desktop, sec, "popup_distance", 99), 0);
+    m.value = 48;
+    page_notifications.update(203, 0, &m);
+    CHECK_EQ(settings_get_int(app.desktop, sec, "popup_distance", 99), 48);
+    m.value = 49;
+    page_notifications.update(203, 0, &m);
+    CHECK_EQ(settings_get_int(app.desktop, sec, "popup_distance", 99), 48);
+    m.value = -1;
+    page_notifications.update(203, 0, &m);
+    CHECK_EQ(settings_get_int(app.desktop, sec, "popup_distance", 99), 48);
+    /* time: until closed, then 30 s turns it off again */
+    page_notifications.update(2, PREFS_TOAST_CHOICE_COUNT, NULL);   /* ID_DURATION */
+    CHECK(settings_get_bool(app.desktop, sec, "toast_until_closed", false));
+    page_notifications.update(2, 3, NULL);
+    CHECK(!settings_get_bool(app.desktop, sec, "toast_until_closed", true));
+    CHECK_EQ(settings_get_int(app.desktop, sec, "toast_seconds", 0), 30);
+    page_notifications.update(2, PREFS_TOAST_CHOICE_COUNT + 1, NULL);   /* no such choice */
+    CHECK(!settings_get_bool(app.desktop, sec, "toast_until_closed", true));
+    /* hostile values read as the defaults (desktop_prefs.h) */
+    settings_set_string(app.desktop, sec, "popup_position", "middle-ish");
+    settings_set_int(app.desktop, sec, "popup_distance", 4000);
+    CHECK(prefs_popup_position(settings_get_string(app.desktop, sec, "popup_position", "")) ==
+          PREFS_POPUP_FOLLOW);
+    CHECK_EQ(prefs_popup_distance(settings_get_int(app.desktop, sec, "popup_distance", 0)),
+             PREFS_POPUP_DISTANCE_DEFAULT);
+    settings_close(app.desktop);
+    app.desktop = was;
+    struct op_report rep = { 0 };
+    (void)delete_tree(folder, &rep, NULL);
+}
+
 static void test_defaults(void)
 {
     struct default_choice c;
@@ -2873,7 +2968,7 @@ static void test_pictures(void)
         [SETTINGS_SCENE_APPEARANCE]    = { "appearance", 0xe0de35634ced3563ull },
         [SETTINGS_SCENE_ACCESSIBILITY] = { "accessibility", 0x7c93a8f633b2e56dull },
         [SETTINGS_SCENE_REGION]        = { "region", 0x315c7a8a71b5abceull },
-        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xafd90f319f3705dfull },
+        [SETTINGS_SCENE_NOTIFICATIONS] = { "notifications", 0xea33700656675b3dull },
         [SETTINGS_SCENE_SHORT]         = { "short", 0x54ac8dfad09be412ull },
         [SETTINGS_SCENE_SEARCH]        = { "search", 0x2c713330bd3fa579ull },
         [SETTINGS_SCENE_PANEL]         = { "panel", 0xa0f60052b136557full },
@@ -2951,6 +3046,7 @@ int selftest_run(void)
     test_trash();
     test_clipboard();
     test_notifications();
+    test_popups();
     test_about_name();
     test_randomness();
     test_desktop_icons();
