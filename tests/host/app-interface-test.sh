@@ -105,8 +105,17 @@ fresh
 minor=$(sed -n 's/^#define KOVALEN_NOTE_ABI_MINOR  \([0-9]*\)u.*/\1/p' "$WORK/src/abi/program.h")
 (cd "$WORK" && python3 tools/app_interface.py freeze-additions >/dev/null 2>&1)
 if ls "$WORK/src/abi/interface/" | grep -q "^v1\.$((minor + 1))\.lock\$"; then
+    # The minor note with it, in the program header and both start files
+    # (the check wants all three to agree; with additions pending on a
+    # working branch, this freeze makes a new lock - fresh review of
+    # audit 14: the start files were left at the old minor and the test
+    # failed whenever an addition was waiting).
     sed -i "s/^#define KOVALEN_NOTE_ABI_MINOR  ${minor}u/#define KOVALEN_NOTE_ABI_MINOR  $((minor + 1))u/" \
         "$WORK/src/abi/program.h"
+    sed -i "s/^\(    dd \)${minor}\( *; KOVALEN_NOTE_ABI_MINOR\)/\1$((minor + 1))\2/" \
+        "$WORK/user/lib/crt0.asm"
+    sed -i "s/^\(\"\t\.long \)${minor}\( .*KOVALEN_NOTE_ABI_MINOR\)/\1$((minor + 1))\2/" \
+        "$WORK/user/musl/overlay/arch/x86_64/crt_arch.h"
 fi
 expect pass "everything frozen"
 saved="$WORK/disk.h.saved"

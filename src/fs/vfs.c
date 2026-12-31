@@ -2909,11 +2909,12 @@ int vfs_save_atomic(const char *path, const void *data, size_t size, uint32_t mo
     /* The new bytes on the disk before the name is theirs. */
     if (err == 0)
         err = vfs_file_sync(file);
-    vfs_close(file);
+    /* The mode on the open file, not by name (F1, as vfs_temp_settle). */
     if (err == 0 && mode != 0) {
-        int chmod_err = vfs_chmod(fresh, mode);
+        int chmod_err = vfs_file_set_rights(file, mode, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP);
         err = chmod_err == -ENOSYS ? 0 : chmod_err;
     }
+    vfs_close(file);
     if (err == 0)
         err = vfs_replace(fresh, path);
     if (err < 0)
@@ -2951,26 +2952,26 @@ int vfs_temp_beside(const char *path, const char *tag, char *temp_out, struct vf
     return err;
 }
 
-int vfs_temp_settle(const char *temp, const char *path, uint32_t mode, bool set_owner,
-                    uint32_t uid, uint32_t gid)
+int vfs_temp_settle(struct vfs_file *file, const char *temp, const char *path, uint32_t mode,
+                    bool set_owner, uint32_t uid, uint32_t gid)
 {
     int err = 0;
     if (mode & ~FILE_MODE_BITS)
         err = -EINVAL;
-    if (err == 0 && set_owner) {
-        struct file_info now;
-        err = vfs_stat(temp, &now);
-        if (err == 0 && (now.uid != uid || now.gid != gid)) {
-            err = vfs_chown(temp, uid, gid);
-            if (err == -ENOSYS)
-                err = 0;                /* FAT, exFAT: the place decides */
-        }
-    }
+    /* On the open temporary itself (F1): its name can't be made to lead
+     * to another file between the check and the change. The owner only
+     * when it differs (a save by its own owner needs no root). */
     if (err == 0) {
-        err = vfs_chmod(temp, mode);
+        struct file_info now;
+        err = vfs_fstat(file, &now);
+        bool owner = err == 0 && set_owner && (now.uid != uid || now.gid != gid);
+        if (err == 0)
+            err = vfs_file_set_rights(file, mode, owner ? uid : FILE_RIGHTS_KEEP,
+                                      owner ? gid : FILE_RIGHTS_KEEP);
         if (err == -ENOSYS)
             err = 0;                    /* FAT, exFAT: the place decides */
     }
+    vfs_close(file);
     if (err == 0)
         err = vfs_replace(temp, path);
     if (err < 0)
@@ -3012,14 +3013,15 @@ int vfs_save_whole(const char *path, const void *data, size_t size,
     }
     if (err == 0)
         err = vfs_file_sync(file);      /* on the disk before it takes the name */
-    vfs_close(file);
-    if (err == 0)
-        err = vfs_temp_settle(temp, path,
+    if (err == 0) {
+        err = vfs_temp_settle(file, temp, path,
                               like != NULL ? like->mode & FILE_MODE_BITS : VFS_NEW_FILE_MODE,
                               like != NULL, like != NULL ? like->uid : 0,
                               like != NULL ? like->gid : 0);
-    else
+    } else {
+        vfs_close(file);
         vfs_unlink(temp);
+    }
     kfree(temp);
     return err;
 }
@@ -3646,6 +3648,155 @@ int vfs_chown_beneath(struct vfs_file *base, const char *path, uint32_t uid, uin
     struct chown_ids ids = { uid, gid };
     struct beneath_call call = { chown_beneath_fn, &ids, true };
     return beneath_name_call(base, path, &call);
+}
+
+/*
+ * RIGHTS ON AN OPEN FILE (fresh review of audit 14, F1). A saver makes
+ * its temporary private, writes it, then gives it the rights of the file
+ * it replaces. Done by name after the close, another account that writes
+ * the folder can delete the closed temporary and put a hard link to some
+ * other file there (a link it may make: it can read and write that file)
+ * - and root's chown then gives that file away. So the rights are set
+ * while the temporary is still open, and only if the name still leads to
+ * the very file the caller holds, judged under the volume's lock with the
+ * change: nothing can be swapped in between. Kovalen's VFS works on path
+ * text, so "this handle's file" is its name checked against its identity
+ * (vfs_file_identity), as FILE_SAME_AS and beneath_check_locked do.
+ */
+
+/* Lock held: 0 if `relative` names the file `held` is an open of (never
+ * through a link: a link there is -ELOOP); else -ESTALE. */
+static int same_file_locked(struct filesystem *fs, const char *relative,
+                            const struct vfs_file *held)
+{
+    if (fs != held->fs || *relative == '\0')
+        return -ESTALE;
+    struct file_info info;
+    int err = fs->ops->stat(fs, relative, &info);
+    if (err == 0 && info.type == FILE_TYPE_LINK)
+        return -ELOOP;
+    if (err < 0)
+        return err == -ENOMEM || err == -EIO ? err : -ESTALE;
+    struct vfs_file *probe = kzalloc(sizeof *probe);
+    if (probe == NULL)
+        return -ENOMEM;
+    probe->fs = fs;
+    probe->flags = FILE_READ;
+    mutex_init(&probe->lock, "rights check");
+    /* The kernel's own look: no permission check (the change below has
+     * its own), and not counted as an open (beneath_check_locked). */
+    err = fs->ops->open(fs, relative, FILE_READ, probe);
+    if (err == 0) {
+        bool same = probe->type == held->type &&
+                    vfs_file_identity(probe) == vfs_file_identity(held);
+        fs->ops->close(probe);
+        err = same ? 0 : -ESTALE;
+    } else if (err != -ENOMEM && err != -EIO) {
+        err = -ESTALE;
+    }
+    kfree(probe);
+    return err;
+}
+
+struct rights_change {
+    const struct vfs_file *held;
+    uint32_t mode, uid, gid;            /* FILE_RIGHTS_KEEP: as it is */
+};
+
+/* Lock held: the checks, then the owner and the mode. A part the driver
+ * keeps nothing of is left out; -ENOSYS only when nothing could be set. */
+static int rights_locked(struct filesystem *fs, const char *relative, const struct cred *c,
+                         const struct rights_change *r)
+{
+    int err = same_file_locked(fs, relative, r->held);
+    if (err < 0)
+        return err;
+    bool owner = r->uid != FILE_RIGHTS_KEEP || r->gid != FILE_RIGHTS_KEEP;
+    bool set_any = false, skipped = false;
+    if (owner) {
+        if (!cred_is_root(c))
+            return -EPERM;              /* giving files away: root only */
+        err = agent_check(fs, relative, c, true);
+        struct file_info now;
+        if (err == 0)
+            err = fs->ops->stat(fs, relative, &now);
+        if (err < 0)
+            return err;
+        uint32_t uid = r->uid == FILE_RIGHTS_KEEP ? now.uid : r->uid;
+        uint32_t gid = r->gid == FILE_RIGHTS_KEEP ? now.gid : r->gid;
+        if (fs->ops->chown == NULL) {
+            skipped = true;             /* FAT, exFAT: the place decides */
+        } else if (uid != now.uid || gid != now.gid) {
+            err = chown_locked(fs, relative, uid, gid);
+            if (err < 0)
+                return err;
+            set_any = true;
+        } else {
+            set_any = true;             /* already so */
+        }
+    }
+    if (r->mode != FILE_RIGHTS_KEEP) {
+        err = chmod_locked(fs, relative, r->mode, c);
+        if (err == -ENOSYS)
+            skipped = true;
+        else if (err < 0)
+            return err;
+        else
+            set_any = true;
+    }
+    return skipped && !set_any ? -ENOSYS : 0;
+}
+
+/* The owner and group asked for must exist (as vfs_chown). */
+static int rights_request_valid(uint32_t mode, uint32_t uid, uint32_t gid)
+{
+    if (mode != FILE_RIGHTS_KEEP && (mode & ~FILE_MODE_BITS))
+        return -EINVAL;
+    if (mode == FILE_RIGHTS_KEEP && uid == FILE_RIGHTS_KEEP && gid == FILE_RIGHTS_KEEP)
+        return -EINVAL;                 /* nothing to change */
+    if (uid != FILE_RIGHTS_KEEP || gid != FILE_RIGHTS_KEEP) {
+        struct cred cred = cred_current();
+        if (!cred_is_root(&cred))
+            return -EPERM;
+        struct account_entry account;
+        if ((uid != FILE_RIGHTS_KEEP && !account_by_uid(uid, &account)) ||
+            (gid != FILE_RIGHTS_KEEP && !account_group_exists(gid)))
+            return -EINVAL;
+    }
+    return 0;
+}
+
+static int rights_beneath_fn(struct filesystem *fs, const char *relative, const struct cred *c,
+                             void *change)
+{
+    return rights_locked(fs, relative, c, change);
+}
+
+int vfs_rights_beneath(struct vfs_file *base, const char *path, const struct vfs_file *held,
+                       uint32_t mode, uint32_t uid, uint32_t gid)
+{
+    if (held == NULL)
+        return -EBADF;
+    int err = rights_request_valid(mode, uid, gid);
+    if (err < 0)
+        return err;
+    struct rights_change change = { held, mode, uid, gid };
+    struct beneath_call call = { rights_beneath_fn, &change, true };
+    return beneath_name_call(base, path, &call);
+}
+
+int vfs_file_set_rights(struct vfs_file *file, uint32_t mode, uint32_t uid, uint32_t gid)
+{
+    if (file == NULL || file->path == NULL)
+        return -EBADF;
+    int err = rights_request_valid(mode, uid, gid);
+    if (err < 0)
+        return err;
+    struct rights_change change = { file, mode, uid, gid };
+    struct cred cred = cred_current();
+    /* By the name it was opened at; the last part never followed, and
+     * whatever leads there now must be this very file (same_file_locked). */
+    return NAME_OP(file->path, NOFOLLOW, true, rights_locked(fs, relative, &cred, &change));
 }
 
 /* One try of vfs_rename_beneath; *busy_retry as remove_beneath_once. */

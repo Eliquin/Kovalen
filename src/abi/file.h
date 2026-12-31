@@ -219,6 +219,20 @@ struct file_replace_expect {
  *            running as root gives its temporary to the old file's owner
  *            without following a link someone swapped in by that name
  *            meanwhile (audit 14: SYS_CHOWN follows)      -> 0
+ *   RIGHTS   a = const struct file_rights *, b = the handle of an open
+ *            file: the owner and mode of `path`, set under the volume's
+ *            lock only if `path` is that very file (same file system,
+ *            same file, as FILE_SAME_AS; else -ESTALE, nothing changed;
+ *            a link: -ELOOP or -ESTALE). The owner part is root only
+ *            (-EPERM) and checked as SYS_CHOWN, the mode part as
+ *            SYS_CHMOD. A part the volume keeps nothing of (FAT and exFAT
+ *            keep no owners) is left out; -ENOSYS only when no part asked
+ *            for could be set. A saver gives its still-open temporary the
+ *            old file's rights without a window in which another account
+ *            that writes the folder could put a hard link to some other
+ *            file at that name and have root's chown applied to it (fresh
+ *            review of audit 14, F1; an app interface addition, v1.8)
+ *                                                          -> 0
  * Arguments an op doesn't use must be 0 (-EINVAL).
  */
 #define FILE_BENEATH_OPEN     1u
@@ -235,6 +249,20 @@ struct file_replace_expect {
 #define FILE_BENEATH_CHMOD    10u
 #define FILE_BENEATH_DETAILS  11u
 #define FILE_BENEATH_CHOWN    12u     /* audit 14: an app interface addition */
+#define FILE_BENEATH_RIGHTS   13u     /* audit 14's fresh review (F1): v1.8 */
+
+/* FILE_BENEATH_RIGHTS' request: FILE_RIGHTS_KEEP in a field leaves that
+ * part as it is (uid and gid: as chown's -1; both KEEP: no owner change;
+ * one KEEP: that one stays). At least one part must change; `reserved`
+ * must be 0 (-EINVAL). */
+#define FILE_RIGHTS_KEEP      0xffffffffu
+struct file_rights {
+    uint32_t mode;                  /* FILE_MODE_BITS, or FILE_RIGHTS_KEEP   */
+    uint32_t uid;                   /* or FILE_RIGHTS_KEEP                   */
+    uint32_t gid;                   /* or FILE_RIGHTS_KEEP                   */
+    uint32_t reserved;
+};
+_Static_assert(sizeof(struct file_rights) == 16, "struct file_rights is ABI");
 
 /*
  * FILE TIMES (SYS_FILE_TIMES, K236). struct file_info has only seconds of

@@ -15,10 +15,13 @@
  *   2. it is synced (file_sync): its data on the disk before any name
  *      points at it - else a cut after step 3 could leave the name over
  *      an empty or short file;
- *   3. it gets the old file's permissions (a new file: 0644) and, when
- *      root saves, the old file's owner and group - beneath its folder,
- *      so a link swapped in as the temporary is refused, never changed
- *      through; a mode or owner that
+ *   3. while it is still open, it gets the old file's permissions (a
+ *      new file: 0644) and, when root saves, the old file's owner and
+ *      group - beneath its folder with FILE_BENEATH_RIGHTS, which sets
+ *      them only if the name is still the file this program holds: a link
+ *      swapped in as the temporary, or a hard link to another file put
+ *      there after a close, is refused, never changed through (fresh
+ *      review of audit 14, F1); then it is closed; a mode or owner that
  *      can't be set fails the save, as in vfs_temp_settle; FAT and exFAT,
  *      which keep no rights per file, are not an error - and file_replace
  *      puts it in the old one's place in one step (SYS_FILE_REPLACE: the
@@ -127,11 +130,13 @@ static int rights_result(int err)
 }
 
 /*
- * The temporary, private until now, gets the rights the file keeps. Both
- * calls go beneath its folder (SYS_FILE_BENEATH), so they never follow a
- * link: someone who may write the folder and swaps the temporary for a
- * link meanwhile gets -ELOOP and a failed save, never root's chown or
- * chmod applied to the file the link names (audit 14).
+ * The temporary, private until now and still open, gets the rights the
+ * file keeps, in one call beneath its folder (FILE_BENEATH_RIGHTS) that
+ * acts only if the name is still the file s->handle is open on: someone
+ * who may write the folder and swaps the temporary for a link or a hard
+ * link to another file gets the save failed (-ELOOP, -ESTALE), never
+ * root's chown or chmod applied to that file (audit 14; its fresh
+ * review, F1: by name after the close, a hard link could be put there).
  */
 static int settle_rights(const struct file_save *s)
 {
@@ -148,17 +153,21 @@ static int settle_rights(const struct file_save *s)
     if (base < 0)
         return base;
     int err = 0;
+    struct file_rights rights = { s->replacing ? s->mode : NEW_FILE_MODE, FILE_RIGHTS_KEEP,
+                                  FILE_RIGHTS_KEEP, 0 };
     if (s->replacing) {
         struct account_entry me;
         err = identity(&me);
         struct file_info now;
         if (err == 0 && me.uid == 0)
-            err = file_stat_beneath(base, name, false, &now);
-        if (err == 0 && me.uid == 0 && (now.uid != s->uid || now.gid != s->gid))
-            err = rights_result(file_chown_beneath(base, name, s->uid, s->gid));
+            err = file_fstat(s->handle, &now);
+        if (err == 0 && me.uid == 0 && (now.uid != s->uid || now.gid != s->gid)) {
+            rights.uid = s->uid;
+            rights.gid = s->gid;
+        }
     }
     if (err == 0)
-        err = rights_result(file_chmod_beneath(base, name, s->replacing ? s->mode : NEW_FILE_MODE));
+        err = rights_result(file_rights_beneath(base, name, s->handle, &rights));
     handle_close(base);
     return err;
 }
@@ -168,13 +177,13 @@ int file_save_commit(struct file_save *s)
     if (s->handle < 0)
         return -EBADF;
     int err = failing_at(FILE_SAVE_FAIL_SYNC) ? -EIO : file_sync(s->handle);
+    /* The old file's rights (step 3 above), through the open handle. */
+    if (err == 0)
+        err = failing_at(FILE_SAVE_FAIL_RIGHTS) ? -EIO : settle_rights(s);
     int closed = handle_close(s->handle);
     s->handle = -1;
     if (err == 0)
         err = closed;
-    /* The old file's rights (step 3 above). */
-    if (err == 0)
-        err = failing_at(FILE_SAVE_FAIL_RIGHTS) ? -EIO : settle_rights(s);
     if (err == 0)
         err = failing_at(FILE_SAVE_FAIL_REPLACE) ? -EIO : file_replace(s->temp, s->path);
     if (err < 0)

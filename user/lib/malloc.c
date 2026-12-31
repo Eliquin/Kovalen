@@ -19,8 +19,11 @@
  *                 address, keyed with a secret of this process (eight of
  *                 the kernel's 16 random start bytes, AT_RANDOM: crt0
  *                 puts them in kovalen_malloc_key) - a damaged header
- *                 is noticed, and a fake one can't be made without
- *                 knowing the secret (audit 14, M1)
+ *                 is noticed, and a fake one can't be made blind,
+ *                 without knowing the secret (audit 14, M1). How strong:
+ *                 see checksum() - it is hardening against overflows
+ *                 that write blind, not against a program whose heap
+ *                 memory an attacker can also read
  *   The program's bytes follow the header (16-byte aligned, as C requires),
  *   then an 8-byte "canary" with a known value. If the program writes past
  *   the end of its block, it overwrites the canary, and free() notices.
@@ -265,6 +268,21 @@ static uint64_t key(void)
     return check_key;
 }
 
+/*
+ * HOW STRONG (fresh review of audit 14, F5). One multiply and one xor:
+ * cheap enough for every header change and check (malloc and free each do
+ * several). It catches any accidental damage, and an overflow that writes
+ * a header blind passes with a chance of 2^-64. It is NOT a keyed hash an
+ * attacker can't invert: given one header whose address and fields are
+ * known and its check (a heap read: an info leak), guessing the 35 bits of
+ * k >> 29 fixes the rest of k (x is odd-invertible), and a second header
+ * confirms the guess - about 2^35 tries offline, seconds to minutes. So it
+ * stops blind header forgeries, not an attacker who can read the heap too.
+ * A real keyed hash would close that: SipHash-1-3 over the four words took
+ * 11.8 ns a call against this one's 0.8 ns (a host microbenchmark, -O2;
+ * not measured in Kovalen's malloc benchmark), and malloc and free each
+ * check or set several headers. PLAN.md K1271 holds that choice.
+ */
 static uint64_t checksum(const struct block *b)
 {
     uint64_t k = key();

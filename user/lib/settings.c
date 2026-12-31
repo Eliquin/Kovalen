@@ -55,9 +55,16 @@
  * file is made afresh - deleted first, then created exclusive, no-follow
  * and private (FILE_PRIVATE: 0600 from the start, readable by nobody else
  * while the data goes in) - and it takes the old one's place with the
- * confined replace. Before that it gets the old file's mode and, when
- * root saves, its owner and group (a new file: mode 0644 and, for root,
- * the folder's owner), as the kernel's vfs_temp_settle does.
+ * confined replace. Before that, while it is still open, it gets the old
+ * file's mode and, when root saves, its owner and group (a new file: mode
+ * 0644 and, for root, the folder's owner), as the kernel's
+ * vfs_temp_settle does - with FILE_BENEATH_RIGHTS, which sets them only if
+ * the name is still the file this program holds (a hard link to another
+ * file put there after a close would otherwise get root's chown: fresh
+ * review of audit 14, F1). If someone swaps .new between the close and
+ * the replace, the settings file becomes their hard link to a file they
+ * could already read and write; the next save copies no rights from a
+ * file with several names (it is made as a first save's).
  * A mode or owner that can't be set fails the save (the old file stays);
  * FAT and exFAT, which keep no rights per file, are not an error.
  *
@@ -322,8 +329,11 @@ static int delete_patiently(int base, const char *name)
  * the disk before any name points at it. Whatever has the name is deleted
  * first (a leftover, or a link: deleting a link removes the link, never
  * what it names), then the file is made exclusive - so never a file or
- * link someone put there meanwhile - and private (see LINKS AND OWNERS). */
-static int write_file_at(int base, const char *name, const char *data, size_t size)
+ * link someone put there meanwhile - and private (see LINKS AND OWNERS).
+ * The file is left OPEN in *handle_out (on success only): its rights are
+ * set through it before the close (settle_rights). */
+static int write_file_at(int base, const char *name, const char *data, size_t size,
+                         int *handle_out)
 {
     int handle = -EEXIST;
     for (int tries = 0; tries < 3 && handle == -EEXIST; tries++) {
@@ -351,9 +361,11 @@ static int write_file_at(int base, const char *name, const char *data, size_t si
     }
     if (err == 0)
         err = file_sync(handle);
-    int close_err = handle_close(handle);
-    if (err == 0 && close_err < 0)
-        err = close_err;
+    if (err == 0) {
+        *handle_out = handle;
+        return 0;
+    }
+    handle_close(handle);
     return err;
 }
 
@@ -982,25 +994,38 @@ static int rights_result(int err)
  * folder: a link swapped in as the temporary is refused (-ELOOP), never
  * chown'ed or chmod'ed through.
  */
-static int settle_rights(int base, const char *new_name, const struct file_info *old)
+static int settle_rights(int base, const char *new_name, int handle, const struct file_info *old)
 {
-    uint32_t mode = old != NULL ? old->mode & FILE_MODE_BITS : NEW_FILE_MODE;
+    /* A settings file with other names too (a hard link: someone who
+     * writes the folder may have made it to a file of another account) is
+     * not a model to copy rights from: the new file is made as a first
+     * save's, the folder owner's (fresh review of audit 14, F1). */
+    if (old != NULL && old->links > 1)
+        old = NULL;
+    struct file_rights rights = { old != NULL ? old->mode & FILE_MODE_BITS : NEW_FILE_MODE,
+                                  FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, 0 };
     struct account_entry me;
     int err = identity(&me);
     if (err == 0 && me.uid == 0) {
-        struct file_info owner;
+        struct file_info owner, now;
         if (old != NULL)
             owner = *old;
         else
             err = file_fstat(base, &owner);     /* the folder's owner */
-        struct file_info now;
         if (err == 0)
-            err = file_stat_beneath(base, new_name, false, &now);
-        if (err == 0 && (now.uid != owner.uid || now.gid != owner.gid))
-            err = rights_result(file_chown_beneath(base, new_name, owner.uid, owner.gid));
+            err = file_fstat(handle, &now);
+        if (err == 0 && (now.uid != owner.uid || now.gid != owner.gid)) {
+            rights.uid = owner.uid;
+            rights.gid = owner.gid;
+        }
     }
+    /* Set through the still-open handle's name, under the volume's lock,
+     * only if the name is still this very file (fresh review of audit 14,
+     * F1): once it is closed, someone who writes the folder could delete
+     * it and put a hard link to another file there, and root's chown
+     * would give that file away. */
     if (err == 0)
-        err = rights_result(file_chmod_beneath(base, new_name, mode));
+        err = rights_result(file_rights_beneath(base, new_name, handle, &rights));
     return err;
 }
 
@@ -1017,9 +1042,14 @@ static int replace_locked(const struct settings *s, int base, const char *text, 
         fs_sync();
         return err;
     }
-    int err = write_file_at(base, new_name, text, size); /* .new is on the disk before ... */
-    if (err == 0)
-        err = settle_rights(base, new_name, old);
+    int handle = -1;
+    int err = write_file_at(base, new_name, text, size, &handle); /* .new is on the disk before ... */
+    if (err == 0) {
+        err = settle_rights(base, new_name, handle, old);
+        int closed = handle_close(handle);
+        if (err == 0 && closed < 0)
+            err = closed;
+    }
     if (err == 0)
         err = replace_patiently(base, new_name, s->name); /* ... it takes the name, at once */
     if (err < 0)

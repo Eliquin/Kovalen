@@ -799,15 +799,46 @@ hidden long __kv_fchmodat(long dirfd, const char *path, long mode, long flags)
 	return __kv_err(KV2(SYS_CHMOD, abs, m));
 }
 
+/*
+ * fchmod and fchown (fresh review of audit 14, F1): the open file itself.
+ * Kovalen's handles have no chmod of their own, and by the name they were
+ * opened at, a program running as root that does mkstemp, write, fchown,
+ * rename in a folder others write could have its fchown applied to a hard
+ * link to another file put at that name meanwhile. FILE_BENEATH_RIGHTS on
+ * the name's folder acts only if the name is still the file the handle is
+ * open on (else ESTALE: the file was renamed or replaced since it was
+ * opened, where Linux would still change it).
+ */
+static long handle_rights(unsigned long long e, unsigned mode, unsigned uid, unsigned gid)
+{
+	const char *p = __kv_handle_path(KV_FD_HANDLE(e));
+	if (!p[0] || (KV_FD_KIND(e) != KV_FD_FILE && KV_FD_KIND(e) != KV_FD_DIR))
+		return -KE_BADF;
+	struct file_rights rights = { mode, uid, gid, 0 };
+	long r;
+	if (nofollow_call(FILE_BENEATH_RIGHTS, p, (unsigned long)&rights,
+	                  (unsigned long)KV_FD_HANDLE(e), &r) == 0)
+		return r;
+	/* "/" itself: no name to swap. */
+	if (uid != FILE_RIGHTS_KEEP || gid != FILE_RIGHTS_KEEP) {
+		struct file_info info;
+		r = KV2(SYS_FILE_STAT, p, &info);
+		if (r < 0)
+			return __kv_err(r);
+		r = KV3(SYS_CHOWN, p, uid != FILE_RIGHTS_KEEP ? uid : info.uid,
+		        gid != FILE_RIGHTS_KEEP ? gid : info.gid);
+		if (r < 0 || mode == FILE_RIGHTS_KEEP)
+			return __kv_err(r);
+	}
+	return __kv_err(KV2(SYS_CHMOD, p, mode));
+}
+
 hidden long __kv_fchmod(long fd, long mode)
 {
 	unsigned long long e = __kv_fd_get(fd);
 	if (e == 0)
 		return -KE_BADF;
-	const char *p = __kv_handle_path(KV_FD_HANDLE(e));
-	if (!p[0] || (KV_FD_KIND(e) != KV_FD_FILE && KV_FD_KIND(e) != KV_FD_DIR))
-		return -KE_BADF;
-	return __kv_err(KV2(SYS_CHMOD, p, (unsigned)mode & 07777));
+	return handle_rights(e, (unsigned)mode & 07777, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP);
 }
 
 hidden long __kv_fchownat(long dirfd, const char *path, long uid, long gid, long flags)
@@ -818,13 +849,15 @@ hidden long __kv_fchownat(long dirfd, const char *path, long uid, long gid, long
 	long r;
 	int nofollow = (flags & L_AT_SYMLINK_NOFOLLOW) != 0;
 	if ((flags & L_AT_EMPTY_PATH) && path[0] == 0) {
-		/* The open file itself (it is never a link). */
+		/* The open file itself (it is never a link): fchown. -1 keeps
+		 * a part (FILE_RIGHTS_KEEP is the same number); both -1 change
+		 * nothing, as on Linux. */
 		unsigned long long e = __kv_fd_get(dirfd);
 		if (e == 0)
 			return -KE_BADF;
-		kv_strcpy(abs, __kv_handle_path(KV_FD_HANDLE(e)), sizeof abs);
-		r = abs[0] ? 0 : -KE_BADF;
-		nofollow = 0;
+		if ((unsigned)uid == 0xffffffffu && (unsigned)gid == 0xffffffffu)
+			return __kv_handle_path(KV_FD_HANDLE(e))[0] ? 0 : -KE_BADF;
+		return handle_rights(e, FILE_RIGHTS_KEEP, (unsigned)uid, (unsigned)gid);
 	} else {
 		r = __kv_resolve(dirfd, path, abs);
 	}

@@ -625,17 +625,40 @@ static long join(const char *folder, const char *path, char *out)
  * descriptor the actions opened here; one nothing names any more is
  * closed when room is needed, and all are closed at the end - none
  * leaks, however many actions there are (it used to keep 16 and leak
- * the rest).
+ * the rest). closed: the child's descriptors 3 and up an addclose closed
+ * (fresh review of audit 14, N2): a later adddup2 from such a number
+ * fails with EBADF, as in the child on Linux, instead of finding our own
+ * descriptor of that number. A bitmap, so no number of addcloses runs
+ * out of room.
  */
 #define SPAWN_EXTRA   16
 #define SPAWN_OPENED  24
+#define SPAWN_CLOSED_WORDS (KV_FD_MAX / (8 * sizeof(unsigned long)))
 struct spawn_fds {
 	int std[3];
 	struct { int child, ours; } extra[SPAWN_EXTRA];
 	int extra_count;
 	int opened[SPAWN_OPENED];
 	int opened_count;
+	unsigned long closed[SPAWN_CLOSED_WORDS];
 };
+
+static void spawn_mark_closed(struct spawn_fds *s, int fd, int closed)
+{
+	if (fd < 3 || fd >= KV_FD_MAX)
+		return;                         /* (no descriptor that high exists) */
+	unsigned long bit = 1ul << (fd % (8 * sizeof(unsigned long)));
+	if (closed)
+		s->closed[fd / (8 * sizeof(unsigned long))] |= bit;
+	else
+		s->closed[fd / (8 * sizeof(unsigned long))] &= ~bit;
+}
+
+static int spawn_is_closed(const struct spawn_fds *s, int fd)
+{
+	return fd >= 3 && fd < KV_FD_MAX &&
+	       (s->closed[fd / (8 * sizeof(unsigned long))] >> (fd % (8 * sizeof(unsigned long)))) & 1;
+}
 
 static int spawn_named(const struct spawn_fds *s, int fd)
 {
@@ -679,7 +702,7 @@ static int spawn_source(const struct spawn_fds *s, int fd)
 	for (int i = 0; i < s->extra_count; i++)
 		if (s->extra[i].child == fd)
 			return s->extra[i].ours;
-	return fd;
+	return spawn_is_closed(s, fd) ? -1 : fd;
 }
 
 /* The child's `fd` names `ours` (-1: closed). */
@@ -691,6 +714,7 @@ static long spawn_set(struct spawn_fds *s, int fd, int ours)
 		s->std[fd] = ours;
 		return 0;
 	}
+	spawn_mark_closed(s, fd, ours < 0);
 	for (int i = 0; i < s->extra_count; i++) {
 		if (s->extra[i].child == fd) {
 			if (ours < 0)
@@ -702,8 +726,9 @@ static long spawn_set(struct spawn_fds *s, int fd, int ours)
 	}
 	if (ours < 0)
 		return 0;
-	/* (Only a descriptor the actions opened needs remembering: one of
-	 * ours dup'ed to 3 or up is ours already under its own number.) */
+	/* Remembered: a descriptor the actions opened, and one of ours
+	 * dup'ed to 3 or up under another number (the child's `fd` then
+	 * names `ours`, not our own `fd`; fresh review of audit 14, N3). */
 	if (s->extra_count == SPAWN_EXTRA)
 		return -KE_NOMEM;
 	s->extra[s->extra_count].child = fd;
@@ -723,6 +748,7 @@ hidden long __kv_posix_spawn(const char *path, const struct kv_fdop *first, int 
 	s.std[2] = 2;
 	s.extra_count = 0;
 	s.opened_count = 0;
+	__builtin_memset(s.closed, 0, sizeof s.closed);
 	char cwd[FILE_PATH_MAX], scratch[FILE_PATH_MAX];
 	int have_cwd = 0;
 	long r = 0;
