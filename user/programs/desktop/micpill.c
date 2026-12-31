@@ -150,7 +150,7 @@ static void damage_pills(void)
 {
     struct gfx_rect r = notify_privacy_rect();
     if (!gfx_rect_empty(r))
-        damage(gfx_rect_inset(r, -14));
+        damage(island_reach(r));
     notify_islands_changed();
 }
 
@@ -260,7 +260,7 @@ static void draw_one(struct gfx_surface *s, const struct pill *p)
 void micpill_draw(struct gfx_surface *s)
 {
     struct gfx_rect r = notify_privacy_rect();
-    if (gfx_rect_empty(r) || gfx_rect_empty(gfx_rect_intersect(gfx_rect_inset(r, -14), s->clip)))
+    if (gfx_rect_empty(r) || gfx_rect_empty(gfx_rect_intersect(island_reach(r), s->clip)))
         return;
     draw_island_surface(s, r, look.privacy_edge, look.high_contrast ? 2 : 1);
     draw_one(s, &pills[0]);
