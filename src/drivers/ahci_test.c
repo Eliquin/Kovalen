@@ -1009,6 +1009,11 @@ KTEST(ahci_a_gone_port_whose_lock_shutdown_kept_is_never_freed)
     }
     /* Off the list once unused (retried every 5 s), and kept. */
     KCHECK(wait_unlisted(a, 8000));
+    /* The hot-plug thread counts the kept port just after the disk left
+     * the list (the full make test's no-AML run read it in between). */
+    uint64_t counted_by = timer_uptime_ms() + 2000;
+    while (ahci_test_controller_kept(h) == 0 && timer_uptime_ms() < counted_by)
+        thread_sleep_ms(10);
     KCHECK_EQ(ahci_test_controller_kept(h), 1u);
     ahci_test_fake_controller_free(h);
     fake_hba_stop(f);
