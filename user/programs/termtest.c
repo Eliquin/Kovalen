@@ -50,6 +50,12 @@
  * hangs its terminal up all the same, and its background job, left in
  * the terminal, gets SIGHUP and ends.
  *
+ * `termtest open-exit N` (K1560): open N terminals and end at once with
+ * their handles open. The exit closes them, so the shells hang up and end
+ * - and collect themselves - while this, their parent, is still ending.
+ * The kernel test runs it many times over; it used to find a shell freed
+ * while the ending parent still held it (a kernel panic).
+ *
  * `termtest su NAME PASSWORD`: `su` (G8d stage 4) typed into kosh in a
  * terminal window: the password asked without being shown, a shell as
  * NAME that has the keyboard (whoami), `exit` back to the first one, and
@@ -651,8 +657,24 @@ static int orphans(void)
     return failures;
 }
 
+static int open_exit(int64_t count)
+{
+    for (int64_t i = 0; i < count; i++) {
+        int h = terminal_open("/");
+        if (h < 0) {
+            printf("termtest FAILED: terminal_open: %s\n", error_name(h));
+            return 1;
+        }
+    }
+    return 0;                           /* the exit closes them */
+}
+
 int main(int argc, char **argv)
 {
+    int64_t count;
+    if (argc == 3 && strcmp(argv[1], "open-exit") == 0 && parse_int(argv[2], &count) &&
+        count > 0 && count <= 8)
+        return open_exit(count);
     if (argc > 1 && strcmp(argv[1], "lineage") == 0)
         return lineage();
     if (argc > 1 && strcmp(argv[1], "roottask") == 0)

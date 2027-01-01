@@ -1496,6 +1496,15 @@ static void init_ending(struct process *p, int exit_code)
           p->name, exit_code);
 }
 
+/* Tests (K1560): called by an ending process right after it handed its
+ * children on (process_exit, step 3), with no lock held. */
+static void (*orphans_test_hook)(struct process *p);
+
+void process_orphans_test_hook(void (*hook)(struct process *p))
+{
+    __atomic_store_n(&orphans_test_hook, hook, __ATOMIC_RELEASE);
+}
+
 void process_exit(int exit_code)
 {
     struct process *p = process_current();
@@ -1598,12 +1607,32 @@ void process_exit(int exit_code)
         (in_foreground_locked(p) || (adopter != NULL && in_foreground_locked(adopter)));
     while (!list_empty(&p->children)) {
         struct list_node *node = list_pop_front(&p->children);
-        if (adopter == NULL) {
-            list_push_back(&orphans, node);
-            continue;
-        }
         struct process *child = list_entry(node, struct process, sibling_node);
         p->child_count--;
+        if (adopter == NULL) {
+            /*
+             * K1560: let it go HERE, under the lock, as process_release
+             * would - never later from a list of our own. A terminal's
+             * shell collects itself when it ends (step 4): ending at this
+             * moment (we closed its terminal in step 1), it could release
+             * itself while it sat on that list, or between our taking it
+             * off and our release - and then we released a descriptor its
+             * last reference had freed ("process descriptor ... is
+             * corrupted", found by the system-call fuzzer). Marked
+             * released now, it no longer collects itself; one it has
+             * claimed already (collecting) is its claimer's to release.
+             * Only our own threads could claim it otherwise (SYS_WAIT),
+             * and they are all gone (step 0).
+             */
+            child->parent = NULL;
+            if (child->collecting)
+                continue;
+            KASSERT(!child->handle_released);   /* released = off our list */
+            child->handle_released = true;
+            if (put_locked(child))
+                list_push_back(&orphans, node); /* the last reference: freed below */
+            continue;
+        }
         child->parent = adopter;
         list_push_back(&adopter->children, node);
         adopter->child_count++;
@@ -1625,9 +1654,16 @@ void process_exit(int exit_code)
         tty_gate_changed();
     if (had_children && p->terminal != NULL)
         terminal_gate_changed(p->terminal);     /* that terminal's own gate */
+    /* Tests (K1560): every child is handed on by now. */
+    void (*orphans_hook)(struct process *) = __atomic_load_n(&orphans_test_hook,
+                                                             __ATOMIC_ACQUIRE);
+    if (orphans_hook != NULL)
+        orphans_hook(p);
+    /* Orphans whose last reference we held: nobody else can reach them
+     * (off every list, no references), so the list is ours alone. */
     struct list_node *node;
     while ((node = list_pop_front(&orphans)) != NULL)
-        process_release(list_entry(node, struct process, sibling_node));
+        free_process(list_entry(node, struct process, sibling_node));
 
     /* 4. Become a zombie: record the exit code and tell anyone waiting -
      *    the parent also with SIGCHLD (ignored unless it has a handler).
