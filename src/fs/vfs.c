@@ -1462,7 +1462,9 @@ static void file_destroy(struct kobject *object)
     if (file->type == FILE_TYPE_FILE) {
         struct page_cache *pc = page_cache_find(file);
         if (pc != NULL) {
-            int err = page_cache_sync(pc);
+            /* (flush: a failure owed to the file's next sync stays owed -
+             * this close can't answer it, K1711) */
+            int err = page_cache_flush(pc);
             if (err < 0 && (file->flags & FILE_WRITE))
                 klog_warn("vfs: closing %s: changes made to it through a mapping could not "
                           "be written (%s); they are kept in memory and tried again at every "

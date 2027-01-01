@@ -166,7 +166,10 @@ struct page_cache {
     size_t             dirty_pages;
     /* A write-back failed since the last sync reported one (-EIO): the
      * next page_cache_sync / _sync_range says so, once - an unmap, which
-     * can't fail, must not swallow it (abi/memory.h, G4). */
+     * can't fail, must not swallow it (abi/memory.h, G4). Only those two,
+     * a program's file sync or MEMORY_SYNC, take it: a write-back nobody
+     * answers to (page_cache_flush - the background flush, `sync`, a
+     * handle's close, the last put) leaves it for them (K1711). */
     int                write_error;
     /* A write-back has failed and none has worked since: said once in the
      * log when it starts, once when it ends - not at every retry. */
@@ -1019,7 +1022,7 @@ void page_cache_put(struct page_cache *pc)
             pc->swap_tried = true;      /* (ours alone: the only reference) */
             take_own_writer(pc);
         }
-        page_cache_sync(pc);            /* (a failure is kept in write_error) */
+        page_cache_flush(pc);           /* (a failure is kept in write_error) */
         page_cache_put(pc);
     }
 }
@@ -1272,16 +1275,33 @@ static int sync_answer_locked(struct page_cache *pc, int result)
     return result;
 }
 
-int page_cache_sync(struct page_cache *pc)
+/* Write back everything the mappings changed. With `answer`, the caller
+ * is the file sync a failure left by an unmap is owed to: it gets it, and
+ * it is cleared. Without, only this write-back's own result (K1711: the
+ * background flush used to take the report, so the program's next
+ * MEMORY_SYNC said 0 for a write that had failed). */
+static int sync_cache(struct page_cache *pc, bool answer)
 {
     mutex_lock(&pc->lock);
     list_for_each(link, &pc->mappings) {
         struct vm_region *r = list_entry(link, struct vm_region, cache_node);
         harvest_region(pc, r, r->start, r->pages);
     }
-    int result = sync_answer_locked(pc, write_back_range(pc, 0, UINT64_MAX));
+    int result = write_back_range(pc, 0, UINT64_MAX);
+    if (answer)
+        result = sync_answer_locked(pc, result);
     mutex_unlock(&pc->lock);
     return result;
+}
+
+int page_cache_sync(struct page_cache *pc)
+{
+    return sync_cache(pc, true);
+}
+
+int page_cache_flush(struct page_cache *pc)
+{
+    return sync_cache(pc, false);
 }
 
 /* For the tests (K451): called by page_cache_sync_all with the number of
@@ -1340,7 +1360,7 @@ int page_cache_sync_except(bool (*skip)(const struct filesystem *fs))
     }
     int result = 0;
     for (size_t i = 0; i < taken; i++) {
-        if (page_cache_sync(all[i]) < 0)
+        if (page_cache_flush(all[i]) < 0)
             result = -EIO;
         page_cache_put(all[i]);
     }

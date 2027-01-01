@@ -50,7 +50,12 @@
  *       file opened with FILE_WRITE and the handle's RIGHT_WRITE (so a
  *       read-only volume can never be written through a mapping).
  *       Touching a page that lies wholly past the end of the file ends
- *       the program (as a bad address would).
+ *       the program (as a bad address would) - also when the file is
+ *       truncated under the mapping by anyone: its pages past the new end
+ *       leave every mapping at once, the last page's bytes past the end
+ *       read zero, and pages the file grows by again read zero, never the
+ *       old bytes. A page of a private mapping the program has already
+ *       copied (written) stays its own.
  *   `address` is a hint (0: anywhere): the mapping goes there if that
  *       range is free, else wherever the kernel chooses. With
  *       MEMORY_FIXED it must go exactly there, replacing whatever the
@@ -101,8 +106,11 @@
  *   pages written by the program are written to the file first. The
  *   unmap itself always happens (as POSIX munmap): if that write fails,
  *   the changed pages stay in the file's cache in memory, are tried
- *   again by every later sync, and the failure is reported - once - by
- *   the next MEMORY_SYNC or file sync of that file (-EIO). When the
+ *   again by every later sync of the file or of the system (a
+ *   MEMORY_SYNC writes only the pages of its own range), and the failure
+ *   is reported - once - by the next MEMORY_SYNC or file sync of that
+ *   file (-EIO), also when the system's background flush, `sync` or
+ *   another handle's close has written the pages meanwhile (K1711). When the
  *   file's last user is gone, pages that still can't be written are
  *   KEPT in memory (K372): an open of the file finds them again (reads
  *   show them; its syncs say -EIO while they can't be written), every
