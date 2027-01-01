@@ -213,7 +213,11 @@ old program's leftovers being read as one:
     `SYS_THREAD` calls that leave the fourth and fifth registers as they
     were, and `SYS_THREAD` ignores them.
 
-  A new call or operation refuses them, as the newer ones above do.
+  A new call or operation refuses them, as the newer ones above do:
+  `SYS_FILE_TIMES` and `SYS_CAMERA` (the fifth) and
+  `SYS_CLIPBOARD_HISTORY` (the fourth and fifth).
+  `tools/syscall_contract.py show` lists, per call, the registers its
+  handler compares with 0 (the system call contract, below).
 * **Two documented exceptions in version 1**, kept because musl passes
   Linux's own structures through:
   * `struct signal_stack.reserved` is the padding of Linux's `stack_t`;
@@ -223,6 +227,43 @@ old program's leftovers being read as one:
   Both are ignored.
 
 A new operation or structure follows the rule from the start.
+
+### The system call contract (K1713)
+
+How many arguments each system call takes is written in two places: the
+call's comment in `src/abi/syscall.h` and the signature lines of its own
+header. The kernel's handler for it (`src/proc/syscall.c`'s
+`syscall_table`) is given all five registers. `tools/syscall_contract.py`
+ties the text to the code, so they can't drift apart again as they did
+for `SYS_SECURITY` (K1710: documented with four arguments, read as five):
+
+* **`syscall.h`**: the comment after `SYS_X = n,` starts with the
+  argument list: `(int handle, void *buffer, size_t size)`, `()` for
+  none, `[, flags]` for optional trailing arguments (they count: the
+  kernel reads them). No `...`: the count is written out.
+* **Signature lines** in any `src/abi` header: a comment line starting
+  `SYS_X(`. If its first argument is an operation constant
+  (`SYS_NET(NET_INFO, struct net_adapter_info *out, size_t max)`) it
+  describes one operation and may use fewer registers, never more; if
+  it is a plain name (`SYS_AUDIO(op, a, b, c, d)`) it is the general form
+  and gives the full count.
+* **The handler**, read by clang (the table by index, the handler's body
+  as a syntax tree): a parameter is an argument when the body uses it
+  for something; one it only discards (`(void)p;`) or compares with 0
+  (the "must be 0" refusals above) is not. The count is the last
+  argument's position; the registers after it are *refused* (compared
+  with 0) or *ignored*.
+
+The rule: `syscall.h`'s count and every general signature equal the
+handler's count, every operation's line is at most that. A call without
+a handler or an argument list fails too. `syscall_contract.py check`
+runs in `make host-tests` and before a release kernel is linked;
+`show` (or `show --json`) prints the contract: per call its number,
+handler, arguments (with a pointer flag read from the text), count and
+refused registers. Not checked yet (PLAN.md K1726): each operation's
+count against the branch that runs it, pointer sizes, and per-operation
+refusals. A mismatch is fixed where it is wrong; a change to what the
+kernel reads changes the interface, which only the owner decides.
 
 ### Additions since version 1 was frozen
 
