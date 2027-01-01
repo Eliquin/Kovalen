@@ -607,12 +607,20 @@ bool action_allowed(enum proc_action action, const struct action_context *c, cha
         return refuse(why, size, "Select a program first");
     switch (action) {
     case ACT_END_TASK:
-        if (c->finished)
-            return refuse(why, size, "It has already ended");
-        return true;                    /* ourselves too: it just closes */
     case ACT_END_TREE:
+        /* The kernel's rules for ending (process_end), the ones the window
+         * can tell, named (audit 17 L1, M3). */
         if (c->finished)
             return refuse(why, size, "It has already ended");
+        if (c->is_init)
+            return refuse(why, size, "Process 1 (initk) runs the system: it can't be ended");
+        if (c->is_service)
+            return refuse(why, size, "A system service: stop or restart it through initk "
+                                     "(Go to service)");
+        if (c->not_ours)
+            return refuse(why, size, "It belongs to another user: only root may end it");
+        if (action == ACT_END_TASK)
+            return true;                /* ourselves too: it just closes */
         if (c->running_children == 0)
             return refuse(why, size, "It has not started any programs");
         return true;
@@ -662,6 +670,10 @@ bool action_allowed(enum proc_action action, const struct action_context *c, cha
             c->priority != PRIORITY_HIGH)
             return refuse(why, size, "Only root may raise a program above normal");
         return true;
+    case ACT_GO_TO_SERVICE:
+        if (!c->is_service)
+            return refuse(why, size, "It is not a system service");
+        return true;
     case ACT_SWITCH_TO:
     case ACT_CLOSE_WINDOW:
         if (c->finished)
@@ -675,6 +687,22 @@ bool action_allowed(enum proc_action action, const struct action_context *c, cha
         break;
     }
     return refuse(why, size, "Not available");
+}
+
+bool action_person_only(enum proc_action action)
+{
+    switch (action) {
+    case ACT_SUSPEND:
+    case ACT_RESUME:
+    case ACT_PRIORITY_IDLE:
+    case ACT_PRIORITY_LOW:
+    case ACT_PRIORITY_NORMAL:
+    case ACT_PRIORITY_HIGH:
+    case ACT_CLOSE_WINDOW:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* ------------------------------------------------------------- groups -- */
@@ -1119,8 +1147,10 @@ void format_bytes(uint64_t bytes, char *out, size_t size)
     const uint64_t kib = 1024, mib = kib * 1024;
     if (bytes < mib) {
         snprintf(out, size, "%lu KB", (unsigned long)((bytes + kib - 1) / kib));
-    } else if (bytes < 1000 * mib) {
-        /* Tenths of a MB, rounded: 1.25 MB -> "1.3 MB". */
+    } else if (bytes < 1000 * mib && (bytes * 10 + mib / 2) / mib < 10000) {
+        /* Tenths of a MB, rounded: 1.25 MB -> "1.3 MB". Rounded first,
+         * then the unit chosen (audit 17 L3): 999.96 MB is "1.0 GB",
+         * never "1000.0 MB". */
         uint64_t tenths = (bytes * 10 + mib / 2) / mib;
         snprintf(out, size, "%lu.%lu MB", (unsigned long)(tenths / 10),
                  (unsigned long)(tenths % 10));

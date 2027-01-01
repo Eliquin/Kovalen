@@ -333,7 +333,8 @@ static void action_item(kui_ui *ui, enum proc_action a, const char *label, const
     bool ok = action_allowed(a, c, why, sizeof why);
     kui_menu_item(ui, label, KUI_KEY_N("act", (uint64_t)a), .msg = MSG_PROC_ACTION,
                   .value = (int32_t)a, .detail = detail, .checked = checked,
-                  .flags = ok ? 0 : KUI_DISABLED, .tooltip = ok ? NULL : why);
+                  .flags = (ok ? 0 : KUI_DISABLED) | (action_person_only(a) ? KUI_PERSON_ONLY : 0),
+                  .tooltip = ok ? NULL : why);
 }
 
 /* A submenu's item in the main menu: open while its submenu is. */
@@ -354,6 +355,8 @@ static void process_menu(kui_ui *ui, const struct action_context *c)
     action_item(ui, ACT_END_TASK, c->is_self ? "Close Task Manager" : "End process", "Del", c,
                 false);
     action_item(ui, ACT_END_TREE, "End process tree", "Shift+Del", c, false);
+    if (c->is_service)
+        action_item(ui, ACT_GO_TO_SERVICE, "Go to service", NULL, c, false);
     kui_menu_separator(ui);
     if (c->suspended)
         action_item(ui, ACT_RESUME, "Resume", NULL, c, false);
@@ -436,7 +439,8 @@ static void startup_add_menu(kui_ui *ui)
     size_t n = startup_known(&names, there, STARTUP_MAX);
     for (size_t i = 0; i < n; i++)
         kui_menu_item(ui, names[i], KUI_KEY_N("known", (uint64_t)i), .msg = MSG_ST_KNOWN,
-                      .value = (int32_t)i, .flags = there[i] ? KUI_DISABLED : 0,
+                      .value = (int32_t)i,
+                      .flags = KUI_PERSON_ONLY | (there[i] ? KUI_DISABLED : 0),
                       .tooltip = there[i] ? "It is in the list already" : NULL);
     kui_menu_separator(ui);
     kui_menu_item(ui, "Other program...", KUI_KEY("other"), .msg = MSG_ST_OTHER,
@@ -528,8 +532,15 @@ bool menus_update(const struct kui_msg *m)
         return true;
     case MSG_PROC_ACTION:
         app_close_menu();
-        if (m->value >= 0 && m->value < ACT_COUNT)
-            app_do_action((enum proc_action)m->value);
+        if (m->value < 0 || m->value >= ACT_COUNT)
+            return true;
+        if (action_person_only((enum proc_action)m->value) && m->source != KUI_SOURCE_PERSON) {
+            /* (The item is KUI_PERSON_ONLY: kui refuses an agent first.) */
+            app_message(true, "Only the person can suspend, resume, change the priority of or "
+                              "close another program from here: an agent's press was refused.");
+            return true;
+        }
+        app_do_action((enum proc_action)m->value);
         return true;
     case MSG_COLUMN:
         app_close_menu();
@@ -566,7 +577,7 @@ bool menus_update(const struct kui_msg *m)
         return true;
     case MSG_ST_KNOWN:
         app_close_menu();
-        if (m->value >= 0)
+        if (!startup_refuse_agent(m) && m->value >= 0)
             startup_add_known((size_t)m->value);
         return true;
     case MSG_ST_OTHER:
