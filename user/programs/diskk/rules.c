@@ -76,6 +76,96 @@ bool diskk_place_allowed(const char *place)
     return true;
 }
 
+/* ----------------------------------------------------------- identity -- */
+
+static bool serial_char_plain(uint16_t unit)
+{
+    return unit >= 0x21 && unit <= 0x7E && unit != '"' && unit != '\\';
+}
+
+bool diskk_identity_from(const struct disk_svc_identity *in, struct diskk_identity *out)
+{
+    memset(out, 0, sizeof *out);
+    uint32_t n = in->serial_length;
+    if (!(in->flags & DISK_SVC_IDENTITY_USB) || n == 0 || n > sizeof in->serial)
+        return false;
+    out->usb_vendor = in->usb_vendor;
+    out->usb_product = in->usb_product;
+    bool plain = n % 2 == 0;
+    for (uint32_t i = 0; plain && i < n; i += 2)
+        plain = serial_char_plain((uint16_t)(in->serial[i] | in->serial[i + 1] << 8));
+    /* A plain serial that itself starts "hex:" is written in hex too, so
+     * the two forms never meet. */
+    static const uint8_t hex_prefix[] = { 'h', 0, 'e', 0, 'x', 0, ':', 0 };
+    if (plain && n >= sizeof hex_prefix && memcmp(in->serial, hex_prefix, sizeof hex_prefix) == 0)
+        plain = false;
+    if (plain) {
+        for (uint32_t i = 0; i < n; i += 2)
+            out->usb_serial[i / 2] = (char)in->serial[i];
+        out->usb_serial[n / 2] = '\0';
+        return true;
+    }
+    static const char hex[] = "0123456789abcdef";
+    memcpy(out->usb_serial, "hex:", 4);
+    for (uint32_t i = 0; i < n; i++) {
+        out->usb_serial[4 + 2 * i] = hex[in->serial[i] >> 4];
+        out->usb_serial[5 + 2 * i] = hex[in->serial[i] & 0xF];
+    }
+    out->usb_serial[4 + 2 * n] = '\0';
+    return true;
+}
+
+/* "0781" -> 0x0781: exactly four hex digits. */
+static bool usb_id_parse(const char *text, uint16_t *out)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = text[i];
+        int d = c >= '0' && c <= '9' ? c - '0'
+              : c >= 'a' && c <= 'f' ? c - 'a' + 10
+              : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0)
+            return false;
+        v = v << 4 | (uint32_t)d;
+    }
+    if (text[4] != '\0')
+        return false;
+    *out = (uint16_t)v;
+    return true;
+}
+
+/* A serial text as diskk_identity_from writes it: plain characters (not
+ * starting "hex:"), or "hex:" and an even number (2 to 2 *
+ * DISK_SVC_IDENTITY_SERIAL_MAX) of lower-case hex digits. Anything else
+ * could never match. */
+static bool usb_serial_text_ok(const char *text)
+{
+    size_t n = strlen(text);
+    if (n == 0 || n >= DISKK_SERIAL_TEXT_MAX)
+        return false;
+    if (strncmp(text, "hex:", 4) == 0) {
+        size_t digits = n - 4;
+        if (digits == 0 || digits % 2 != 0 || digits > 2 * DISK_SVC_IDENTITY_SERIAL_MAX)
+            return false;
+        for (size_t i = 4; i < n; i++)
+            if (!((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f')))
+                return false;
+        return true;
+    }
+    if (n > DISK_SVC_IDENTITY_SERIAL_MAX / 2)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if (!serial_char_plain((unsigned char)text[i]))
+            return false;
+    return true;
+}
+
+static bool identity_equal(const struct diskk_identity *a, const struct diskk_identity *b)
+{
+    return a->usb_vendor == b->usb_vendor && a->usb_product == b->usb_product &&
+           strcmp(a->usb_serial, b->usb_serial) == 0;
+}
+
 /* ------------------------------------------------------------ reading -- */
 
 struct reader {
@@ -188,7 +278,8 @@ static struct diskk_rule *rule_slot(struct diskk_rules *out, uint32_t serial)
 
 static void read_volume(struct reader *r, const struct doc *d, const char *section)
 {
-    static const char *const keys[] = { "name", "place", "access", "mount", NULL };
+    static const char *const keys[] = { "name", "place", "access", "mount", "usb_vendor",
+                                        "usb_product", "usb_serial", NULL };
     uint32_t serial;
     if (!diskk_serial_parse(section + strlen(SECTION_PREFIX), &serial) || serial == 0) {
         say(r, "%s: [%s] isn't \"volume-\" and a serial number like 1A2B-3C4D (left out)",
@@ -204,6 +295,9 @@ static void read_volume(struct reader *r, const struct doc *d, const char *secti
     const char *place = string_of(d, section, "place", &bad);
     const char *access = string_of(d, section, "access", &bad);
     const char *mount = string_of(d, section, "mount", &bad);
+    const char *vendor = string_of(d, section, "usb_vendor", &bad);
+    const char *product = string_of(d, section, "usb_product", &bad);
+    const char *usb_serial = string_of(d, section, "usb_serial", &bad);
     if (bad) {
         say(r, "%s: [%s]: every value is a string in quotes (left out)", r->file, section);
         return;
@@ -224,6 +318,21 @@ static void read_volume(struct reader *r, const struct doc *d, const char *secti
         say(r, "%s: [%s]: access is \"normal\" or \"read-only\", mount \"auto\" or \"never\" "
             "(left out)", r->file, section);
         return;
+    }
+    /* A whole identity or none (K1436): a rule that names part of one
+     * would bind to less than the person meant. */
+    if (vendor != NULL || product != NULL || usb_serial != NULL) {
+        if (vendor == NULL || product == NULL || usb_serial == NULL ||
+            !usb_id_parse(vendor, &rule.identity.usb_vendor) ||
+            !usb_id_parse(product, &rule.identity.usb_product) ||
+            !usb_serial_text_ok(usb_serial)) {
+            say(r, "%s: [%s]: usb_vendor and usb_product (four hex digits each) and "
+                "usb_serial (as diskk's log shows it) go together, all three "
+                "(left out)", r->file, section);
+            return;
+        }
+        strlcpy(rule.identity.usb_serial, usb_serial, sizeof rule.identity.usb_serial);
+        rule.bound = true;
     }
     struct diskk_rule *slot = rule_slot(r->out, serial);
     if (slot == NULL) {
@@ -299,21 +408,48 @@ const struct diskk_rule *diskk_rule_for(const struct diskk_rules *r, uint32_t se
 /* ---------------------------------------------------------- deciding -- */
 
 void diskk_decide(const struct diskk_rules *r, const struct volume_device *v,
-                  struct diskk_decision *out)
+                  const struct diskk_identity *id, struct diskk_decision *out)
 {
     memset(out, 0, sizeof *out);
     out->action = DISKK_LEAVE;
     out->place = "";
     if (v->flags & (VOLUME_MOUNTED | VOLUME_EJECTED))
         return;
+    const struct diskk_rule *rule = diskk_rule_for(r, v->serial);
+    /*
+     * A rule bound to a whole identity (K1436) is that disk's alone: on
+     * any other disk - one that copied the volume's serial, or has no
+     * identity - it doesn't apply, and the volume is one without a rule.
+     * On its disk it decides alone, so it may mount a volume [all] says
+     * waits, or make writable one [all] makes read-only: the person
+     * named the very disk. (The kernel's own gates, usbdisk=rw above all,
+     * hold whatever a rule says.)
+     */
+    if (rule != NULL && rule->bound) {
+        if (id == NULL || !identity_equal(&rule->identity, id)) {
+            out->other_disk = true;
+            rule = NULL;
+        } else {
+            out->rule = rule;
+            out->bound = true;
+            out->by_rule = true;
+            if (rule->mount == DISKK_MOUNT_NEVER) {
+                out->action = DISKK_SKIP_RULE;
+                return;
+            }
+            out->action = DISKK_MOUNT;
+            out->place = rule->place;
+            out->read_only = rule->read_only;
+            return;
+        }
+    }
     /*
      * A serial number is 32 bits anyone can write into a stick's boot
-     * sector, so a rule can choose a place or take rights away, never
-     * give any (docs/SERVICES.md section 15; audit 16 M2): [all]'s
-     * "never" and "read-only" hold whatever a volume's rule says, and a
-     * rule only narrows them further.
+     * sector, so a rule by the serial alone can choose a place or take
+     * rights away, never give any (docs/SERVICES.md section 15; audit 16
+     * M2): [all]'s "never" and "read-only" hold whatever a volume's rule
+     * says, and a rule only narrows them further.
      */
-    const struct diskk_rule *rule = diskk_rule_for(r, v->serial);
     out->rule = rule;
     bool never = r->all_mount == DISKK_MOUNT_NEVER ||
                  (rule != NULL && rule->mount == DISKK_MOUNT_NEVER);

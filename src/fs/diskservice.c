@@ -164,6 +164,36 @@ static int64_t rules(uint64_t user_out, uint64_t max)
     return result;
 }
 
+/* DISK_SVC_IDENTITY: the disk's identity (block_identity, fixed before
+ * the disk was registered: read without a lock), for the volume diskk
+ * saw - the same plug, or -ESTALE. */
+static int64_t identity(uint64_t user_io)
+{
+    struct disk_svc_identity io;
+    if (copy_from_user(&io, (const void *)user_io, sizeof io) < 0)
+        return -EFAULT;
+    if (memchr(io.device, '\0', sizeof io.device) == NULL)
+        return -EINVAL;
+    struct block_device *dev = block_get(io.device);
+    if (dev == NULL || dev->plug != io.plug) {
+        if (dev != NULL)
+            block_put(dev);
+        return -ESTALE;
+    }
+    const struct block_device *disk = dev->parent != NULL ? dev->parent : dev;
+    const struct block_identity *id = &disk->identity;
+    _Static_assert(BLOCK_IDENTITY_SERIAL_MAX == DISK_SVC_IDENTITY_SERIAL_MAX, "the same size");
+    uint32_t length = id->serial_length <= sizeof io.serial ? id->serial_length : 0;
+    io.flags = id->usb ? DISK_SVC_IDENTITY_USB : 0;
+    io.usb_vendor = id->usb ? id->usb_vendor : 0;
+    io.usb_product = id->usb ? id->usb_product : 0;
+    io.serial_length = length;
+    memset(io.serial, 0, sizeof io.serial);     /* no bytes of an earlier ask */
+    memcpy(io.serial, id->serial, length);
+    block_put(dev);
+    return copy_to_user((void *)user_io, &io, sizeof io) < 0 ? -EFAULT : 0;
+}
+
 int64_t disk_service_op(uint64_t op, uint64_t a, uint64_t b)
 {
     struct process *me = process_current();
@@ -180,6 +210,8 @@ int64_t disk_service_op(uint64_t op, uint64_t a, uint64_t b)
         return mount(a, b);
     case DISK_SVC_RULES:
         return rules(a, b);
+    case DISK_SVC_IDENTITY:
+        return b == 0 ? identity(a) : -EINVAL;
     default:
         return -EINVAL;
     }

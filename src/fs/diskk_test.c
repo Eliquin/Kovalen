@@ -60,12 +60,24 @@ static int write_rules(const char *text)
 }
 
 /* A FAT32 RAM disk named like a USB stick, with a known serial number;
- * registered (so the disk service would see it), not mounted. */
-static struct block_device *stick(const char *name, uint32_t serial)
+ * registered (so the disk service would see it), not mounted. With a
+ * USB serial (not NULL), it has a USB identity (vendor 0x4B54, product
+ * 0x1436: K1436), set before it is registered as a driver does. */
+static struct block_device *stick_as(const char *name, uint32_t serial, const char *usb_serial,
+                                     bool ejected)
 {
     struct block_device *disk = ramdisk_create(name, SECTORS);
     if (disk == NULL)
         return NULL;
+    if (usb_serial != NULL) {
+        disk->identity.usb = true;
+        disk->identity.usb_vendor = 0x4B54;
+        disk->identity.usb_product = 0x1436;
+        for (size_t i = 0; usb_serial[i] != '\0'; i++)
+            disk->identity.serial[2 * i] = (uint8_t)usb_serial[i];
+        disk->identity.serial_length = (uint32_t)(2 * strlen(usb_serial));
+    }
+    disk->ejected = ejected;            /* diskk leaves an ejected one alone */
     if (block_register(disk) < 0 || fat_format(disk, "KTDISKK") < 0) {
         block_unregister(disk);
         ramdisk_destroy(disk);
@@ -79,6 +91,11 @@ static struct block_device *stick(const char *name, uint32_t serial)
         block_sync(disk);
     }
     return disk;
+}
+
+static struct block_device *stick(const char *name, uint32_t serial)
+{
+    return stick_as(name, serial, NULL, false);
 }
 
 static int unplug(struct block_device *disk)
@@ -204,4 +221,94 @@ KTEST(the_kernel_refuses_what_a_disk_service_must_not_mount)
     KCHECK_EQ(storage_mount_service("usbktrf", disk->plug, "", false, path), -EACCES);
     KCHECK(!disk->read_only);
     KCHECK_EQ(unplug(disk), 0);
+}
+
+/*
+ * K1436: a rule bound to a disk's whole identity (USB vendor, product and
+ * serial string) admits that disk past [all] mount = "never" and
+ * access = "read-only" - and only that disk: a stick with the same volume
+ * serial but another USB serial, or none, waits as [all] says.
+ */
+KTEST(diskk_admits_only_the_disk_a_rule_names_by_identity)
+{
+    KCHECK_EQ(write_rules("[all]\nmount = \"never\"\naccess = \"read-only\"\n"
+                          "[volume-4B54-0005]\nplace = \"/ktmine\"\nusb_vendor = \"4b54\"\n"
+                          "usb_product = \"1436\"\nusb_serial = \"KT1436MINE\"\n"), 0);
+    struct block_device *mine = stick_as("usbktid1", 0x4B540005, "KT1436MINE", false);
+    struct block_device *copy = stick_as("usbktid2", 0x4B540005, "KT1436COPY", false);
+    struct block_device *none = stick_as("usbktid3", 0x4B540005, NULL, false);
+    bool made = mine != NULL && copy != NULL && none != NULL;
+    /* Judged first, checked after the clean-up: a failed check returns,
+     * and these sticks and the service must not outlive the test. */
+    bool started = false, mounted = false, writable = false, copy_waits = false,
+         none_waits = false;
+    if (made) {
+        started = disk_service_test_begin() == 0;
+        mounted = WAIT_UNTIL(mounted_at(mine, "/ktmine"), 3000);
+        writable = mounted && !mine->read_only;         /* writable past [all] */
+        thread_sleep_ms(300);                           /* the others had their look */
+        char where[FILE_PATH_MAX];
+        copy_waits = storage_mount_point(copy, where) == -ENOENT;
+        none_waits = storage_mount_point(none, where) == -ENOENT;
+        if (mounted)
+            storage_unmount("/ktmine");
+        disk_service_test_end();
+    }
+    int unplugged = 0;
+    if (mine != NULL)
+        unplugged |= unplug(mine);
+    if (copy != NULL)
+        unplugged |= unplug(copy);
+    if (none != NULL)
+        unplugged |= unplug(none);
+    vfs_unlink(RULES_FILE);
+    KCHECK(made);
+    KCHECK(started);
+    KCHECK(mounted);
+    KCHECK(writable);
+    KCHECK(copy_waits);
+    KCHECK(none_waits);
+    KCHECK_EQ(unplugged, 0);
+}
+
+/*
+ * K1434: more volumes than the old caps - 32 in VOLUME_LIST and diskk's
+ * list, 64 block devices in the kernel's walk (storage_list) - and the
+ * last one is still looked at. The others are marked ejected, so diskk
+ * leaves them (and the 32 mount slots) alone.
+ */
+#define MANY_STICKS 70
+KTEST(diskk_looks_at_volumes_past_the_old_list_caps)
+{
+    KCHECK_EQ(write_rules("[volume-4B54-0070]\nplace = \"/ktmany\"\n"), 0);
+    static struct block_device *sticks[MANY_STICKS];
+    size_t made = 0;
+    for (; made < MANY_STICKS; made++) {
+        char name[16];
+        ksnprintf(name, sizeof name, "usbktm%zu", made);
+        bool last = made == MANY_STICKS - 1;
+        sticks[made] = stick_as(name, last ? 0x4B540070 : 0x4B541000 + (uint32_t)made, NULL,
+                                !last);
+        if (sticks[made] == NULL)
+            break;
+    }
+    /* Judged first, checked after the clean-up (see above). */
+    size_t total = storage_list(NULL, 0);
+    bool started = false, mounted = false;
+    if (made == MANY_STICKS) {
+        started = disk_service_test_begin() == 0;
+        mounted = WAIT_UNTIL(mounted_at(sticks[MANY_STICKS - 1], "/ktmany"), 5000);
+        if (mounted)
+            storage_unmount("/ktmany");
+        disk_service_test_end();
+    }
+    int unplugged = 0;
+    for (size_t i = 0; i < made; i++)
+        unplugged |= unplug(sticks[i]);
+    vfs_unlink(RULES_FILE);
+    KCHECK_EQ(made, (size_t)MANY_STICKS);
+    KCHECK(total >= MANY_STICKS);
+    KCHECK(started);
+    KCHECK(mounted);
+    KCHECK_EQ(unplugged, 0);
 }

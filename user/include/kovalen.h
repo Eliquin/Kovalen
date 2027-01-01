@@ -637,6 +637,9 @@ static inline int disk_service_mount(const struct disk_svc_mount *in, char *path
 { return (int)syscall3(SYS_VOLUME, DISK_SVC_MOUNT, in, path_out); }
 static inline long disk_service_rules(char *out, size_t max)
 { return syscall3(SYS_VOLUME, DISK_SVC_RULES, out, max); }
+/* Who a volume's disk is (K1436): fill io->device and io->plug first. */
+static inline int disk_service_identity(struct disk_svc_identity *io)
+{ return (int)syscall3(SYS_VOLUME, DISK_SVC_IDENTITY, io, 0); }
 
 /* Disks (abi/disk.h): the description (anyone), jobs (root). */
 static inline int disk_status(struct disk_status *out)
@@ -1502,6 +1505,12 @@ static inline int64_t rgroup_spawn(const struct process_spawn_env *request, int 
 { return syscall4(SYS_PROCESS, PROCESS_RGROUP_SPAWN, request, group, out); }
 static inline long rgroup_kill(int group)
 { return syscall2(SYS_PROCESS, PROCESS_RGROUP_KILL, group); }
+/* K1430: the process and handle limits (and END ON LIMIT, root's), and
+ * which limits refused a member (PROCESS_RGROUP_PASSED_* bits). */
+static inline int rgroup_set_more_limits(int group, const struct process_rgroup_more_limits *l)
+{ return (int)syscall3(SYS_PROCESS, PROCESS_RGROUP_MORE_LIMITS, group, l); }
+static inline long rgroup_passed(int group)
+{ return syscall2(SYS_PROCESS, PROCESS_RGROUP_PASSED, group); }
 /* K835 (abi/process.h, MEMORY BANDS): move program `pid` (0: the
  * caller) to MEMORY_BAND_APPS or MEMORY_BAND_BACKGROUND - which programs
  * are ended last when RAM runs out. 0, or -EPERM (another account's, or

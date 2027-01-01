@@ -28,7 +28,7 @@
  * critical, restart on-failure (a service that ends with exit code 0
  * finished its work; one that fails is tried again), restart_limit 3
  * within 60 s, ready started, start_timeout 10 s, stop_timeout 5 s, not
- * protected, no role, no watchdog.
+ * protected, no role, no watchdog, no limits.
  *
  * THE NAME
  * A service's name is its file's name without ".conf". A `name` setting
@@ -275,6 +275,7 @@ enum field {
     FIELD_NAME, FIELD_DESCRIPTION, FIELD_PROGRAM, FIELD_ARGUMENTS, FIELD_USER, FIELD_NEEDS,
     FIELD_AFTER, FIELD_CRITICAL, FIELD_RESTART, FIELD_RESTART_LIMIT, FIELD_RESTART_WINDOW, FIELD_READY,
     FIELD_START_TIMEOUT, FIELD_STOP_TIMEOUT, FIELD_PROTECTED, FIELD_ROLE, FIELD_WATCHDOG,
+    FIELD_MEMORY_MAX, FIELD_PROCESSES_MAX, FIELD_FILES_MAX, FIELD_CPU_MAX,
     FIELD_COUNT,
 };
 
@@ -282,6 +283,7 @@ static const char *const field_names[FIELD_COUNT] = {
     "name", "description", "program", "arguments", "user", "needs", "after",
     "critical", "restart", "restart_limit", "restart_window", "ready",
     "start_timeout", "stop_timeout", "protected", "role", "watchdog",
+    "memory_max_mib", "processes_max", "files_max", "cpu_max_permille",
 };
 
 /* The state of reading one file. */
@@ -560,6 +562,25 @@ static void read_entry(struct reader *rd, const struct line *l)
         break;
     case FIELD_WATCHDOG:
         get_number(rd, l, 0, INITK_TIMEOUT_MAX_S, &s->watchdog_s);
+        break;
+    /* The service's limits (K1430): 0 or left out is none. */
+    case FIELD_MEMORY_MAX:
+        get_number(rd, l, 0, INITK_MEMORY_MAX_MIB, &s->memory_max_mib);
+        break;
+    case FIELD_PROCESSES_MAX:
+        get_number(rd, l, 0, INITK_PROCESSES_MAX, &s->processes_max);
+        break;
+    case FIELD_FILES_MAX:
+        if (get_number(rd, l, 0, INITK_FILES_MAX, &s->files_max) && s->files_max != 0 &&
+            s->files_max < INITK_FILES_MIN) {
+            initk_refuse(rd->r, rd->index, l->number, "files_max must be 0 (none) or from %d "
+                         "to %d (it is %u): a program needs its standard handles",
+                         INITK_FILES_MIN, INITK_FILES_MAX, s->files_max);
+            s->files_max = 0;
+        }
+        break;
+    case FIELD_CPU_MAX:
+        get_number(rd, l, 0, INITK_CPU_MAX_PERMILLE, &s->cpu_max_permille);
         break;
     case FIELD_PROTECTED:
         get_bool(rd, l, &s->protect_requested);

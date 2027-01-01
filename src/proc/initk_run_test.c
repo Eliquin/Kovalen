@@ -1239,6 +1239,49 @@ KTEST(initk_restarts_a_service_that_goes_silent_past_its_watchdog)
     KCHECK_EQ(code, 0);
 }
 
+/*
+ * K1430: a service with limits runs in a resource group of its own; one
+ * that passes its process, files or memory limit is ended by the kernel
+ * and restarted by its rules, the limit named in the log; one within its
+ * limits is left alone.
+ */
+KTEST(initk_restarts_a_service_that_passes_its_limits)
+{
+    fresh_dir();
+    service("ktmanykids", "program = \"spin\"\narguments = [\"tree\", \"5\"]\n"
+                          "processes_max = 3\nrestart = \"always\"\n");
+    service("ktmanyfiles", "program = \"spin\"\narguments = [\"handles\", \"20\"]\n"
+                           "files_max = 8\nrestart = \"always\"\n");
+    service("ktleaks", "program = \"spin\"\narguments = [\"grow\", \"5\"]\n"
+                       "memory_max_mib = 24\nrestart = \"always\"\n");
+    service("ktfits", "program = \"spin\"\narguments = [\"tree\", \"2\"]\n"
+                      "processes_max = 3\nfiles_max = 16\nmemory_max_mib = 64\n"
+                      "cpu_max_permille = 500\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool kids = wait_seen("ktmanykids: ready -> waiting to restart (ended (passed its process "
+                          "limit (3))", 6000);
+    bool files = wait_seen("ktmanyfiles: ready -> waiting to restart (ended (passed its files "
+                           "limit (8 per process))", 6000);
+    bool leaks = wait_seen("ktleaks: ready -> waiting to restart (ended (passed its memory "
+                           "limit (24 MiB))", 8000);
+    bool restarted = wait_seen("ktmanykids: waiting to restart -> starting", 6000);
+    bool fits_ready = seen("initk: ktfits: starting -> ready");
+    bool fits_kept = !seen("ktfits: ready ->");
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(kids);
+    KCHECK(files);
+    KCHECK(leaks);
+    KCHECK(restarted);
+    KCHECK(fits_ready);
+    KCHECK(fits_kept);
+    KCHECK_EQ(code, 0);
+}
+
 /* initk's wake-ups so far (all its threads); false if it isn't listed. */
 static bool initk_wakeups(int64_t pid, uint64_t *wakeups)
 {

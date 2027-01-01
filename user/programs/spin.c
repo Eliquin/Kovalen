@@ -26,6 +26,11 @@
  *                 big process table and a tree of programs (for the Task
  *                 Manager's End process tree, and to see that it stays
  *                 smooth with a hundred programs)
+ *   spin grow MS  take 1 MiB more memory (touched) every MS milliseconds,
+ *                 for ever; a refusal is said, and it keeps asking - a
+ *                 leaking service, for the memory limit (K1430)
+ *   spin handles N  open N pipes (two handles each), say how many it got,
+ *                 then sleep forever - for the files limit (K1430)
  */
 #include "kovalen.h"
 #include "abi/init.h"
@@ -128,6 +133,41 @@ int main(int argc, char **argv)
             }
         }
         printf("spin: %ld sleeping children started\n", (long)started);
+        for (;;)
+            sleep_ms(1000000);
+    } else if (strcmp(mode, "grow") == 0) {
+        int64_t every = 0;
+        if (argc < 3 || !parse_int(argv[2], &every) || every <= 0) {
+            printf("usage: spin grow MS\n");
+            return 2;
+        }
+        bool said = false;
+        for (;;) {
+            char *more = malloc(1u << 20);
+            if (more != NULL)
+                memset(more, 1, 1u << 20);      /* really used, not only promised */
+            else if (!said) {
+                printf("spin: no more memory\n");
+                said = true;
+            }
+            sleep_ms((uint64_t)every);
+        }
+    } else if (strcmp(mode, "handles") == 0) {
+        int64_t count = 0;
+        if (argc < 3 || !parse_int(argv[2], &count) || count < 0) {
+            printf("usage: spin handles N\n");
+            return 2;
+        }
+        int64_t got = 0;
+        for (; got < count; got++) {
+            int ends[2];
+            int err = pipe_create(ends, 0);
+            if (err < 0) {
+                printf("spin: %ld pipes, then: %s\n", (long)got, error_name(-err));
+                break;
+            }
+        }
+        printf("spin: %ld pipes open\n", (long)got);
         for (;;)
             sleep_ms(1000000);
     } else if (parse_int(mode, &ms) && ms >= 0) {

@@ -924,10 +924,22 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
      * set now, before its program is loaded and its stack mapped, so every
      * page promised to it is counted in the group that will take it back
      * (free_process leaves the group, also when the spawn fails). */
-    p->rgroup = group != NULL ? group : parent != NULL ? parent->rgroup : NULL;
-    if (p->rgroup != NULL) {
-        rgroup_hold(p->rgroup);
-        rgroup_member_join(p->rgroup);
+    struct rgroup *joining = group != NULL ? group : parent != NULL ? parent->rgroup : NULL;
+    if (joining != NULL) {
+        /* Past its process limit, or ending (K1430): nothing starts in it. */
+        err = rgroup_member_join(joining);
+        if (err < 0) {
+            process_discard(p);         /* closes the image too */
+            return err;
+        }
+        rgroup_hold(joining);
+        p->rgroup = joining;
+        /* Its handle limit: only the first slots of its table, from the
+         * start (K1430). */
+        uint32_t handles = __atomic_load_n(&joining->handle_limit, __ATOMIC_ACQUIRE);
+        if (handles != 0 && handles < HANDLE_TABLE_SIZE)
+            p->handles.usable = handles;
+        p->handles.group = joining;
     }
     /* Its page tables count against it and that group from the first
      * (audit MM-3): set before anything is mapped. */
@@ -1872,7 +1884,8 @@ void process_return_to_user_check(struct interrupt_frame *frame)
         return;
     if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&p->agent_held, __ATOMIC_ACQUIRE) &&
-        !(t->signal_pending && frame != NULL) && !rgroup_throttled(p->rgroup))
+        !(t->signal_pending && frame != NULL) && !rgroup_throttled(p->rgroup) &&
+        !rgroup_ending(p->rgroup))
         return;
     /* Both cases may sleep. The interrupt-return path calls us with
      * interrupts off (the interrupt itself is over by now); put them back
@@ -1893,6 +1906,14 @@ void process_return_to_user_check(struct interrupt_frame *frame)
      * no lock and is in the middle of nothing in the kernel. */
     if (!t->stop_requested && rgroup_throttled(p->rgroup))
         rgroup_wait_for_period(p->rgroup);
+    /* Its resource group passed a limit that ends it (K1430, END ON
+     * LIMIT): the first member here kills every member - itself too -
+     * with the kernel's authority; process 1 sees the service end and
+     * asks the group which limit it was. */
+    if (!t->stop_requested && rgroup_ending(p->rgroup) && rgroup_take_end(p->rgroup)) {
+        struct cred kernel = CRED_ROOT;
+        process_rgroup_kill(p->rgroup, &kernel, 0);
+    }
     if (t->stop_requested) {
         int code = __atomic_load_n(&p->kill_exit_code, __ATOMIC_ACQUIRE);
         process_exit(code != 0 ? code : EXIT_KILLED);

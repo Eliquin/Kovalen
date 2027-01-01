@@ -52,6 +52,20 @@
  *                         int handle, struct process_spawned *out) -> pid
  *       PROCESS_SPAWN, the child in the group (RIGHT_WRITE). Without
  *       PROCESS_SPAWN_ENVIRONMENT, request's envp and envc must be 0.
+ *   PROCESS_RGROUP_MORE_LIMITS (int handle,
+ *                               const struct process_rgroup_more_limits *in)
+ *       -> 0 (K1430; RIGHT_WRITE). A process limit (members at once; a
+ *       spawn past it -EAGAIN) and a handle limit (handles each member
+ *       may hold, 0 or 3..128; one more -EMFILE), 0 = none, for what
+ *       starts from now on. PROCESS_RGROUP_END_ON_LIMIT (root only, never
+ *       an agent: -EPERM/-EACCES): when any limit - memory, processes,
+ *       handles - refuses a member, the kernel ends the whole group (every
+ *       member killed, EXIT_KILLED) and nothing new starts in it; initk
+ *       uses it for a service's limits. -EINVAL: reserved not 0, unknown
+ *       flags, a handle limit of 1 or 2 or past 128.
+ *   PROCESS_RGROUP_PASSED (int handle) -> PROCESS_RGROUP_PASSED_* bits
+ *       Which limits refused one of its members so far (RIGHT_READ):
+ *       why an END_ON_LIMIT group ended (K1430).
  *   PROCESS_RGROUP_KILL (int handle) -> processes killed
  *       SIGKILL to every process in the group the caller may signal (its
  *       own account's; root: any) - one call stops a whole task
@@ -131,6 +145,8 @@
 #define PROCESS_MEMORY_BAND    12u     /* K835 */
 #define PROCESS_SET_FRONT      13u     /* K835: the desktop only */
 #define PROCESS_PROGRAM_KEY    14u     /* K814: a boot program's own key */
+#define PROCESS_RGROUP_MORE_LIMITS 15u /* K1430 */
+#define PROCESS_RGROUP_PASSED  16u     /* K1430 */
 
 /*
  * PROCESS_PROGRAM_KEY (uint8_t out[PROGRAM_KEY_BYTES]) -> 0 (K814)
@@ -278,6 +294,20 @@ struct process_rgroup_limits {
 };
 _Static_assert(sizeof(struct process_rgroup_limits) == 48,
                "struct process_rgroup_limits is ABI");
+
+/* PROCESS_RGROUP_MORE_LIMITS (K1430). 0 = no limit. */
+#define PROCESS_RGROUP_END_ON_LIMIT   (1u << 0)
+#define PROCESS_RGROUP_PASSED_MEMORY    (1u << 0)
+#define PROCESS_RGROUP_PASSED_PROCESSES (1u << 1)
+#define PROCESS_RGROUP_PASSED_HANDLES   (1u << 2)
+struct process_rgroup_more_limits {
+    uint32_t processes_max;     /* members at once                             */
+    uint32_t handles_max;       /* handles per member: 0, or 3..128            */
+    uint32_t flags;             /* PROCESS_RGROUP_END_ON_LIMIT                 */
+    uint32_t reserved;          /* 0                                           */
+};
+_Static_assert(sizeof(struct process_rgroup_more_limits) == 16,
+               "struct process_rgroup_more_limits is ABI");
 
 struct process_rgroup_stats {
     uint64_t id;

@@ -82,6 +82,8 @@ struct live {
     int      handle;                    /* process handle, -1 none        */
     int      output;                    /* pipe read end, -1 none         */
     int64_t  group;                     /* 0 none                         */
+    int      rgroup;                    /* its resource group's handle, -1
+                                           none (K1430: only with limits) */
     bool     first_ended;               /* its first process ended        */
     int      first_code;
     uint64_t drain_kill_ms;             /* SIGKILL the leftovers then; 0 sent */
@@ -273,9 +275,41 @@ static void forget_live(size_t i)
         handle_close(l->handle);
     if (l->output >= 0)
         handle_close(l->output);
+    if (l->rgroup >= 0)
+        handle_close(l->rgroup);
     memset(l, 0, sizeof *l);
     l->handle = -1;
     l->output = -1;
+    l->rgroup = -1;
+}
+
+/*
+ * A service with limits (K1430) runs in a resource group of its own: the
+ * memory, process and files limits with END ON LIMIT, so the kernel ends
+ * the whole service when one refuses it (check_drained then asks which),
+ * and the CPU cap, which only holds it back. The handle, or the error:
+ * a service whose limits can't be set is not started without them.
+ */
+static int make_limits_group(const struct initk_service *s)
+{
+    struct process_rgroup_limits limits = {
+        .memory_bytes = (uint64_t)s->memory_max_mib << 20,
+        .cpu_permille = s->cpu_max_permille,
+    };
+    strlcpy(limits.name, s->name, sizeof limits.name);
+    int group = rgroup_create(&limits);
+    if (group < 0)
+        return group;
+    struct process_rgroup_more_limits more = {
+        .processes_max = s->processes_max, .handles_max = s->files_max,
+        .flags = PROCESS_RGROUP_END_ON_LIMIT,
+    };
+    int err = rgroup_set_more_limits(group, &more);
+    if (err < 0) {
+        handle_close(group);
+        return err;
+    }
+    return group;
 }
 
 static void start_service(size_t i, uint64_t now)
@@ -334,10 +368,26 @@ static void start_service(size_t i, uint64_t now)
         .flags = flags, .uid = uid, .gid = gid,
     };
     struct process_spawned spawned;
-    int64_t pid = process_spawn(&request, &spawned);
+    int64_t pid;
+    int group = -1;
+    if (initk_has_limits(s)) {
+        group = make_limits_group(s);
+        if (group < 0) {
+            pid = group;
+            log_about(i, INIT_LOG_FAIL, "initk: %s: its limits can't be set (%s): not started "
+                     "without them", s->name, error_name(-group));
+        } else {
+            struct process_spawn_env in_group = { .spawn = request };
+            pid = rgroup_spawn(&in_group, group, &spawned);
+        }
+    } else {
+        pid = process_spawn(&request, &spawned);
+    }
     if (ends[1] >= 0)
         handle_close(ends[1]);          /* the child has its own now */
     if (pid < 0) {
+        if (group >= 0)
+            handle_close(group);
         if (ends[0] >= 0)
             handle_close(ends[0]);
         if (initk_on_spawn_failed(s, (int)pid, now, &step))
@@ -347,6 +397,7 @@ static void start_service(size_t i, uint64_t now)
     struct live *l = &live[i];
     l->handle = spawned.handle;
     l->group = spawned.group;
+    l->rgroup = group;
     last_group[i] = spawned.group;
     l->output = ends[0];                /* (non-blocking already) */
     if (initk_on_started(s, pid, now, &step))
@@ -459,9 +510,16 @@ static bool check_drained(size_t i, uint64_t now)
     if (l->output >= 0)
         read_output(i, now, true);      /* its last words */
     int code = l->first_code;
+    /* Ended by the kernel at one of its limits (K1430)? Then that is
+     * why, not the kill it took. */
+    char cause[INITK_REASON_SIZE / 2];
+    long passed = l->rgroup >= 0 ? rgroup_passed(l->rgroup) : 0;
+    if (passed > 0)
+        initk_limit_text(&registry.services[i], (uint32_t)passed, cause, sizeof cause);
     forget_live(i);
     struct initk_step step;
-    if (initk_on_exit(&registry.services[i], code, now, &step))
+    if (initk_on_exit_because(&registry.services[i], code, passed > 0 ? cause : NULL, now,
+                              &step))
         apply(i, &step);
     return true;
 }
@@ -1136,6 +1194,7 @@ int initk_process_one(const char *dir, bool test)
     for (size_t k = 0; k < INITK_SERVICES_MAX; k++) {
         live[k].handle = -1;
         live[k].output = -1;
+        live[k].rgroup = -1;
     }
     log_line(INIT_LOG_INFO, "initk: process %ld, the service manager, is running",
              (long)getpid());

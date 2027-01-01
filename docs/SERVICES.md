@@ -155,6 +155,10 @@ not used. Example:
     protected      = true               # PROCESS_SPAWN_PROTECTED
     role           = ""                 # "" | "session" (section 7)
     watchdog       = 0                  # 0: none; N: say INIT_MSG_ALIVE every N s
+    memory_max_mib = 0                  # 0: none; its group's memory limit (K1430)
+    processes_max  = 0                  # 0: none; processes at once
+    files_max      = 0                  # 0: none; handles per process (3-128)
+    cpu_max_permille = 0                # 0: none; a CPU cap (holds it back only)
 
 Rules, all checked when `initk` reads the files (a file that breaks one
 is refused with its name and line, and the service is not started):
@@ -163,6 +167,29 @@ match the file name; `program` must exist in `/bin`; every name in
 `needs` and `after` must be a service; the `needs`/`after` graph must
 have no cycle (a cycle is reported with its members and none of them
 starts); limits: 64 services, 16 needs per service, timeouts 1-600 s.
+
+**A service's limits (K1430, owner's decision).** A service with any of
+`memory_max_mib` (1 to 1048576), `processes_max` (1 to 4096), `files_max`
+(the handles each of its processes may hold - open files, pipes, ports -
+3 to 128, the kernel's table) or `cpu_max_permille` (1 to 1000 of the
+whole machine) runs in a resource group of its own (sched/rgroup.h):
+`initk` makes it (`PROCESS_RGROUP_CREATE`, named after the service),
+sets the limits (`PROCESS_RGROUP_MORE_LIMITS` with
+`PROCESS_RGROUP_END_ON_LIMIT`, root's alone) and starts the service in
+it (`PROCESS_RGROUP_SPAWN`); children stay in it. When the memory,
+process or files limit refuses any of its processes, the kernel ends the
+whole group (every process killed on its way back to user mode, nothing
+new started in it), and `initk`, seeing the service end, asks the group
+which limit it was (`PROCESS_RGROUP_PASSED`) and says so instead of the
+kill: `netk: ready -> waiting to restart (ended (passed its memory limit
+(64 MiB)); ...)`. It is a failure whatever the exit code: the restart
+rules decide, counted in the window. The CPU cap only holds the service
+back (it is never ended for it). A service whose group can't be made is
+not started without its limits (a failed start). No shipped service has
+limits yet: each needs a measured figure on the Legion first. KTESTs
+`rgroup_limits_of_processes_and_handles_and_ending_on_a_limit` and
+`initk_restarts_a_service_that_passes_its_limits`; `initk --selftest`
+`test_limits`.
 `protected` is only honoured for `securityk` (the kernel checks too).
 Boot option `service.<name>=off` leaves a service out for this boot,
 logged; a service that `needs` it is left out too, logged.
@@ -1342,6 +1369,7 @@ too):
 | `DISK_SVC_WAIT` | 1 as soon as a volume appeared, changed or went since the service last asked, 0 if nothing did within the timeout. There is no queue to overflow: `diskk` then reads the whole list (`VOLUME_LIST`, which gives every volume's kind, label, serial number, read-only and ejected marks, where it is mounted, and its *plug* - a number new at every plug-in, so a stick pulled and put back is a new volume) and looks once at every plug it hasn't seen |
 | `DISK_SVC_MOUNT` | mounts a volume (by device name and plug) at the next free `/diskN` or at the folder `diskk` names, read-only if asked. Refused: a plug that is not the device's now (`-ESTALE`: the stick was swapped), a volume already mounted (`-EBUSY`), ejected (`-EACCES`), or being changed by the Disks app; a folder that is not one new name directly under `/` (letters, digits, `-`, `_`; at most 32), that already exists (`-EEXIST`), that is `/disk` or `/diskN`, or that is one of the system's (`/bin`, `/boot`, `/config`, `/dev`, `/home`, `/res`, `/tmp`, ..., in any case; `-EINVAL`). `diskk` then mounts it at the next `/diskN` instead and logs why. The kernel makes the folder as root and removes it when the volume is unmounted. Read-only is a mark on the device: it holds for mounts by hand too, until the stick is plugged in again |
 | `DISK_SVC_RULES` | the bytes of root's `/home/root/Settings/disks.conf` (at most 8 KiB; `-ENOENT` if there is none). `diskk` can't read root's home itself, and shouldn't be able to |
+| `DISK_SVC_IDENTITY` | the identity of a volume's disk (K1436), for the device name and plug `diskk` saw (`-ESTALE` otherwise): the USB vendor and product ids and the disk's USB serial number exactly as sent; none (flags 0 or no serial) for a disk that isn't on USB or has no serial number |
 
 A volume mounted by a person after it was ejected goes back to the
 folder it last had, if that is free (the kernel remembers it for the
@@ -1365,12 +1393,34 @@ access = "read-only"        # or "normal"
 mount = "auto"              # or "never"
 ```
 
-A volume's rule only chooses a place or takes rights away (audit 16): it
+A volume's rule by its serial alone only chooses a place or takes rights away (audit 16): it
 mounts nothing `[all]` says waits (`mount = "never"`), and a volume
 `[all]` makes read-only stays read-only whatever its rule says. What a
 rule leaves out is `mount = "auto"`, `access = "normal"`, `place = ""`,
 each then narrowed by `[all]`. A rule in root's file replaces the same
 volume's rule in the defaults.
+
+**Rules bound to a disk (K1436, owner's decision).** A rule may also name
+its USB disk's whole identity: `usb_vendor` and `usb_product` (four hex
+digits each) and `usb_serial`, all three or the section is left out.
+`diskk` asks the kernel for a volume's identity (`DISK_SVC_IDENTITY`: the
+USB ids and the iSerialNumber string's code units exactly as the device
+sent them, for the device name and plug `VOLUME_LIST` gave; `-ESTALE`
+when the stick changed) and logs it for every USB volume it looks at, in
+the rule's words (`usb0p1: its disk, for a rule: usb_vendor = "0781",
+usb_product = "5567", usb_serial = "..."`), to copy into `disks.conf`. The
+serial's text is its characters when each is printable ASCII other than
+`"` and `\` (and it doesn't itself start `hex:`), otherwise `hex:` and
+the bytes in lower-case hex, so no two serials share a text. A bound rule is its disk's alone: on its
+disk it decides alone (it may mount a volume `[all]` leaves waiting, or
+make one writable that `[all]` makes read-only - the person named the
+very disk); on any other disk - one that copied the volume's serial, or
+one without a USB serial - it is not applied, the log says so, and the
+volume is one without a rule. The old form (the 32-bit serial only) is
+read as before. The kernel's own gates (`usbdisk=rw`, a write-protected
+stick) hold whatever a rule says. A device built to copy another's ids
+and serial still passes: the identity is a much stronger name than a
+volume serial anyone can write into a boot sector, not proof.
 
 A rule only applies when a volume appears (at boot or plugged in): a
 mounted volume isn't moved. `diskk` reads the rules again for every
@@ -1381,12 +1431,14 @@ without a rule - never half applied. A mount refused for a passing
 reason (no memory now, the device busy for a moment, an interrupted
 call) is tried again every second, at most 5 times in all, then left
 for a person with a line in the log; a lasting refusal is not tried
-again until the next plug-in. The kernel lists at most 32 volumes
-(`VOLUME_LIST`); past that `diskk` says so in its log and the others
-are mounted by hand (K1434). A serial number is not proof of
-which stick it is (two copies of one image share it), so a rule can
-choose a place or take rights away (read-only, never), but never give
-any.
+again until the next plug-in. `VOLUME_LIST` fills at most
+`VOLUME_LIST_MAX` (512) entries a call and always returns the whole
+count; `diskk` sizes its list from that count (K1434; it was 32), and
+past 512 it says so in its log and the others are mounted by hand (the
+kernel's mount table holds 32 mounts anyway). A serial number is not
+proof of which stick it is (two copies of one image share it), so a
+rule by the serial alone can choose a place or take rights away
+(read-only, never), but never give any.
 
 **As whom.** `diskk` runs as `diskk` (uid 103): the channel comes from
 the spawn flag, the rules from `DISK_SVC_RULES`, so it needs nothing of
@@ -1401,7 +1453,12 @@ disk service may attach (a hand-started one `-EPERM`, a second `-EBUSY`);
 every folder the kernel must refuse; an ejected volume is refused;
 read-only holds for a later mount by hand; a RAM disk "plugged in"
 reaches `diskk` and is mounted by its rule; `diskk` killed: mounted
-volumes stay, a new stick waits, the restarted `diskk` mounts it.
+volumes stay, a new stick waits, the restarted `diskk` mounts it;
+a rule bound to a disk's identity mounts that disk past `[all]`'s never
+and read-only while two sticks with the same volume serial (another USB
+serial, none) wait (`diskk_admits_only_the_disk_a_rule_names_by_identity`);
+70 volumes, past the old caps of 32 listed and 64 walked, and the last
+is mounted by its rule (`diskk_looks_at_volumes_past_the_old_list_caps`).
 `servicetest`: an ordinary program gets `-EPERM` from every
 `DISK_SVC_*` operation and from the spawn flag.
 `tests/hw-fault-test.sh` still pulls a stick mounted by `diskk`.
