@@ -50,8 +50,15 @@
  * timer, a task's answer. kui keeps what is between frames (scroll
  * positions, the keyboard's place, the hover), draws only what changed,
  * and gives people and agents the same meaning tree (every control is
- * named; the actions that end or stop something are the person's own:
- * KUI_PERSON_ONLY on their confirmations, dialogs.c).
+ * named). AGENTS may look, search, sort, open menus and fill in a box
+ * for the person to read; what ends, stops, slows, closes, starts or
+ * persists something is the person's own (audit 17): End and the service
+ * actions (their confirmations), Run and Add a startup app, Suspend,
+ * Resume, the priorities and Close window (action_person_only), and every
+ * change on the Startup page - KUI_PERSON_ONLY on the control, and
+ * refused again in update for anything but the person. The kernel's own
+ * agent rules (agent_may_touch) don't see an agent behind the Task
+ * Manager, the person's program, so the window keeps them.
  *
  * THE UI THREAD NEVER BLOCKS
  * Everything is measured at the update speed (sample.c; once a second by
@@ -460,6 +467,8 @@ void app_action_context(struct action_context *c)
         if (m->rows[i].parent_pid == row->pid && !m->rows[i].finished)
             c->running_children++;
     c->suspended = (row->flags & PROCESS_ENTRY_SUSPENDED) != 0;
+    c->is_init = (row->flags & PROCESS_ENTRY_INIT) != 0;
+    c->is_service = (row->flags & PROCESS_ENTRY_SERVICE) != 0;
     c->priority = (uint8_t)PROCESS_ENTRY_PRIORITY(row->flags);
     c->we_are_root = app.our_uid_known && app.our_uid == 0;
     c->not_ours = !c->we_are_root && (!app.our_uid_known || row->uid != app.our_uid);
@@ -708,6 +717,14 @@ void app_do_action(enum proc_action action)
         app_sample_soon();
         break;
     }
+    case ACT_GO_TO_SERVICE:
+        /* initk's services are named as their programs (docs/SERVICES.md);
+         * the Services page selects it by that name once its list is in. */
+        strlcpy(app.service_selected, row->name, sizeof app.service_selected);
+        app_set_page(PAGE_SERVICES);
+        app_message(false, "%s is a system service: Stop and Restart here go through initk.",
+                    row->name);
+        break;
     case ACT_END_TASK:      dialog_confirm_end(row->pid, false); break;
     case ACT_END_TREE:      dialog_confirm_end(row->pid, true); break;
     case ACT_OPEN_LOCATION: open_location(row); break;
@@ -810,6 +827,32 @@ bool app_move_band(const struct proc_row *row, bool known, unsigned band, unsign
     return true;
 }
 
+/* The kernel said -EPERM to ending `pid` (process_end has five rules):
+ * say the one the window can tell from its row, never a guess (audit 17
+ * L1). The rules it can't see (process 1, the services, another user's)
+ * are greyed out before (action_allowed); what is left is the foreground
+ * rule, or a row that changed meanwhile. */
+static void end_refused_text(int64_t pid, const char *name)
+{
+    const struct proc_row *row = NULL;
+    for (size_t k = 0; k < app.monitor.row_count; k++)
+        if (app.monitor.rows[k].pid == pid)
+            row = &app.monitor.rows[k];
+    bool root = app.our_uid_known && app.our_uid == 0;
+    if (row != NULL && (row->flags & PROCESS_ENTRY_INIT))
+        app_message(true, "PID %ld can't be ended: it is process 1 (initk), which runs the "
+                    "system.", (long)pid);
+    else if (row != NULL && (row->flags & PROCESS_ENTRY_SERVICE))
+        app_message(true, "%s (PID %ld) can't be ended here: it is a system service; initk "
+                    "stops it (the Services page).", row->name, (long)pid);
+    else if (row != NULL && !root && (!app.our_uid_known || row->uid != app.our_uid))
+        app_message(true, "%s (PID %ld) can't be ended: it belongs to another user, and only "
+                    "root may end it.", row->name, (long)pid);
+    else
+        app_message(true, "%s can't be ended from here: the kernel lets a program end others "
+                    "only while it is the one in front, or the ones it started.", name);
+}
+
 void app_end_programs(const int64_t *pids, size_t count, const char *name)
 {
     if (count == 0)
@@ -840,9 +883,7 @@ void app_end_programs(const int64_t *pids, size_t count, const char *name)
     }
     int64_t pid = pids[count - 1];
     if (first_error == -EPERM)
-        app_message(true, "%s can't be ended from here: only the program you are using "
-                    "(not one in the background) may end others, and the session's "
-                    "own programs can't be ended.", name);
+        end_refused_text(failed_pid, name);
     else if (first_error == -EAGAIN)
         app_message(true, "PID %ld is still starting. Try again in a moment.", (long)failed_pid);
     else if (first_error != 0)

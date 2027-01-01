@@ -18,6 +18,15 @@
  * root starts none), and only what the execution control lets run: this
  * page adds nothing to the trusted places and starts nothing itself.
  *
+ * THE PERSON'S ALONE (audit 17 H1). A startup app runs at every later
+ * login with the person's full rights, outside any agent's identity,
+ * grants and stop switch, so every change here - the switches, Enable /
+ * Disable, Remove, a known app from the Add menu, and Add in the Add box
+ * (button and Enter) - is KUI_PERSON_ONLY and refused again in update
+ * for anything but the person. An agent may read the list, choose a row,
+ * open the Add menu and fill in the Add box for the person to confirm.
+ * Remove says the command line that went, so it can be added again.
+ *
  * The page looks at the file again every 2 s while it is shown (a kui
  * timer, main.c): the desktop writes each login's results into it.
  */
@@ -124,8 +133,12 @@ static void remove_selected(void)
         app_message(false, "Select a startup app first.");
         return;
     }
-    char text[120];
-    snprintf(text, sizeof text, "%s was removed from your startup apps.", entries[i].name);
+    /* Said with its command line (audit 17 H1): what went, so the person
+     * can add it again as it was. */
+    char text[sizeof app.message], command[STARTUP_COMMAND_MAX];
+    startup_command_text(&entries[i], command, sizeof command);
+    snprintf(text, sizeof text, "%s (%s) was removed from your startup apps.", entries[i].name,
+             command);
     if (prefs == NULL || startup_remove(prefs, entries[i].id) < 0) {
         app_message(true, "%s could not be removed.", entries[i].name);
         return;
@@ -291,12 +304,12 @@ static void row(kui_ui *ui, size_t i, const struct columns *c, int sel)
     snprintf(label, sizeof label, "%s, %s", e->name, status);
     kui_item(ui, .value = (int32_t)i, KUI_KEY_N("app", i), .checked = (int)i == sel,
              .name = label) {
-        kui_row(ui, .width = KUI_GROW, .height = KUI_GROW, .align_y = KUI_CENTER,
-                .pad = { .left = 8 }) {
+        kui_row(ui, KUI_KEY("cells"), .width = KUI_GROW, .height = KUI_GROW,
+                .align_y = KUI_CENTER, .pad = { .left = 8 }) {
             kui_row(ui, KUI_KEY("switch-cell"), .width = KUI_FIXED(c->name - 8),
                     .align_y = KUI_CENTER) {
                 kui_switch(ui, "", KUI_KEY("switch"), .checked = e->enabled,
-                           .msg = MSG_ST_SWITCH_0 + (uint32_t)i,
+                           .msg = MSG_ST_SWITCH_0 + (uint32_t)i, .flags = KUI_PERSON_ONLY,
                            .name = e->enabled ? "Starts at login" : "Doesn't start at login");
             }
             cell(ui, kui_key("name"), e->name, c->command - c->name - CELL_PAD, color);
@@ -355,13 +368,15 @@ void startup_view(kui_ui *ui)
                                                 : "The list is full");
             kui_button(ui, "Remove", KUI_KEY("remove"), .msg = MSG_ST_REMOVE,
                        .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, "Remove") + 40),
-                       .height = KUI_FIXED(32), .flags = sel >= 0 ? 0 : KUI_DISABLED,
+                       .height = KUI_FIXED(32),
+                       .flags = KUI_PERSON_ONLY | (sel >= 0 ? 0 : KUI_DISABLED),
                        .tooltip = sel >= 0 ? "Remove it from your startup apps (Del)"
                                            : "Select a startup app first");
             const char *toggle = sel >= 0 && !entries[sel].enabled ? "Enable" : "Disable";
             kui_button(ui, toggle, KUI_KEY("toggle"), .msg = MSG_ST_TOGGLE,
                        .width = KUI_FIXED(text_width_points(ui, KUI_F_BODY, "Disable") + 40),
-                       .height = KUI_FIXED(32), .flags = sel >= 0 ? 0 : KUI_DISABLED,
+                       .height = KUI_FIXED(32),
+                       .flags = KUI_PERSON_ONLY | (sel >= 0 ? 0 : KUI_DISABLED),
                        .tooltip = sel >= 0 ? "Switch it on or off for your next login (Space)"
                                            : "Select a startup app first");
         }
@@ -423,10 +438,21 @@ static void open_add_menu(void)
     app_open_menu(MENU_STARTUP_ADD, r.x, r.y + r.h + 2);
 }
 
+bool startup_refuse_agent(const struct kui_msg *m)
+{
+    if (m->source == KUI_SOURCE_PERSON)
+        return false;
+    app_message(true, "Only the person can change the startup apps: they run at every login "
+                      "with the person's rights. An agent's change was refused.");
+    return true;
+}
+
 bool startup_update(const struct kui_msg *m)
 {
     int sel = selected_index();
     if (m->msg >= MSG_ST_SWITCH_0 && m->msg < MSG_ST_SWITCH_0 + STARTUP_MAX) {
+        if (startup_refuse_agent(m))
+            return true;
         int i = (int)(m->msg - MSG_ST_SWITCH_0);
         if ((size_t)i < entry_count) {
             strlcpy(app.startup_selected, entries[i].id, sizeof app.startup_selected);
@@ -446,10 +472,11 @@ bool startup_update(const struct kui_msg *m)
             open_add_menu();
         return true;
     case MSG_ST_REMOVE:
-        remove_selected();
+        if (!startup_refuse_agent(m))
+            remove_selected();
         return true;
     case MSG_ST_TOGGLE:
-        if (sel >= 0)
+        if (!startup_refuse_agent(m) && sel >= 0)
             set_enabled(sel, !entries[sel].enabled);
         return true;
     default:

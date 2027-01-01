@@ -55,8 +55,21 @@
  * AGENTS. Every control is named, and the state is honest in the meaning
  * tree (each job's state and numbers, each file's state in words). An
  * agent may look; every button that changes a job or a file is the
- * person's alone (KUI_PERSON_ONLY) - and transferk refuses an agent such
- * requests in any case until TR6 (protocol.h, TX_RULE_AGENT_LATER).
+ * person's alone (KUI_PERSON_ONLY, and refused in update for anything but
+ * the person) - and transferk refuses an agent such requests in any case
+ * (protocol.h, TX_RULE_AGENT; an agent's own jobs wait for the person's
+ * Allow, TR6).
+ *
+ * A PRESS NAMES ITS FILE, NOT ITS ROW (audit 17 M2). The rows are read
+ * again every TW_TICK_MS while a job runs, and kui hands update every
+ * queued message before the next view: a tick can move the list between
+ * the press and its handling. So a file's button carries the file's item
+ * number (and a "for all" button its reason), each is looked up again
+ * when handled, and refused - "press again" - when the file is no longer
+ * in sight or no longer offers that button. The job buttons act only on
+ * the job the window last showed (viewed_job); Pause and Resume are two
+ * messages, refused when the job is no longer in that state. The rows are
+ * keyed by item, so the keyboard and an agent's ids follow the file.
  */
 #ifndef TRANSFERS_H
 #define TRANSFERS_H
@@ -77,12 +90,12 @@
 #define TW_FILTER_LAST  TX_FILTER_ASIDE
 
 enum {
-    MSG_PAUSE = 1,              /* pause or resume the chosen job               */
+    MSG_PAUSE = 1,              /* pause the chosen job                         */
     MSG_CANCEL,
     MSG_FORGET,             /* remove an ended job from the history         */
-    MSG_FILE_ACT,           /* .value: row << 4 | enum tx_file_action       */
-    MSG_DECIDE,             /* .value: row << 4 | enum tj_decision          */
-    MSG_DECIDE_ALL,         /* .value: group << 4 | enum tj_decision        */
+    MSG_FILE_ACT,           /* .value: item << 4 | enum tx_file_action      */
+    MSG_DECIDE,             /* .value: item << 4 | enum tj_decision         */
+    MSG_DECIDE_ALL,         /* .value: reason << 4 | enum tj_decision       */
     MSG_ROWS,               /* the file list (a row chosen)                 */
     MSG_SERVICE,            /* transferk sent something (kui_watch)         */
     MSG_TICK,
@@ -99,6 +112,7 @@ enum {
     MSG_CHECK,              /* Check a folder: the Open dialog for a list   */
     MSG_ALLOW,              /* an agent's job: the person's yes (TR6)       */
     MSG_DENY,               /* ... and no                                   */
+    MSG_RESUME,             /* resume the chosen (paused) job (audit 17 L2) */
     /* A nav item or a segment sends 1, not its .value: each has a
      * message of its own. */
     MSG_SECTION_FIRST = 0x100,                       /* + enum tw_section */
@@ -106,6 +120,12 @@ enum {
     MSG_JOB_FIRST = MSG_FILTER_FIRST + TW_FILTER_LAST + 1,   /* + index  */
     MSG_JOB_LAST = MSG_JOB_FIRST + TX_JOBS_MAX - 1,
 };
+
+/* An item number and 4 bits fit a button's int32 .value. */
+#define TW_ITEM_VALUE_MAX ((uint32_t)INT32_MAX >> 4)
+_Static_assert(TJ_ITEMS_MAX <= TW_ITEM_VALUE_MAX, "an item fits a button's value");
+_Static_assert(TJ_DECIDE_MAX < 16 && TX_FILE_ACTION_MAX < 16 && TJ_REASON_MAX < (1 << 27),
+               "a decision or action fits 4 bits");
 
 enum tw_section { TW_RUNNING, TW_WAITING, TW_QUEUED, TW_HISTORY, TW_SECTIONS };
 _Static_assert(TW_SECTIONS == TW_SECTIONS_MAX, "a message for each section");
@@ -166,6 +186,8 @@ struct transfers {
     uint32_t count;
     enum tw_section section;
     uint64_t chosen;                        /* job id; 0 none                */
+    uint64_t viewed_job;                    /* the job the last view showed
+                                             * (its buttons act on it only) */
     /* The chosen job's files in sight (TX_FILES from rows_first). */
     uint8_t  filter;                        /* enum tx_filter                */
     struct tx_files_head head;
@@ -213,7 +235,13 @@ void tw_choose_job(struct transfers *t, uint64_t id);
 void tw_set_filter(struct transfers *t, uint8_t filter);
 /* The buttons: each sends its request and reads again; a refusal becomes
  * the notice (its words and which rule). 0 or the request's error. */
-int  tw_pause_resume(struct transfers *t);
+/* Pause (resume false) or resume the chosen job; -ESTALE with a notice
+ * when it is no longer in the state the button was for. */
+int  tw_pause_resume(struct transfers *t, bool resume);
+/* Whether a press on a job button (`action`, for the notice) may go to
+ * the chosen job: it is the one the window last showed. If not, a
+ * notice and false. */
+bool tw_pressed_on_shown(struct transfers *t, const char *action);
 int  tw_cancel(struct transfers *t);
 /* An agent's job (TX_ASKING, TR6): the person's yes or no to the chosen
  * job. -EINVAL: the chosen job doesn't wait for one. */
@@ -240,9 +268,17 @@ void tw_sums_name(const struct tx_job_record *job, char *out, size_t size);
  * notice says which job, or the refusal as the notice. */
 int  tw_check(struct transfers *t, const char *path);
 int  tw_forget(struct transfers *t);
-int  tw_file_act(struct transfers *t, uint32_t row, uint8_t action);
-int  tw_decide(struct transfers *t, uint32_t row, uint8_t decision);
-int  tw_decide_all(struct transfers *t, uint32_t group, uint8_t decision);
+/* A file's button, by the file's item number; a "for all" button by the
+ * reason. -ESTALE (and a notice, nothing sent) when the file is no
+ * longer in sight or no longer offers it (audit 17 M2). */
+int  tw_file_act(struct transfers *t, uint32_t item, uint8_t action);
+int  tw_decide(struct transfers *t, uint32_t item, uint8_t decision);
+int  tw_decide_all(struct transfers *t, uint8_t reason, uint8_t decision);
+/* The rows held, the one for `item`, or NULL. */
+const struct tx_file_record *tw_row_of_item(const struct transfers *t, uint32_t item);
+/* Whether file `f`'s row offers this button now: msg MSG_FILE_ACT with a
+ * tx_file_action, or MSG_DECIDE with a decision (the view's rule). */
+bool tw_row_offers(const struct tx_file_record *f, uint32_t msg, uint8_t what);
 /* The row `row` of the list (index in the filtered list), if in sight. */
 const struct tx_file_record *tw_row(const struct transfers *t, uint32_t row);
 /* Words for people. */
@@ -263,6 +299,7 @@ const char *tw_decision_word(uint8_t decision);
 /* The decisions in the order offered for a reason (TW_DECISIONS of them;
  * each still only if tp_decision_allowed says so). */
 #define TW_DECISIONS 4
+#define TW_ROW_DECISIONS 2              /* a row shows at most two           */
 const uint8_t *tw_decision_order(uint8_t reason);
 void tw_group_text(const struct tw_group *g, char *out, size_t size);
 void tw_notice(struct transfers *t, bool error, const char *format, ...) PRINTF_FORMAT(3, 4);

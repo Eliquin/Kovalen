@@ -411,12 +411,29 @@ static int after(struct transfers *t, int err, const struct tx_reply *r, const c
     return err;
 }
 
-int tw_pause_resume(struct transfers *t)
+bool tw_pressed_on_shown(struct transfers *t, const char *action)
+{
+    const struct tx_job_record *job = tw_chosen(t);
+    if (job != NULL && job->job == t->viewed_job)
+        return true;
+    tw_notice(t, true, "%s: the window moved on to another job before the press was "
+                       "handled. Nothing was done; press again.", action);
+    return false;
+}
+
+int tw_pause_resume(struct transfers *t, bool resume)
 {
     const struct tx_job_record *job = tw_chosen(t);
     if (job == NULL)
         return -ENOENT;
-    uint16_t type = job->state == TX_PAUSED ? TX_RESUME : TX_PAUSE;
+    /* The button's word, not a toggle from the state seen now (audit 17
+     * L2): a job that resumed by itself is not paused by "Resume". */
+    if (resume != (job->state == TX_PAUSED)) {
+        tw_notice(t, true, resume ? "Resume: the job is not paused any more. Nothing was done."
+                                  : "Pause: the job is paused already. Nothing was done.");
+        return -ESTALE;
+    }
+    uint16_t type = resume ? TX_RESUME : TX_PAUSE;
     struct tx_reply r = { 0 };
     int err = t->io.control(t->io.user, type, job->job, &r);
     return after(t, err, &r, type == TX_PAUSE ? "Pause" : "Resume");
@@ -450,12 +467,17 @@ int tw_answer(struct transfers *t, bool allow)
     return 0;
 }
 
+static const struct tx_job_record *asked_about(struct transfers *t, enum tw_ask what,
+                                               const char *action, int *err);
+
 int tw_cancel(struct transfers *t)
 {
-    t->ask = TW_ASK_NONE;
-    const struct tx_job_record *job = tw_chosen(t);
+    /* "Keep what is done" is the Cancel question's answer: for the job it
+     * was asked about only (audit 17 L2), as "Remove what it made" is. */
+    int asked;
+    const struct tx_job_record *job = asked_about(t, TW_ASK_CANCEL, "Cancel", &asked);
     if (job == NULL)
-        return -ENOENT;
+        return asked;
     struct tx_reply r = { 0 };
     int err = t->io.control(t->io.user, TX_CANCEL, job->job, &r);
     return after(t, err, &r, "Cancel");
@@ -661,37 +683,111 @@ int tw_forget(struct transfers *t)
     return after(t, err, &r, "Remove from the history");
 }
 
-int tw_file_act(struct transfers *t, uint32_t row, uint8_t action)
+const struct tx_file_record *tw_row_of_item(const struct transfers *t, uint32_t item)
 {
-    const struct tx_job_record *job = tw_chosen(t);
-    const struct tx_file_record *f = tw_row(t, row);
-    if (job == NULL || f == NULL)
-        return -ENOENT;
-    static const char *const words[] = { [TX_FILE_STOP] = "Stop", [TX_FILE_SKIP] = "Skip",
-                                         [TX_FILE_LAST] = "Last", [TX_FILE_UNDO] = "Undo" };
-    struct tx_reply r = { 0 };
-    int err = t->io.file_act(t->io.user, job->job, f->item, action, &r);
-    return after(t, err, &r, action <= TX_FILE_ACTION_MAX && action > 0 ? words[action] : "That");
+    for (uint32_t i = 0; i < t->rows_count; i++)
+        if (t->rows[i].item == item)
+            return &t->rows[i];
+    return NULL;
 }
 
-int tw_decide(struct transfers *t, uint32_t row, uint8_t decision)
+bool tw_row_offers(const struct tx_file_record *f, uint32_t msg, uint8_t what)
+{
+    if (f->kind == TJ_DIR)
+        return false;
+    if (msg == MSG_DECIDE) {
+        uint8_t d[TW_ROW_DECISIONS];
+        int k = tw_row_decisions(f, d, TW_ROW_DECISIONS);
+        for (int i = 0; i < k; i++)
+            if (d[i] == what)
+                return true;
+        return false;
+    }
+    if (msg != MSG_FILE_ACT)
+        return false;
+    switch (what) {
+    case TX_FILE_STOP: return f->state == TJ_WAITING && f->current;
+    case TX_FILE_SKIP: return f->state == TJ_WAITING;
+    case TX_FILE_LAST: return f->state == TJ_WAITING && !f->current && !f->later;
+    case TX_FILE_UNDO: return f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU);
+    default:           return false;
+    }
+}
+
+/* The file a press named, still in sight and still offering that button
+ * (audit 17 M2): else a notice, and nothing is sent. */
+static const struct tx_file_record *pressed_file(struct transfers *t, uint32_t item,
+                                                 uint32_t msg, uint8_t what, const char *word,
+                                                 int *err)
+{
+    const struct tx_file_record *f = tw_row_of_item(t, item);
+    if (f == NULL) {
+        tw_notice(t, true, "%s: that file is no longer in sight (the list moved). Nothing was "
+                           "done; find it and press again.", word);
+        *err = -ESTALE;
+        return NULL;
+    }
+    if (!tw_row_offers(f, msg, what)) {
+        char state[64];
+        tw_file_state(t, f, state, sizeof state);
+        tw_notice(t, true, "%s: %s is \"%s\" now. Nothing was done.", word, f->name, state);
+        *err = -ESTALE;
+        return NULL;
+    }
+    *err = 0;
+    return f;
+}
+
+int tw_file_act(struct transfers *t, uint32_t item, uint8_t action)
+{
+    static const char *const words[] = { [TX_FILE_STOP] = "Stop", [TX_FILE_SKIP] = "Skip",
+                                         [TX_FILE_LAST] = "Last", [TX_FILE_UNDO] = "Undo" };
+    const char *word = action <= TX_FILE_ACTION_MAX && action > 0 ? words[action] : "That";
+    const struct tx_job_record *job = tw_chosen(t);
+    if (job == NULL)
+        return -ENOENT;
+    int err;
+    const struct tx_file_record *f = pressed_file(t, item, MSG_FILE_ACT, action, word, &err);
+    if (f == NULL)
+        return err;
+    struct tx_reply r = { 0 };
+    err = t->io.file_act(t->io.user, job->job, f->item, action, &r);
+    return after(t, err, &r, word);
+}
+
+int tw_decide(struct transfers *t, uint32_t item, uint8_t decision)
 {
     const struct tx_job_record *job = tw_chosen(t);
-    const struct tx_file_record *f = tw_row(t, row);
-    if (job == NULL || f == NULL)
+    if (job == NULL)
         return -ENOENT;
+    int err;
+    const struct tx_file_record *f = pressed_file(t, item, MSG_DECIDE, decision,
+                                                  tw_decision_word(decision), &err);
+    if (f == NULL)
+        return err;
     struct tx_reply r = { 0 };
-    int err = t->io.decide(t->io.user, job->job, f->item, decision, &r);
+    err = t->io.decide(t->io.user, job->job, f->item, decision, &r);
     return after(t, err, &r, tw_decision_word(decision));
 }
 
-int tw_decide_all(struct transfers *t, uint32_t group, uint8_t decision)
+int tw_decide_all(struct transfers *t, uint8_t reason, uint8_t decision)
 {
     const struct tx_job_record *job = tw_chosen(t);
-    if (job == NULL || group >= t->group_count)
+    if (job == NULL)
         return -ENOENT;
+    /* By reason, not by the group's place: the groups are counted again
+     * at each refresh (audit 17 M2). */
+    const struct tw_group *g = NULL;
+    for (uint32_t i = 0; i < t->group_count; i++)
+        if (t->groups[i].reason == reason)
+            g = &t->groups[i];
+    if (g == NULL || decision > TJ_DECIDE_MAX || !(g->allowed & (1u << decision))) {
+        tw_notice(t, true, "%s for all: no file waits for that decision any more. Nothing was "
+                           "done.", tw_decision_word(decision));
+        return -ESTALE;
+    }
     struct tx_reply r = { 0 };
-    int err = t->io.decide_all(t->io.user, job->job, t->groups[group].reason, decision, &r);
+    int err = t->io.decide_all(t->io.user, job->job, reason, decision, &r);
     return after(t, err, &r, tw_decision_word(decision));
 }
 

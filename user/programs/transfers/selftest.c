@@ -585,12 +585,13 @@ static kui_id id_of(const char *const *keys, int n)
     return id;
 }
 
-/* A file row's button: row `row`, message and what. */
-static kui_id row_button(uint32_t row, uint32_t msg, uint8_t what)
+/* A file row's button: the file's item (the rows are keyed by item,
+ * audit 17 N2), message and what. */
+static kui_id row_button(uint32_t item, uint32_t msg, uint8_t what)
 {
     static const char *const list[] = { "root", "main", "files" };
     kui_id id = id_of(list, 3);
-    id = kui_child_id(id, kui_key_n("row", row));
+    id = kui_child_id(id, kui_key_n("row", item));
     id = kui_child_id(id, kui_key("cells"));
     id = kui_child_id(id, kui_key("acts"));
     return kui_child_id(id, kui_key_n("act", msg << 8 | what));
@@ -598,6 +599,11 @@ static kui_id row_button(uint32_t row, uint32_t msg, uint8_t what)
 
 static void step(kui_app *a)
 {
+    /* A message update ignores, so the next frame is described even when
+     * the test changed the state itself (tw_choose_job, tw_tick): kui
+     * describes a frame only after an update. */
+    struct kui_msg nothing = { .size = sizeof nothing, .msg = 0 };
+    kui_app_deliver(a, &nothing);
     struct kui_event none = { .size = sizeof none };
     fake.now += TW_TICK_MS;
     kui_app_tick(a, fake.now);
@@ -620,44 +626,45 @@ static void test_window(void)
     kui_app_frame(a, 960, 1000);
     step(a);
     kui_ui *ui = kui_app_ui(a);
+    int rc;
     CHECK(t.want_count > 0 && t.want_first == 0);
     char meaning[16384];
     kui_meaning(ui, meaning, sizeof meaning);
     CHECK(strstr(meaning, "Copying 12 items") != NULL);
     CHECK(strstr(meaning, "Stopped by you") != NULL);
-    /* Stop the file being copied (row 4) */
-    CHECK(kui_act(ui, row_button(4, MSG_FILE_ACT, TX_FILE_STOP), KUI_ACT_PRESS,
+    /* Stop the file being copied (row 4: item 5) */
+    CHECK(kui_act(ui, row_button(5, MSG_FILE_ACT, TX_FILE_STOP), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.act_item == 5 && fake.act_action == TX_FILE_STOP && fake.act_job == 11);
-    /* Last for a waiting file (row 7: garden.jpg) */
-    CHECK(kui_act(ui, row_button(7, MSG_FILE_ACT, TX_FILE_LAST), KUI_ACT_PRESS,
+    /* Last for a waiting file (row 7: garden.jpg, item 8) */
+    CHECK(kui_act(ui, row_button(8, MSG_FILE_ACT, TX_FILE_LAST), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.act_item == 8 && fake.act_action == TX_FILE_LAST);
     /* big.iso is already last: no Last button, but Skip */
-    CHECK(kui_act(ui, row_button(8, MSG_FILE_ACT, TX_FILE_LAST), KUI_ACT_PRESS,
+    CHECK(kui_act(ui, row_button(9, MSG_FILE_ACT, TX_FILE_LAST), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) < 0);
-    CHECK(kui_act(ui, row_button(8, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
+    CHECK(kui_act(ui, row_button(9, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.act_item == 9 && fake.act_action == TX_FILE_SKIP);
-    /* Undo a Skip (row 3: notes.txt) */
-    CHECK(kui_act(ui, row_button(3, MSG_FILE_ACT, TX_FILE_UNDO), KUI_ACT_PRESS,
+    /* Undo a Skip (row 3: notes.txt, item 4) */
+    CHECK(kui_act(ui, row_button(4, MSG_FILE_ACT, TX_FILE_UNDO), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.act_item == 4 && fake.act_action == TX_FILE_UNDO);
-    /* Retry the stopped file (row 5) */
-    CHECK(kui_act(ui, row_button(5, MSG_DECIDE, TJ_DECIDE_RETRY), KUI_ACT_PRESS,
+    /* Retry the stopped file (row 5: item 6) */
+    CHECK(kui_act(ui, row_button(6, MSG_DECIDE, TJ_DECIDE_RETRY), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.act_item == 6 && fake.act_decision == TJ_DECIDE_RETRY);
     /* A folder has no buttons */
-    CHECK(kui_act(ui, row_button(0, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
+    CHECK(kui_act(ui, row_button(1, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
                   KUI_SOURCE_PERSON, 0) < 0);
     /* An agent may look, not press: kui refuses before anything is sent. */
     int acts = fake.acts;
-    CHECK(kui_act(ui, row_button(7, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
+    CHECK(kui_act(ui, row_button(8, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
                   KUI_SOURCE_AGENT, 1) < 0);
     static const char *const pause[] = { "root", "main", "head", "pause" };
     CHECK(kui_act(ui, id_of(pause, 4), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1) < 0);
@@ -673,10 +680,108 @@ static void test_window(void)
     CHECK(kui_act(ui, gid, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
     step(a);
     CHECK(fake.act_reason == TJ_REASON_CONFLICT && fake.act_decision == TJ_DECIDE_KEEP_BOTH);
+
+    /* Audit 17 M2: a press names its file (its item), not its row, and
+     * its reason, not its group's place: a refresh handled between the
+     * press and its message moves the rows, never the press. */
+    {
+        static struct tx_file_record saved[FAKE_FILES];
+        uint32_t saved_count = fake.files_count;
+        memcpy(saved, fake.files, sizeof saved);
+        /* Skip garden.jpg (item 8, row 7); beach.jpg goes from the list
+         * before the press is handled: garden.jpg is row 6 then, and
+         * big.iso row 7. */
+        CHECK(kui_act(ui, row_button(8, MSG_FILE_ACT, TX_FILE_SKIP), KUI_ACT_PRESS,
+                      KUI_SOURCE_PERSON, 0) == 0);
+        memmove(&fake.files[1], &fake.files[2], (fake.files_count - 2) * sizeof fake.files[0]);
+        fake.files_count--;
+        tw_tick(&t, true);
+        step(a);
+        CHECK(fake.act_item == 8 && fake.act_action == TX_FILE_SKIP);
+        /* Stop holiday.mov; it finishes before the press is handled:
+         * nothing is sent, and the notice says what it is now. */
+        step(a);
+        int before = fake.acts;
+        CHECK(kui_act(ui, row_button(5, MSG_FILE_ACT, TX_FILE_STOP), KUI_ACT_PRESS,
+                      KUI_SOURCE_PERSON, 0) == 0);
+        for (uint32_t i = 0; i < fake.files_count; i++)
+            if (fake.files[i].item == 5) {
+                fake.files[i].state = TJ_DONE;
+                fake.files[i].current = 0;
+                fake.files[i].done = TJ_DONE_CREATED;
+            }
+        tw_tick(&t, true);
+        step(a);
+        CHECK(fake.acts == before);
+        CHECK(t.notice_error && strstr(t.notice, "Stop: holiday.mov is") != NULL);
+        /* "Keep both for all" of the conflicts (the second group); the
+         * stopped file is decided first, so the conflicts are the first
+         * group when the press is handled. */
+        memcpy(fake.files, saved, sizeof saved);
+        fake.files_count = saved_count;
+        tw_tick(&t, true);
+        step(a);
+        CHECK(t.group_count == 2);
+        fake.act_reason = 0;
+        CHECK(kui_act(ui, gid, KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+        fake.files[5].state = TJ_WAITING;           /* party.mov, retried */
+        tw_tick(&t, true);
+        CHECK(t.group_count == 1 && t.groups[0].reason == TJ_REASON_CONFLICT);
+        step(a);
+        CHECK(fake.act_reason == TJ_REASON_CONFLICT && fake.act_decision == TJ_DECIDE_KEEP_BOTH);
+        CHECK(tw_decide_all(&t, TJ_REASON_STOPPED, TJ_DECIDE_RETRY) == -ESTALE);
+        CHECK(tw_row_of_item(&t, 7) != NULL && tw_row_of_item(&t, 999) == NULL);
+        CHECK(tw_decide(&t, 999, TJ_DECIDE_RETRY) == -ESTALE);
+        memcpy(fake.files, saved, sizeof saved);
+        fake.files_count = saved_count;
+        tw_tick(&t, true);
+        step(a);
+    }
+    /* Audit 17 L2: Pause and Resume are the button's word, for the job the
+     * window showed; Cancel's "Keep what is done" for the job asked about. */
+    {
+        static const char *const pause_id[] = { "root", "main", "head", "pause" };
+        int before = fake.acts;
+        CHECK(kui_act(ui, id_of(pause_id, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+        fake.jobs[0].state = TX_PAUSED;             /* paused meanwhile (a full disk) */
+        tw_tick(&t, true);
+        step(a);
+        CHECK(fake.acts == before && strstr(t.notice, "paused already") != NULL);
+        fake.jobs[0].state = TX_RUNNING;
+        tw_tick(&t, true);
+        step(a);
+        CHECK(kui_act(ui, id_of(pause_id, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+        tw_choose_job(&t, 12);                      /* another job chosen meanwhile */
+        step(a);
+        CHECK(fake.acts == before && strstr(t.notice, "another job") != NULL);
+        tw_choose_job(&t, 11);
+        tw_tick(&t, true);
+        step(a);
+        tw_ask(&t, TW_ASK_CANCEL);                  /* asked about job 11 */
+        tw_choose_job(&t, 13);
+        CHECK(tw_cancel(&t) == -ESTALE && fake.acts == before);
+        tw_choose_job(&t, 11);
+        tw_tick(&t, true);
+        step(a);
+        /* a forged message that isn't the person's is refused in update */
+        struct kui_msg forged = { .size = sizeof forged, .msg = MSG_FILE_ACT,
+                                  .value = 8 << 4 | TX_FILE_SKIP,
+                                  .source = KUI_SOURCE_AGENT, .agent = 1 };
+        tw_update(a, &t, &forged, &t);
+        forged.msg = MSG_PAUSE;
+        tw_update(a, &t, &forged, &t);
+        CHECK(fake.acts == before && strstr(t.notice, "Only the person") != NULL);
+        t.notice[0] = '\0';
+        step(a);
+    }
     /* Pause as the person; a refusal shows in the notice */
     fake.refuse = -EINVAL;
     fake.refuse_rule = TX_RULE_NOT_NOW;
-    CHECK(kui_act(ui, id_of(pause, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    rc = kui_act(ui, id_of(pause, 4), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    if (rc != 0)
+        printf("pause as the person: %d (%s), chosen %llu, section %d\n", rc,
+               kui_refusal(ui), (unsigned long long)t.chosen, (int)t.section);
+    CHECK(rc == 0);
     step(a);
     CHECK(fake.control_type == TX_PAUSE && t.notice_error &&
           strstr(t.notice, "rule: not now") != NULL);
@@ -692,7 +797,7 @@ static void test_window(void)
     /* The Queued section, then back */
     static const char *const queued[] = { "root", "side", "section" };
     kui_id qid = kui_child_id(id_of(queued, 2), kui_key_n("section", TW_QUEUED));
-    int rc = kui_act(ui, qid, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1);       /* looking is fine */
+    rc = kui_act(ui, qid, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 1);       /* looking is fine */
     if (rc != 0)
         printf("section as an agent: %d\n", rc);
     CHECK(rc == 0);

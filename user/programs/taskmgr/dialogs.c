@@ -89,6 +89,21 @@ static struct {
     bool     as_root;
 } dlg;
 
+const char *dialog_command(void)
+{
+    return dlg.command;
+}
+
+const char *dialog_problem(void)
+{
+    return dlg.problem;
+}
+
+void dialog_problem_clear(void)
+{
+    dlg.problem[0] = '\0';
+}
+
 enum dialog_kind dialog_open_kind(void)
 {
     return dlg.kind;
@@ -574,8 +589,11 @@ static void add_box(kui_ui *ui)
         kui_text(ui, dlg.problem, KUI_KEY("problem"), .width = KUI_GROW, .flags = KUI_WRAP,
                  .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, dlg.problem, PROPS_W - 48)),
                  .color = KUI_TOKEN(KUI_C_DANGER));
-    buttons(ui, "Add", KUI_BUTTON_PRIMARY, MSG_DLG_OK, 0, "Cancel", KUI_BUTTON_NORMAL,
-            MSG_DLG_CANCEL);
+    /* A startup app runs at every later login, as the person: adding one
+     * is the person's decision (audit 17 H1). An agent can fill in the
+     * box for the person to read, never press Add (nor Enter). */
+    buttons(ui, "Add", KUI_BUTTON_PRIMARY, MSG_DLG_OK, KUI_PERSON_ONLY, "Cancel",
+            KUI_BUTTON_NORMAL, MSG_DLG_CANCEL);
     kui_close(ui);
 }
 
@@ -691,6 +709,27 @@ static void primary(void)
     }
 }
 
+/* The boxes whose main button only the person may press. */
+static bool dialog_person_only(enum dialog_kind kind)
+{
+    return kind == DIALOG_END || kind == DIALOG_SERVICE || kind == DIALOG_ADD ||
+           kind == DIALOG_RUN;
+}
+
+/* An agent (or anything but the person) pressed one: the box stays and
+ * says which rule decided. */
+static void refuse_not_person(void)
+{
+    const char *what = dlg.kind == DIALOG_ADD   ? "add a startup app"
+                     : dlg.kind == DIALOG_RUN   ? "start a program"
+                     : dlg.kind == DIALOG_END   ? "end a program"
+                                                : "stop or start a service";
+    if (dlg.kind == DIALOG_ADD || dlg.kind == DIALOG_RUN)
+        snprintf(dlg.problem, sizeof dlg.problem, "Only the person can %s from here.", what);
+    else
+        app_message(true, "Only the person can %s: an agent's press was refused.", what);
+}
+
 bool dialog_update(const struct kui_msg *m)
 {
     switch (m->msg) {
@@ -699,6 +738,13 @@ bool dialog_update(const struct kui_msg *m)
             dialog_close();
         return true;
     case MSG_DLG_OK:
+        /* End, a service action, Add and Run are the person's (their
+         * buttons are KUI_PERSON_ONLY; checked again here, as for the
+         * administrator box). Properties' Copy is anyone's. */
+        if (dialog_person_only(dlg.kind) && m->source != KUI_SOURCE_PERSON) {
+            refuse_not_person();
+            return true;
+        }
         primary();
         return true;
     case MSG_DLG_CANCEL:
@@ -739,11 +785,11 @@ bool dialog_update(const struct kui_msg *m)
             dlg.command[n] = '\0';
         }
         if (m->value == KUI_EDIT_SUBMIT) {
-            /* Enter in the Run box is pressing Run: the person's only, as
-             * the button is (an agent's submit is not a way around it). */
-            if (dlg.kind == DIALOG_RUN && m->source == KUI_SOURCE_AGENT)
-                snprintf(dlg.problem, sizeof dlg.problem,
-                         "Only the person can start a program from here.");
+            /* Enter in the Run box is pressing Run, in the Add box
+             * pressing Add: the person's only, as the buttons are (an
+             * agent's submit is not a way around them; audit 17 H1). */
+            if (m->source != KUI_SOURCE_PERSON)
+                refuse_not_person();
             else
                 primary();
         } else

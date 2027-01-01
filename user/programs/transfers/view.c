@@ -116,6 +116,7 @@ static void head_view(kui_ui *ui, struct transfers *t, const struct tx_job_recor
     tw_job_title(job, title, sizeof title);
     tw_job_line(job, line, sizeof line);
     enum tw_section s = tw_section_of(job);
+    t->viewed_job = job->job;           /* its buttons act on this job only */
     kui_row(ui, KUI_KEY("head"), .width = KUI_GROW, .gap = 8, .align_y = KUI_CENTER) {
         kui_column(ui, KUI_KEY("words"), .width = KUI_GROW, .gap = 2) {
             kui_text(ui, title, KUI_KEY("job-title"), .font = KUI_FONT(KUI_F_TITLE),
@@ -147,7 +148,8 @@ static void head_view(kui_ui *ui, struct transfers *t, const struct tx_job_recor
         } else {
             if (s != TW_WAITING)
                 kui_button(ui, job->state == TX_PAUSED ? "Resume" : "Pause", KUI_KEY("pause"),
-                           .msg = MSG_PAUSE, .width = KUI_FIT, .height = KUI_FIXED(32),
+                           .msg = job->state == TX_PAUSED ? MSG_RESUME : MSG_PAUSE,
+                           .width = KUI_FIT, .height = KUI_FIXED(32),
                            .flags = KUI_PERSON_ONLY,
                            .tooltip = "Pause it between two pieces of a file; it goes on "
                                       "where it was");
@@ -221,7 +223,8 @@ static void groups_view(kui_ui *ui, const struct transfers *t)
                     snprintf(words[g][k], sizeof words[g][k], "%s for all",
                              tw_decision_word(order[i]));
                     kui_button(ui, words[g][k], KUI_KEY_N("all", order[i]),
-                               .msg = MSG_DECIDE_ALL, .value = (int32_t)(g << 4 | order[i]),
+                               .msg = MSG_DECIDE_ALL,
+                               .value = (int32_t)((uint32_t)grp->reason << 4 | order[i]),
                                .width = KUI_FIT, .height = KUI_FIXED(BUTTON_H),
                                .flags = KUI_PERSON_ONLY);
                     k++;
@@ -231,9 +234,11 @@ static void groups_view(kui_ui *ui, const struct transfers *t)
     }
 }
 
-static void row_buttons(kui_ui *ui, const struct tx_file_record *f, uint32_t row)
+static void row_buttons(kui_ui *ui, const struct tx_file_record *f)
 {
-    if (f->kind == TJ_DIR)
+    /* (An item past what a button's value holds can't be named: no
+     * buttons, rather than a press that names another file.) */
+    if (f->kind == TJ_DIR || f->item > TW_ITEM_VALUE_MAX)
         return;
     struct { const char *word; uint32_t msg; uint8_t what; const char *tip; } b[3];
     int n = 0;
@@ -249,8 +254,8 @@ static void row_buttons(kui_ui *ui, const struct tx_file_record *f, uint32_t row
             b[n++] = (typeof(b[0])){ "Last", MSG_FILE_ACT, TX_FILE_LAST,
                                      "Copy this one after all the others" };
     } else if (f->state == TJ_ASIDE) {
-        uint8_t d[2];
-        int k = tw_row_decisions(f, d, 2);
+        uint8_t d[TW_ROW_DECISIONS];
+        int k = tw_row_decisions(f, d, TW_ROW_DECISIONS);
         for (int i = 0; i < k; i++)
             b[n++] = (typeof(b[0])){ tw_decision_word(d[i]), MSG_DECIDE, d[i], NULL };
     } else if (f->done == (TJ_DONE_SKIPPED | TJ_DONE_BY_YOU)) {
@@ -259,7 +264,7 @@ static void row_buttons(kui_ui *ui, const struct tx_file_record *f, uint32_t row
     }
     for (int i = 0; i < n; i++)
         kui_button(ui, b[i].word, KUI_KEY_N("act", b[i].msg << 8 | b[i].what), .msg = b[i].msg,
-                   .value = (int32_t)(row << 4 | b[i].what), .width = KUI_FIT,
+                   .value = (int32_t)(f->item << 4 | b[i].what), .width = KUI_FIT,
                    .height = KUI_FIXED(BUTTON_H), .flags = KUI_PERSON_ONLY,
                    .tooltip = b[i].tip);
 }
@@ -371,7 +376,11 @@ static void files_view(kui_ui *ui, struct transfers *t, const struct tx_job_reco
         for (uint32_t i = in.first; i < in.first + in.count; i++) {
             uint32_t k = (i - in.first) % TW_ROWS_MAX;
             const struct tx_file_record *f = tw_row(t, i);
-            kui_item(ui, KUI_KEY_N("row", i), .value = (int32_t)i, .align_y = KUI_CENTER,
+            /* Keyed by the file (audit 17 N2): the keys, the meaning tree's
+             * ids and an agent's hold follow the file as the list moves. A
+             * row not read yet has a key of its own kind. */
+            kui_item(ui, .key = f != NULL ? kui_key_n("row", f->item) : kui_key_n("wait", i),
+                     .value = (int32_t)i, .align_y = KUI_CENTER,
                      .name = f != NULL ? f->name : "...") {
                 kui_row(ui, KUI_KEY("cells"), .width = KUI_GROW, .height = KUI_GROW,
                         .align_y = KUI_CENTER, .pad = { .left = 8, .right = 8 }) {
@@ -413,7 +422,7 @@ static void files_view(kui_ui *ui, struct transfers *t, const struct tx_job_reco
                     }
                     kui_row(ui, KUI_KEY("acts"), .width = KUI_FIXED(COL_ACTIONS), .gap = 6,
                             .align_y = KUI_CENTER)
-                        row_buttons(ui, f, i);
+                        row_buttons(ui, f);
                 }
             }
         }
@@ -580,12 +589,51 @@ static void save_done(struct transfers *t, const struct kui_msg *m)
                   t->save_lines, t->save_lines == 1 ? "" : "s", t->save_path);
 }
 
+/* The messages that change a job or a file: the person's alone (their
+ * controls are KUI_PERSON_ONLY; checked again here), and the job ones
+ * only for the job the window showed (audit 17 L2). */
+static bool changes_something(uint32_t msg)
+{
+    switch (msg) {
+    case MSG_PAUSE: case MSG_RESUME: case MSG_CANCEL: case MSG_FORGET: case MSG_FILE_ACT:
+    case MSG_DECIDE: case MSG_DECIDE_ALL: case MSG_ASK_CANCEL: case MSG_CANCEL_REMOVE:
+    case MSG_ASK_UNDO: case MSG_UNDO: case MSG_SAVE_SUMS: case MSG_CHECK: case MSG_ALLOW:
+    case MSG_DENY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static const char *job_button_word(uint32_t msg)
+{
+    switch (msg) {
+    case MSG_PAUSE:         return "Pause";
+    case MSG_RESUME:        return "Resume";
+    case MSG_FORGET:        return "Remove from history";
+    case MSG_ASK_CANCEL:    return "Cancel";
+    case MSG_ASK_UNDO:      return "Undo";
+    case MSG_SAVE_SUMS:     return "Save checksums";
+    case MSG_ALLOW:         return "Allow";
+    case MSG_DENY:          return "Deny";
+    default:                return NULL;    /* not a job button, or asked_about's */
+    }
+}
+
 void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
     (void)user;
     struct transfers *t = state;
-    uint32_t row = (uint32_t)m->value >> 4;
+    uint32_t item = (uint32_t)(m->value >> 4);
     uint8_t what = (uint8_t)(m->value & 15);
+    if (changes_something(m->msg) && m->source != KUI_SOURCE_PERSON) {
+        tw_notice(t, true, "Only the person can change a transfer: an agent's press was "
+                           "refused.");
+        return;
+    }
+    const char *word = job_button_word(m->msg);
+    if (word != NULL && !tw_pressed_on_shown(t, word))
+        return;
     if (m->msg >= MSG_SECTION_FIRST && m->msg < MSG_SECTION_FIRST + TW_SECTIONS) {
         tw_choose_section(t, (enum tw_section)(m->msg - MSG_SECTION_FIRST));
         tw_tick(t, true);
@@ -606,7 +654,8 @@ void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
         return;
     }
     switch (m->msg) {
-    case MSG_PAUSE:        tw_pause_resume(t); break;
+    case MSG_PAUSE:        tw_pause_resume(t, false); break;
+    case MSG_RESUME:       tw_pause_resume(t, true); break;
     case MSG_CANCEL:       tw_cancel(t); break;
     case MSG_ALLOW:        tw_answer(t, true); break;
     case MSG_DENY:         tw_answer(t, false); break;
@@ -627,9 +676,12 @@ void tw_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
             save_done(t, m);
         break;
     case MSG_FORGET:       tw_forget(t); break;
-    case MSG_FILE_ACT:     tw_file_act(t, row, what); break;
-    case MSG_DECIDE:       tw_decide(t, row, what); break;
-    case MSG_DECIDE_ALL:   tw_decide_all(t, row, what); break;
+    case MSG_FILE_ACT:     tw_file_act(t, item, what); break;
+    case MSG_DECIDE:       tw_decide(t, item, what); break;
+    case MSG_DECIDE_ALL:
+        if (item <= TJ_REASON_MAX)          /* (never cut to another reason) */
+            tw_decide_all(t, (uint8_t)item, what);
+        break;
     case MSG_NOTICE_CLOSE: t->notice[0] = '\0'; break;
     case MSG_SERVICE:
         tw_tick(t, false);

@@ -681,6 +681,32 @@ static void test_actions(void)
     CHECK_EQ(strlen(tiny), 3);
     CHECK(!action_allowed(ACT_COUNT, &c, why, sizeof why));
 
+    /* Audit 17 M3, L1: End names the kernel's rule the window can see -
+     * process 1, a service (initk stops those: Go to service), another
+     * user's - before anything is asked. */
+    memset(&c, 0, sizeof c);
+    c.has_row = true;
+    c.running_children = 1;
+    c.is_init = true;
+    CHECK(!action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    CHECK(strstr(why, "Process 1") != NULL);
+    CHECK(!action_allowed(ACT_END_TREE, &c, why, sizeof why));
+    CHECK(!action_allowed(ACT_GO_TO_SERVICE, &c, why, sizeof why));
+    c.is_init = false;
+    c.is_service = true;
+    CHECK(!action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    CHECK(strstr(why, "system service") != NULL);
+    CHECK(!action_allowed(ACT_END_TREE, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_GO_TO_SERVICE, &c, why, sizeof why));
+    c.is_service = false;
+    c.not_ours = true;
+    CHECK(!action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    CHECK_STR(why, "It belongs to another user: only root may end it");
+    CHECK(!action_allowed(ACT_END_TREE, &c, why, sizeof why));
+    c.not_ours = false;
+    CHECK(action_allowed(ACT_END_TASK, &c, why, sizeof why));
+    CHECK(action_allowed(ACT_END_TREE, &c, why, sizeof why));
+
     /* Switch to / Close window (K121): only with a window in the list. */
     memset(&c, 0, sizeof c);
     c.has_row = true;
@@ -888,6 +914,43 @@ static void test_memory_composition(void)
 
 /* ---------------------------------------------------------- formatting -- */
 
+/* Audit 17 L3: the accounts table read again keeps a slot per uid (rows
+ * point at the names): a rename in place, a new uid added, a full table
+ * leaves a new uid out, no slot changes its uid. */
+static void test_accounts_merge(void)
+{
+    struct account_entry table[3], fresh[3];
+    memset(table, 0, sizeof table);
+    memset(fresh, 0, sizeof fresh);
+    fresh[0].uid = 1000;
+    strlcpy(fresh[0].name, "alice", sizeof fresh[0].name);
+    fresh[1].uid = 0;
+    strlcpy(fresh[1].name, "root", sizeof fresh[1].name);
+    size_t n = accounts_merge(table, 0, 3, fresh, 2);
+    CHECK_EQ(n, 2);
+    const char *alice = table[0].name;
+    /* a new account first in the list, alice renamed */
+    fresh[0].uid = 1001;
+    strlcpy(fresh[0].name, "bob", sizeof fresh[0].name);
+    fresh[1].uid = 1000;
+    strlcpy(fresh[1].name, "alice2", sizeof fresh[1].name);
+    memset(fresh[1].name + 6, 'x', sizeof fresh[1].name - 6);   /* not NUL-ended */
+    n = accounts_merge(table, n, 3, fresh, 2);
+    CHECK_EQ(n, 3);
+    CHECK_EQ(table[0].uid, 1000);
+    CHECK(alice == table[0].name && strncmp(alice, "alice2", 6) == 0);
+    CHECK_EQ(strlen(table[0].name), sizeof table[0].name - 1);
+    CHECK_EQ(table[1].uid, 0);
+    CHECK_EQ(table[2].uid, 1001);
+    CHECK_STR(table[2].name, "bob");
+    /* full: a fourth uid is left out, nothing moves */
+    fresh[0].uid = 1002;
+    strlcpy(fresh[0].name, "carol", sizeof fresh[0].name);
+    n = accounts_merge(table, n, 3, fresh, 1);
+    CHECK_EQ(n, 3);
+    CHECK(table[0].uid == 1000 && table[1].uid == 0 && table[2].uid == 1001);
+}
+
 static void test_formatting(void)
 {
     char text[32];
@@ -901,6 +964,11 @@ static void test_formatting(void)
     CHECK_STR(text, "1.0 MB");
     format_bytes(1310720, text, sizeof text);        /* 1.25 MB */
     CHECK_STR(text, "1.3 MB");
+    /* audit 17 L3: rounded before the unit is chosen */
+    format_bytes(1000ull * 1024 * 1024 - 20000, text, sizeof text);
+    CHECK_STR(text, "1.0 GB");
+    format_bytes(999ull * 1024 * 1024, text, sizeof text);
+    CHECK_STR(text, "999.0 MB");
     format_bytes(3ull << 30, text, sizeof text);
     CHECK_STR(text, "3.0 GB");
 
@@ -1890,6 +1958,16 @@ static void win_step(kui_app *a)
     scene_step(a, win_time);
 }
 
+/* The state changed by the test itself (no update ran): a message update
+ * ignores, so kui describes the next frame from it. */
+static void win_redraw(kui_app *a)
+{
+    struct kui_msg nothing = { .size = sizeof nothing, .msg = 0 };
+    kui_app_deliver(a, &nothing);
+    win_step(a);
+    win_step(a);
+}
+
 static void win_key(kui_app *a, uint32_t key, uint32_t mods)
 {
     struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
@@ -2104,8 +2182,68 @@ static void test_window(void)
     CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 3));
     CHECK_EQ(app.selected_pid, 107);
     CHECK_EQ(app.menu, MENU_PROCESS);
+    /* audit 17 M1: an agent may open the menu and copy, never suspend,
+     * re-prioritise or close another program: kui refuses the person-only
+     * items, and update refuses a message that isn't the person's */
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_SUSPEND),
+                     KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_CLOSE_WINDOW),
+                     KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "sub", SUBMENU_PRIORITY),
+                     KUI_ACT_PRESS, KUI_SOURCE_AGENT), 0);          /* opening is looking */
+    CHECK_EQ(app.submenu, SUBMENU_PRIORITY);
+    CHECK_EQ(win_act(a, kui_child_id(kui_child_id(app_root_id(), kui_key("submenu")),
+                                     kui_key_n("act", ACT_PRIORITY_LOW)),
+                     KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    CHECK(!log_has("suspend 107") && !log_has("priority 107 1"));
+    for (int k = 0; k < ACT_COUNT; k++) {
+        if (!action_person_only((enum proc_action)k))
+            continue;
+        struct kui_msg forged = { .size = sizeof forged, .msg = MSG_PROC_ACTION, .value = k,
+                                  .source = KUI_SOURCE_AGENT, .agent = 7 };
+        app.message[0] = '\0';
+        CHECK(menus_update(&forged));
+        CHECK(strstr(app.message, "Only the person can") != NULL);
+    }
+    CHECK(!log_has("suspend 107") && !log_has("priority 107 1") && !log_has("priority 107 0"));
+    win_redraw(a);
+    CHECK(action_person_only(ACT_SUSPEND) && action_person_only(ACT_RESUME) &&
+          action_person_only(ACT_PRIORITY_IDLE) && action_person_only(ACT_PRIORITY_HIGH) &&
+          action_person_only(ACT_CLOSE_WINDOW));
+    CHECK(!action_person_only(ACT_COPY_PID) && !action_person_only(ACT_PROPERTIES) &&
+          !action_person_only(ACT_END_TASK));   /* End asks; its End is the person's */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 3));
+    CHECK_EQ(app.menu, MENU_PROCESS);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_SUSPEND),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK(log_has("suspend 107"));
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 107)), 3));
+    CHECK_EQ(app.menu, MENU_PROCESS);
     win_key(a, KUI_KEY_ESCAPE, 0);
     CHECK_EQ(app.menu, MENU_NONE);
+
+    /* audit 17 M3, L1: a service's process is never ended from here (Go
+     * to service instead, initk's way), process 1 neither; each says why */
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 103)), 3));     /* netk */
+    CHECK_EQ(app.selected_pid, 103);
+    CHECK_EQ(app.menu, MENU_PROCESS);
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_END_TASK),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), -EPERM);        /* greyed out */
+    CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "act", ACT_GO_TO_SERVICE),
+                     KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+    CHECK_EQ(app.page, PAGE_SERVICES);
+    CHECK_STR(app.service_selected, "netk");
+    win_key(a, '1', KUI_MOD_CTRL);
+    CHECK_EQ(app.page, PAGE_PROCESSES);
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 103)), 1));
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);                          /* not asked */
+    CHECK(strstr(app.message, "system service") != NULL);
+    CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 101)), 1));     /* initk */
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    CHECK(strstr(app.message, "Process 1 (initk)") != NULL);
+    CHECK(!log_has("end 103") && !log_has("end 101"));
 
     /* End task: Del asks; Esc keeps it; an agent can't press End; Enter ends */
     CHECK(win_click(a, kui_child_id(list, kui_key_n("pid", 109)), 1));
@@ -2319,6 +2457,27 @@ static void test_window(void)
     CHECK(log_has("quit"));
     CHECK(!log_has("end 108"));
 
+    /* audit 17 L3: an adapter's title says Wi-Fi for a wireless one */
+    {
+        char title[32];
+        CHECK(app.monitor.adapter_count >= 1);
+        adapter_title(0, title, sizeof title);
+        CHECK_STR(title, "Ethernet");
+        app.monitor.adapters[0].info.flags |= NET_ADAPTER_WIRELESS;
+        adapter_title(0, title, sizeof title);
+        CHECK_STR(title, "Wi-Fi");
+        if (app.monitor.adapter_count < NET_ADAPTERS_MAX) {
+            size_t k = app.monitor.adapter_count;
+            app.monitor.adapters[k] = app.monitor.adapters[0];
+            adapter_title((uint32_t)k, title, sizeof title);
+            CHECK_STR(title, "Wi-Fi 2");
+            app.monitor.adapters[k].info.flags &= ~NET_ADAPTER_WIRELESS;
+            adapter_title((uint32_t)k, title, sizeof title);
+            CHECK_STR(title, "Ethernet");
+        }
+        app.monitor.adapters[0].info.flags &= ~NET_ADAPTER_WIRELESS;
+    }
+
     /* Performance: Down on the cards picks Memory */
     win_key(a, '2', KUI_MOD_CTRL);
     CHECK_EQ(app.page, PAGE_PERFORMANCE);
@@ -2343,8 +2502,93 @@ static void test_window(void)
     app.message[0] = '\0';
     win_key(a, KUI_KEY_INSERT, 0);
     CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+    /* audit 17 H1: a startup app runs at every login with the person's
+     * rights, so only the person adds, removes or switches one. An agent
+     * may fill in the box (for the person to read), never press Add or
+     * submit it; a forged message is refused in update too. */
+    for (uint32_t g = 0; g < 64; g++) {
+        struct gfx_rect rect;
+        if (kui_rect_of(ui, kui_child_id(app_root_id(), kui_key_n("dialog", g)), &rect))
+            generation = g;
+    }
+    field = layer_item("dialog", generation, "command", -1);
+    kui_id add_button = kui_child_id(layer_item("dialog", generation, "buttons", -1),
+                                     kui_key("first"));
+    CHECK_EQ(kui_act_text(ui, field, "notepad", 7, KUI_SOURCE_AGENT, 7), 0);
+    win_step(a);
+    CHECK_STR(dialog_command(), "notepad");
+    CHECK_EQ(win_act(a, add_button, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+    CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+    {
+        struct kui_msg forged = { .size = sizeof forged, .msg = MSG_DLG_FIELD,
+                                  .value = KUI_EDIT_SUBMIT, .source = KUI_SOURCE_AGENT,
+                                  .agent = 7 };
+        CHECK(dialog_update(&forged));
+        CHECK_STR(dialog_problem(), "Only the person can add a startup app from here.");
+        forged.msg = MSG_DLG_OK;
+        forged.value = 0;
+        dialog_problem_clear();
+        CHECK(dialog_update(&forged));
+        CHECK_STR(dialog_problem(), "Only the person can add a startup app from here.");
+        CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+    }
+    /* the person's Enter adds (here: the scene has no file to save in) */
+    CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+    CHECK(strstr(dialog_problem(), "Can't add it") != NULL);
     win_key(a, KUI_KEY_ESCAPE, 0);
     CHECK_EQ(dialog_open_kind(), DIALOG_NONE);
+    {
+        static const char *const startup_path[] = { "tm", "body", "content", "page",
+                                                    "startup" };
+        kui_id page = view_id(startup_path, 5);
+        kui_id rows = kui_child_id(page, kui_key("rows"));
+        kui_id row0 = kui_child_id(rows, kui_key_n("app", 0));
+        kui_id sw = kui_child_id(kui_child_id(kui_child_id(row0, kui_key("cells")),
+                                              kui_key("switch-cell")), kui_key("switch"));
+        struct gfx_rect rect;
+        CHECK(kui_rect_of(ui, sw, &rect) && rect.w > 0);
+        CHECK_EQ(win_act(a, sw, KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+        /* choosing a row is looking: allowed */
+        CHECK_EQ(kui_act_choose(ui, rows, KUI_WHAT_PRESS, 0, 0, KUI_SOURCE_AGENT, 7), 0);
+        win_step(a);
+        win_step(a);
+        CHECK_STR(app.startup_selected, "notepad");
+        kui_id toolbar = kui_child_id(page, kui_key("toolbar"));
+        app.message[0] = '\0';
+        CHECK_EQ(win_act(a, kui_child_id(toolbar, kui_key("remove")), KUI_ACT_PRESS,
+                         KUI_SOURCE_AGENT), -EACCES);
+        CHECK_EQ(win_act(a, kui_child_id(toolbar, kui_key("toggle")), KUI_ACT_PRESS,
+                         KUI_SOURCE_AGENT), -EACCES);
+        CHECK_STR(app.message, "");                  /* nothing was tried */
+        static const uint32_t forged_msgs[] = { MSG_ST_SWITCH_0, MSG_ST_REMOVE, MSG_ST_TOGGLE };
+        for (size_t k = 0; k < 3; k++) {
+            struct kui_msg forged = { .size = sizeof forged, .msg = forged_msgs[k],
+                                      .source = KUI_SOURCE_AGENT, .agent = 7 };
+            app.message[0] = '\0';
+            CHECK(startup_update(&forged));
+            CHECK(strncmp(app.message, "Only the person can change the startup apps", 43) == 0);
+        }
+        /* the Add menu (its button is off here: the scene has no file to
+         * save in, so the menu is opened as the button would): an agent
+         * may not pick an app from it */
+        app_open_menu(MENU_STARTUP_ADD, 40, 40);
+        win_redraw(a);
+        CHECK_EQ(app.menu, MENU_STARTUP_ADD);
+        CHECK_EQ(win_act(a, layer_item("menu", app.menu_generation, "known", 2),
+                         KUI_ACT_PRESS, KUI_SOURCE_AGENT), -EACCES);
+        struct kui_msg forged = { .size = sizeof forged, .msg = MSG_ST_KNOWN, .value = 2,
+                                  .source = KUI_SOURCE_AGENT, .agent = 7 };
+        app.message[0] = '\0';
+        CHECK(menus_update(&forged));
+        CHECK(strncmp(app.message, "Only the person can change the startup apps", 43) == 0);
+        CHECK_EQ(app.menu, MENU_NONE);
+        /* the person's switch: tried (the scene can't save, and says so) */
+        app.message[0] = '\0';
+        CHECK_EQ(win_act(a, sw, KUI_ACT_PRESS, KUI_SOURCE_PERSON), 0);
+        CHECK(strstr(app.message, "could not be changed") != NULL);
+    }
 
     /* Settings: the Slow radio */
     win_key(a, '5', KUI_MOD_CTRL);
@@ -2436,6 +2680,7 @@ int selftest_run(void)
     test_bands();
     test_memory_composition();
     test_formatting();
+    test_accounts_merge();
     test_groups();
     test_kernel_threads();
     test_services();

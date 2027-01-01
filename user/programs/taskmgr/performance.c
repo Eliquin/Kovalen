@@ -67,6 +67,24 @@
 
 /* ------------------------------------------------------- the card list -- */
 
+/* An adapter's title as Windows gives it (audit 17 L3): "Wi-Fi" for a
+ * wireless one (NET_ADAPTER_WIRELESS), "Ethernet" for the rest; the
+ * second of a kind "Ethernet 2", and so on. */
+void adapter_title(uint32_t index, char *out, size_t size)
+{
+    const struct monitor *m = &app.monitor;
+    bool wireless = (m->adapters[index].info.flags & NET_ADAPTER_WIRELESS) != 0;
+    uint32_t same = 1;                  /* its place among its kind */
+    for (uint32_t i = 0; i < index; i++)
+        if (((m->adapters[i].info.flags & NET_ADAPTER_WIRELESS) != 0) == wireless)
+            same++;
+    const char *kind = wireless ? "Wi-Fi" : "Ethernet";
+    if (same == 1)
+        strlcpy(out, kind, size);
+    else
+        snprintf(out, size, "%s %u", kind, same);
+}
+
 static void item_name(const struct perf_item *it, char *out, size_t size)
 {
     const struct monitor *m = &app.monitor;
@@ -75,10 +93,8 @@ static void item_name(const struct perf_item *it, char *out, size_t size)
     case PERF_MEMORY: strlcpy(out, "Memory", size); break;
     case PERF_DISK:   snprintf(out, size, "Disk %u", it->index); break;
     case PERF_NET:
-        if (it->index == 0 && m->adapter_count > 0)
-            strlcpy(out, "Ethernet", size);     /* as Windows names the first */
-        else if (it->index < m->adapter_count)
-            snprintf(out, size, "Ethernet %u", it->index);
+        if (it->index < m->adapter_count)
+            adapter_title(it->index, out, size);
         else
             strlcpy(out, "Network", size);
         break;
@@ -820,7 +836,8 @@ static void build_network(uint32_t index)
             FACT("Found but not supported:", "%s", m->net.unsupported_name[0]
                                                     ? m->net.unsupported_name : "an adapter");
         FACT("Why nothing shows:", "Kovalen drives Intel e1000/e1000e and Realtek");
-        FACT("", "RTL8168 network cards; none is in this machine.");
+        FACT("", "RTL8168 network cards and Intel Wi-Fi (iwlwifi);");
+        FACT("", "none is in this machine.");
         if (m->net_error != 0)
             FACT("Network status:", "unavailable (%s)", error_name(-m->net_error));
         return;
@@ -829,7 +846,7 @@ static void build_network(uint32_t index)
     const struct net_adapter_info *in = &n->info;
     bool link = (in->flags & NET_ADAPTER_LINK_UP) != 0;
     bool gbps = in->speed_mbps >= 1000 && in->speed_mbps % 1000 == 0;
-    snprintf(view.title, sizeof view.title, "Ethernet");
+    adapter_title(index, view.title, sizeof view.title);
     strlcpy(view.subtitle, in->name[0] ? in->name : in->driver, sizeof view.subtitle);
     strlcpy(view.caption, "Throughput: receive and send", sizeof view.caption);
     view.scale = net_scale(n);

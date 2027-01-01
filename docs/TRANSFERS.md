@@ -711,9 +711,20 @@ rows in sight), with how many pass each filter (`TX_FILTER_ITEM`, K931:
 one item by its number instead, `from` being the item); transferk keeps a
 compact mirror of every job's files (size, parent, name, state, the Last
 mark) for it. `TX_FILE_ACT` is the person's Stop, Skip, Last and Undo;
-agents are refused (rule "agents may only look", until TR6). Every
-button in the window that changes something is `KUI_PERSON_ONLY`, and a
-refusal shows transferk's own words and rule. The window reads the job
+agents are refused (rule `TX_RULE_AGENT`). Every button in the window
+that changes something is `KUI_PERSON_ONLY`, refused again in the
+window's update for anything but the person, and a refusal shows
+transferk's own words and rule. A press names its file, not its row
+(audit 17 M2): a file's button carries the file's item number, a "for
+all" button its reason, and the window looks the file up again when it
+handles the press - refused with "press again" when the file is no
+longer in sight or no longer offers that button (the rows are read again
+every 250 ms while a job runs, and a refresh can come between the press
+and its handling). The job's buttons act only on the job the window last
+showed; Pause and Resume are separate messages, refused when the job is
+no longer in that state; Cancel's "Keep what is done" goes only to the
+job the question was about. The rows are keyed by item, so the keyboard
+and an agent's ids follow the file. The window reads the job
 list and the rows at most every 250 ms while a job runs and every 2 s
 otherwise, woken by transferk's progress on its port (`kui_watch`).
 
