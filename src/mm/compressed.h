@@ -20,8 +20,15 @@
  * past a quarter of RAM (-ENOSPC).
  *
  * HANDLES
- * A handle is (descriptor index << 6) | slot: 40 bits at most, so it fits
- * in a parked entry's address bits. 0 is never a handle; COMPRESSED_ZERO
+ * A handle is generation << 32 | descriptor index << 6 | slot: 51 bits at
+ * most, so it fits a parked entry's bits 12-62 (PTE_PARK_HANDLE_MASK,
+ * K1771). The generation (19 bits) is a descriptor's: bumped each time
+ * its pool page empties and the descriptor goes back for reuse, so a
+ * stale or damaged handle fails decode instead of naming another's slot.
+ * It never wraps: a descriptor freed at the top generation is retired -
+ * never reused, its index never handed out again (48 bytes of table per
+ * 2^19 reuses; compressed_stats.retired) - so no handle can decode again
+ * once its page's descriptor was freed. 0 is never a handle; COMPRESSED_ZERO
  * (index 0, slot 1: index 0 is never a descriptor) is the zero page. A
  * handle is checked against the descriptors alone: no frame is read for
  * one the pool doesn't own. The
@@ -48,7 +55,10 @@
 #include <stdint.h>
 
 #define COMPRESSED_ZERO       1ull          /* the all-zero page          */
-#define COMPRESSED_HANDLE_MAX ((1ull << 40) - 1)
+#define COMPRESSED_HANDLE_MAX ((1ull << 51) - 1)
+/* A handle's generation: bits 32-50 (HANDLES, above). */
+#define COMPRESSED_GEN_SHIFT  32
+#define COMPRESSED_GEN_MAX    ((1u << 19) - 1)
 
 /* Store one 4 KiB page. 0 and *handle; -E2BIG (it doesn't compress to half
  * a page), -ENOSPC (the pool is at its cap), -ENOMEM (no pool page). */
@@ -71,6 +81,7 @@ struct compressed_stats {
     uint64_t loaded_total;  /* loads since boot                            */
     uint64_t refused_total; /* pages that didn't compress (-E2BIG)         */
     uint64_t cap_pages;     /* the pool's cap                              */
+    uint64_t retired;       /* descriptors retired at the top generation   */
     bool     strict;
 };
 void compressed_get_stats(struct compressed_stats *stats);
@@ -106,5 +117,14 @@ void compressed_fresh_pages_for_tests(bool on);
  * `handle` with `byte` (lengths and data). Only on a page of the test's
  * own (compressed_fresh_pages_for_tests). */
 void compressed_scribble_pool_page_for_tests(uint64_t handle, uint8_t byte);
+/* Tests only (K1771): raise the generation of `handle`'s descriptor to
+ * `gen` (never lowered: that could make a stale handle valid again, so a
+ * lower `gen` is a kernel bug and panics); returns the handle that now
+ * names the same slot. Every handle with the old generation is stale. */
+uint64_t compressed_set_generation_for_tests(uint64_t handle, uint32_t gen);
+/* Tests only (K1771): while nonzero, a descriptor taken for a new pool
+ * page gets at least this generation (so handles with high generation
+ * bits go through the real compress and fault paths). 0: off. */
+void compressed_generation_floor_for_tests(uint32_t gen);
 
 #endif

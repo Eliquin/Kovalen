@@ -62,22 +62,27 @@ struct pool_desc {
     uint16_t         size;      /* bytes per slot (length included)     */
     uint8_t          slots;     /* slots in this page                   */
     uint8_t          used_count;
-    uint8_t          gen;       /* bumped each time it is freed         */
+    uint32_t         gen;       /* bumped each time it is freed; never
+                                   past COMPRESSED_GEN_MAX (K1771)      */
 };
 #define DESC_PER_PAGE   (PAGE_SIZE / sizeof(struct pool_desc))
 #define DIR_ENTRIES     (PAGE_SIZE / sizeof(struct pool_desc *))
 #define TOP_ENTRIES     1024
 /* Index 0 is never used: handle 0 and COMPRESSED_ZERO (1) are slots of it. */
 #define DESC_MAX        ((uint64_t)TOP_ENTRIES * DIR_ENTRIES * DESC_PER_PAGE)
-/* A handle: generation (8 bits) << 32 | index << 6 | slot. The
+/* A handle: generation (19 bits) << 32 | index << 6 | slot. The
  * generation makes a stale handle (freed, its descriptor reused) or a
  * damaged one fail decode instead of naming another's slot (review of
  * K877): reuse is LIFO and slots go lowest-first, so without it the same
- * handle came back bit for bit. */
-#define HANDLE_GEN_SHIFT 32
+ * handle came back bit for bit. It was 8 bits, so the 256th reuse of a
+ * descriptor made every stale handle of its first use valid again
+ * (outside review MM-01, K1771); now it is as wide as a parked entry
+ * allows and never wraps: a descriptor freed at COMPRESSED_GEN_MAX is
+ * retired (desc_put_locked). */
+#define HANDLE_GEN_SHIFT COMPRESSED_GEN_SHIFT
 _Static_assert(DESC_MAX <= (1ull << (HANDLE_GEN_SHIFT - 6)), "an index fits below the generation");
-_Static_assert((0xffull << HANDLE_GEN_SHIFT | ((1ull << HANDLE_GEN_SHIFT) - 1)) <= COMPRESSED_HANDLE_MAX,
-               "handles fit a parked entry");
+_Static_assert(((uint64_t)COMPRESSED_GEN_MAX << HANDLE_GEN_SHIFT | ((1ull << HANDLE_GEN_SHIFT) - 1)) ==
+               COMPRESSED_HANDLE_MAX, "every generation, index and slot fits a handle, exactly");
 
 static struct spinlock pool_lock = SPINLOCK_INIT("compressed pool");
 static struct list_node partial[MAX_SLOTS + 1];   /* by slots per page */
@@ -87,6 +92,10 @@ static bool lists_ready;
 static struct pool_desc **top[TOP_ENTRIES];
 static uint32_t desc_next = 1;          /* never handed out yet from here */
 static uint32_t desc_free;              /* 0: none freed to reuse */
+/* Descriptors retired at the top generation (K1771): never reused. */
+static uint64_t stat_retired;
+/* Tests: the least generation a descriptor taken for a new page gets. */
+static uint32_t gen_floor;
 /* Pages the descriptors and the table take (kept at the pool's high
  * point): counted with the pool, in its cap and in the promise. */
 static uint64_t stat_meta;
@@ -231,9 +240,18 @@ static void desc_put_locked(uint32_t i)
 {
     struct pool_desc *d = desc_at(i);
     __atomic_store_n(&d->frame, PHYS_NULL, __ATOMIC_RELEASE);
-    d->gen++;
     d->used = 0;
     d->used_count = 0;
+    /* K1771: a generation never wraps - wrapped, the handles of its first
+     * use would decode again. At the top, the descriptor is retired: its
+     * frame stays PHYS_NULL (every handle of it is refused) and it never
+     * goes on the free list, so its index is never handed out again. */
+    KASSERT(d->gen <= COMPRESSED_GEN_MAX);
+    if (d->gen == COMPRESSED_GEN_MAX) {
+        __atomic_add_fetch(&stat_retired, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&d->gen, d->gen + 1, __ATOMIC_RELAXED);
     d->next_free = desc_free;
     desc_free = i;
 }
@@ -262,6 +280,9 @@ static int place_locked(unsigned n, const void *data, size_t len, uint64_t *hand
             return -ENOMEM;
         }
         d = desc_at(i);
+        uint32_t floor = __atomic_load_n(&gen_floor, __ATOMIC_RELAXED);
+        if (floor > d->gen)                 /* tests only: raised, never lowered */
+            __atomic_store_n(&d->gen, floor, __ATOMIC_RELAXED);
         list_node_init(&d->node);
         d->index = i;
         d->used = 0;
@@ -344,7 +365,8 @@ static struct pool_desc *decode(uint64_t handle, unsigned *slot_out)
     /* Its generation, slot and used bit; and the slot inside the page
      * whatever the descriptor says (it can't, but a bad handle read
      * without the lock must not reach past the frame). */
-    if (d->gen != (uint8_t)(handle >> HANDLE_GEN_SHIFT) || slot >= d->slots ||
+    if (__atomic_load_n(&d->gen, __ATOMIC_RELAXED) != (uint32_t)(handle >> HANDLE_GEN_SHIFT) ||
+        slot >= d->slots ||
         (size_t)(slot + 1) * d->size > PAGE_SIZE ||
         !(__atomic_load_n(&d->used, __ATOMIC_RELAXED) & (1ull << slot)))
         return NULL;
@@ -480,6 +502,7 @@ void compressed_get_stats(struct compressed_stats *st)
     st->loaded_total = __atomic_load_n(&stat_loaded, __ATOMIC_RELAXED);
     st->refused_total = __atomic_load_n(&stat_refused, __ATOMIC_RELAXED);
     st->cap_pages = cap_pages();
+    st->retired = __atomic_load_n(&stat_retired, __ATOMIC_RELAXED);
     st->strict = compressed_strict();
 }
 
@@ -498,6 +521,25 @@ const uint8_t *compressed_slot_for_tests(uint64_t handle, size_t *bytes)
     const uint8_t *s = slot_at(d, slot);
     spin_unlock_irqrestore(&pool_lock, flags);
     return s;
+}
+
+uint64_t compressed_set_generation_for_tests(uint64_t handle, uint32_t gen)
+{
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    unsigned slot;
+    struct pool_desc *d = decode(handle, &slot);
+    KASSERT(d != NULL);
+    KASSERT(gen >= d->gen && gen <= COMPRESSED_GEN_MAX);
+    __atomic_store_n(&d->gen, gen, __ATOMIC_RELAXED);
+    uint64_t now = (uint64_t)gen << HANDLE_GEN_SHIFT | ((uint64_t)d->index << 6) | slot;
+    spin_unlock_irqrestore(&pool_lock, flags);
+    return now;
+}
+
+void compressed_generation_floor_for_tests(uint32_t gen)
+{
+    KASSERT(gen <= COMPRESSED_GEN_MAX);
+    __atomic_store_n(&gen_floor, gen, __ATOMIC_RELAXED);
 }
 
 void compressed_fresh_pages_for_tests(bool on)

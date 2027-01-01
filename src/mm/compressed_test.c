@@ -856,3 +856,272 @@ KTEST(a_stale_compressed_handle_never_names_the_next_owners_page)
     KCHECK_EQ(owner, 0);
 }
 
+
+/* --- generations never wrap (outside review MM-01, K1771) ---------------- */
+
+#define HANDLE_INDEX(h) (((h) & 0xffffffffull) >> 6)
+#define HANDLE_GEN(h)   ((uint32_t)((h) >> COMPRESSED_GEN_SHIFT))
+
+/* The generation was 8 bits: the 256th reuse of a descriptor gave back
+ * the handle of its first use bit for bit, and that stale handle decoded
+ * again. One page stored and freed over and over (its own pool page, so
+ * the descriptor goes back each time and LIFO reuse takes it again): the
+ * first handle of a descriptor never comes back and stays refused. Should
+ * the descriptor be taken by another store meanwhile, or retire at the
+ * top (an earlier test raised it), the count starts again on the
+ * descriptor now in use. */
+KTEST(a_compressed_handle_never_decodes_again_after_256_reuses)
+{
+    phys_addr_t fa, fo;
+    uint8_t *a = test_page(&fa), *out = test_page(&fo);
+    KCHECK(a != NULL && out != NULL);
+    enum { WANT = 300, TRIES = 4000 };
+    uint64_t first = 0, repeats = 0, reuses = 0, stale_loads = 0;
+    int failed = 0;
+    if (a != NULL && out != NULL) {
+        text_page(a, 41);
+        compressed_fresh_pages_for_tests(true);
+        for (int t = 0; t < TRIES && reuses < WANT; t++) {
+            uint64_t h = 0;
+            if (compressed_store(a, &h) != 0) {
+                failed++;
+                break;
+            }
+            if (first == 0 || HANDLE_INDEX(h) != HANDLE_INDEX(first)) {
+                first = h;              /* a descriptor to follow */
+                reuses = 0;
+            } else {
+                reuses++;
+                repeats += h == first;
+                /* The live page's descriptor and slot, another
+                 * generation: the first handle must not load it. */
+                stale_loads += compressed_load(first, out) != -EIO;
+            }
+            compressed_free(h);
+        }
+        compressed_fresh_pages_for_tests(false);
+    }
+    if (a != NULL)
+        pmm_free_page(fa);
+    if (out != NULL)
+        pmm_free_page(fo);
+    KCHECK_EQ(failed, 0);
+    KCHECK_EQ(reuses, WANT);            /* one descriptor, 300 times again */
+    KCHECK_EQ(repeats, 0);
+    KCHECK_EQ(stale_loads, 0);
+}
+
+/* A descriptor freed at the top generation is retired: its index is never
+ * handed out again and none of its handles decodes. */
+KTEST(a_compressed_descriptor_at_its_top_generation_is_retired)
+{
+    phys_addr_t fa, fo;
+    uint8_t *a = test_page(&fa), *out = test_page(&fo);
+    KCHECK(a != NULL && out != NULL);
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    uint64_t h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+    int s0 = -1, s2 = -1, s3 = -1, reused_index = 0, later_failed = 0;
+    int l0 = 0, l1 = 0, l2 = 0, l3 = -1;
+    if (a != NULL && out != NULL) {
+        text_page(a, 43);
+        compressed_fresh_pages_for_tests(true);
+        s0 = compressed_store(a, &h0);
+        if (s0 == 0) {
+            /* One below the top: its free bumps it to the top. */
+            h1 = compressed_set_generation_for_tests(h0, COMPRESSED_GEN_MAX - 1);
+            compressed_free(h1);
+            s2 = compressed_store(a, &h2);  /* LIFO: the same descriptor */
+            if (s2 == 0)
+                compressed_free(h2);        /* at the top: retired */
+            s3 = compressed_store(a, &h3);
+            if (s3 == 0) {
+                /* Every old handle is refused, the new one loads. */
+                l0 = compressed_load(h0, out);
+                l1 = compressed_load(h1, out);
+                l2 = compressed_load(h2, out);
+                l3 = compressed_load(h3, out);
+                compressed_free(h3);
+            }
+            /* The retired index never comes back. */
+            for (int i = 0; i < 16; i++) {
+                uint64_t h;
+                if (compressed_store(a, &h) != 0) {
+                    later_failed++;
+                    continue;
+                }
+                reused_index += HANDLE_INDEX(h) == HANDLE_INDEX(h0);
+                compressed_free(h);
+            }
+        }
+        compressed_fresh_pages_for_tests(false);
+    }
+    compressed_get_stats(&after);
+    if (a != NULL)
+        pmm_free_page(fa);
+    if (out != NULL)
+        pmm_free_page(fo);
+    KCHECK_EQ(s0, 0);
+    KCHECK_EQ(HANDLE_GEN(h1), COMPRESSED_GEN_MAX - 1);
+    KCHECK_EQ(HANDLE_INDEX(h1), HANDLE_INDEX(h0));
+    KCHECK_EQ(s2, 0);
+    KCHECK_EQ(HANDLE_INDEX(h2), HANDLE_INDEX(h0));
+    KCHECK_EQ(HANDLE_GEN(h2), COMPRESSED_GEN_MAX);
+    KCHECK(h2 <= COMPRESSED_HANDLE_MAX);
+    KCHECK_EQ(s3, 0);
+    KCHECK(HANDLE_INDEX(h3) != HANDLE_INDEX(h0));
+    KCHECK_EQ(l0, -EIO);
+    KCHECK_EQ(l1, -EIO);
+    KCHECK_EQ(l2, -EIO);
+    KCHECK_EQ(l3, 0);
+    KCHECK_EQ(later_failed, 0);
+    KCHECK_EQ(reused_index, 0);
+    KCHECK(after.retired >= before.retired + 1);
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
+
+/* Park the page mapped at `va` (frame `f`) with a handle of generation
+ * `gen`: the frame is freed and the entry holds the handle. 0 and
+ * *handle, or -1 (the page is left mapped, or nothing was changed). */
+static int park_with_generation(struct address_space *space, uintptr_t va, phys_addr_t f,
+                                uint32_t gen, uint64_t *handle)
+{
+    struct vmm_parked_page list[1];
+    struct vmm_unmap_batch batch = { 0 };
+    uintptr_t next = 0;
+    int64_t parked = vmm_park_scan(space, va, 1, true, &batch, list, 1, &next);
+    vmm_unmap_batch_flush(&batch);
+    if (parked != 1)
+        return -1;
+    uint64_t h = 0;
+    if (compressed_store(phys_to_virt(f), &h) != 0) {
+        vmm_park_restore(space, va, f, VMM_USER | VMM_WRITE, false);
+        return -1;
+    }
+    h = compressed_set_generation_for_tests(h, gen);
+    if (vmm_park_finish(space, va, f, h) != 0) {
+        compressed_free(h);
+        return -1;
+    }
+    pmm_free_page(f);
+    *handle = h;
+    return 0;
+}
+
+/* A parked entry holds a handle whose generation reaches the entry's top
+ * bits (handle bit 50 is PTE bit 62): read back exactly, brought back by
+ * the fault-side step, freed by an unmap and by the space's teardown (a
+ * wrongly decoded handle panics compressed_free). */
+KTEST(a_parked_entry_keeps_a_handle_with_high_generation_bits)
+{
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    const uint32_t high = COMPRESSED_GEN_MAX - 8;
+    const unsigned flags = VMM_USER | VMM_WRITE;
+    static uint8_t copy[PAGE_SIZE];
+    struct address_space *space = vmm_space_create();
+    phys_addr_t f0 = PHYS_NULL, fresh = PHYS_NULL, f2 = PHYS_NULL;
+    uint8_t *p0 = test_page(&f0), *back = test_page(&fresh), *p2 = test_page(&f2);
+    uint64_t h0 = 0, v0 = 0, h1 = 0, h2 = 0, v2 = 0;
+    int parked0 = -1, unparked = -1, parked1 = -1, parked2 = -1;
+    enum vmm_park_state st0 = VMM_NOT_PARKED, st2 = VMM_NOT_PARKED;
+    bool intact = false;
+    size_t frames = 0, freed_handles = 0;
+    if (space != NULL && p0 != NULL && back != NULL && p2 != NULL) {
+        text_page(p0, 47);
+        text_page(p2, 48);
+        memcpy(copy, p0, PAGE_SIZE);
+        /* 1: parked, read back, brought back into `fresh`. */
+        if (vmm_map_page(space, PARK_VA, f0, flags) == 0) {
+            parked0 = park_with_generation(space, PARK_VA, f0, high, &h0);
+            if (parked0 == 0)
+                f0 = PHYS_NULL;         /* freed by the park */
+            else
+                vmm_unmap_page(space, PARK_VA, NULL);   /* f0 freed below */
+        }
+        if (parked0 == 0) {
+            st0 = vmm_park_state(space, PARK_VA, &v0);
+            unparked = vmm_unpark_compressed(space, PARK_VA, h0, fresh, flags, compressed_load);
+            if (unparked == 0) {
+                compressed_free(h0);
+                intact = memcmp(back, copy, PAGE_SIZE) == 0;
+                /* 2: parked again (`fresh` is mapped there now), freed by
+                 * an unmap. */
+                parked1 = park_with_generation(space, PARK_VA, fresh, high + 1, &h1);
+                fresh = PHYS_NULL;      /* freed by the park, or (mapped) by the unmap */
+                vmm_unmap_range_counted(space, PARK_VA, 1, count_frame, &frames,
+                                        &freed_handles);
+            }
+        }
+        /* 3: parked with the top generation, freed by the teardown. */
+        if (vmm_map_page(space, PARK_VA + PAGE_SIZE, f2, flags) == 0) {
+            parked2 = park_with_generation(space, PARK_VA + PAGE_SIZE, f2,
+                                           COMPRESSED_GEN_MAX, &h2);
+            if (parked2 == 0)
+                st2 = vmm_park_state(space, PARK_VA + PAGE_SIZE, &v2);
+            f2 = PHYS_NULL;             /* freed by the park or the teardown */
+        }
+    }
+    if (space != NULL)
+        vmm_space_destroy(space);
+    if (f0 != PHYS_NULL && p0 != NULL)
+        pmm_free_page(f0);
+    if (fresh != PHYS_NULL && back != NULL && unparked != 0)
+        pmm_free_page(fresh);
+    if (f2 != PHYS_NULL && p2 != NULL)
+        pmm_free_page(f2);
+    compressed_get_stats(&after);
+    KCHECK(space != NULL);
+    KCHECK_EQ(parked0, 0);
+    KCHECK_EQ(HANDLE_GEN(h0), high);
+    KCHECK(h0 >> 50);                   /* the top handle bit: PTE bit 62 */
+    KCHECK_EQ(st0, VMM_PARKED_COMPRESSED);
+    KCHECK_EQ(v0, h0);
+    KCHECK_EQ(unparked, 0);
+    KCHECK(intact);
+    KCHECK_EQ(parked1, 0);
+    KCHECK_EQ(frames, 0);
+    KCHECK_EQ(freed_handles, 1);
+    KCHECK_EQ(parked2, 0);
+    KCHECK_EQ(st2, VMM_PARKED_COMPRESSED);
+    KCHECK_EQ(v2, h2);
+    KCHECK_EQ(h2 >> COMPRESSED_GEN_SHIFT, COMPRESSED_GEN_MAX);
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}
+
+/* A real program compressed while new pool pages start at a high
+ * generation: its parked entries hold handles with the top bits set, and
+ * it finds every page as it left it through the fault path. */
+KTEST(a_program_compressed_with_high_generation_handles_keeps_its_memory)
+{
+    struct compressed_stats before, after;
+    compressed_get_stats(&before);
+    const uint32_t floor = COMPRESSED_GEN_MAX - 64;
+    struct cold_run run = { 0 };
+    cold_start(&run, "64");
+    size_t compressed = 0, high = 0;
+    if (run.ready) {
+        compressed_generation_floor_for_tests(floor);
+        process_compress_cold(run.p, SIZE_MAX, false);
+        thread_sleep_ms(PROCESS_COLD_MS + 50);
+        process_compress_cold(run.p, SIZE_MAX, false);
+        compressed_generation_floor_for_tests(0);
+        compressed = __atomic_load_n(&run.p->compressed_pages, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 64; i++) {
+            uint64_t h;
+            if (vmm_park_state(run.p->space, run.buffer + i * PAGE_SIZE, &h) ==
+                    VMM_PARKED_COMPRESSED && h != COMPRESSED_ZERO)
+                high += HANDLE_GEN(h) >= floor;
+        }
+    }
+    int code = cold_finish(&run);
+    compressed_get_stats(&after);
+    KCHECK(run.ready);
+    KCHECK(compressed > 0);
+    KCHECK(high > 0);
+    KCHECK_EQ(code, 0);                 /* every page came back intact */
+    KCHECK_EQ(after.pages, before.pages);
+    KCHECK_EQ(after.pool_pages, before.pool_pages);
+}

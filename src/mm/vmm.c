@@ -405,6 +405,13 @@ static void remove_created_tables(struct created_tables *created, uintptr_t va,
     created->count = 0;
 }
 
+/* The pool handle a compressed parked entry holds (K1771: bits 12-62,
+ * PTE_PARK_HANDLE_MASK; never PTE_ADDRESS_MASK, which has only 40). */
+static inline uint64_t parked_handle(uint64_t entry)
+{
+    return (entry & PTE_PARK_HANDLE_MASK) >> 12;
+}
+
 /*
  * Walk `depth` table levels down from the PML4 towards `va` and return a
  * pointer to the entry reached: depth 3 = the level-1 (4 KiB page) entry,
@@ -789,7 +796,7 @@ static int64_t unmap_range_core(struct address_space *space, uintptr_t va, size_
                 if (old & PTE_PARK_PENDING)
                     fill_info(&infos[found++], page, old);
                 else
-                    handles[handle_count++] = (old & PTE_ADDRESS_MASK) >> 12;
+                    handles[handle_count++] = parked_handle(old);
                 table_count += (size_t)unlink_empty_tables(owner, page, &tables[table_count]);
                 continue;
             }
@@ -998,9 +1005,15 @@ static uint64_t parked_pending(phys_addr_t frame)
     return (frame & PTE_ADDRESS_MASK) | PTE_PARKED | PTE_PARK_PENDING;
 }
 
+/* K1771: a handle is up to 51 bits (its generation is in the top ones),
+ * more than the 40 of the address field: a compressed entry holds it in
+ * bits 12-62 (PTE_PARK_HANDLE_MASK, arch/x86_64/paging.h). */
+_Static_assert(COMPRESSED_HANDLE_MAX == PTE_PARK_HANDLE_MASK >> 12,
+               "a compressed entry holds every handle, and only handles");
+
 static uint64_t parked_compressed(uint64_t handle)
 {
-    return ((handle << 12) & PTE_ADDRESS_MASK) | PTE_PARKED;
+    return ((handle << 12) & PTE_PARK_HANDLE_MASK) | PTE_PARKED;
 }
 
 static void batch_note(struct address_space *space, struct vmm_unmap_batch *batch)
@@ -1126,7 +1139,7 @@ enum vmm_park_state vmm_park_state(struct address_space *space, uintptr_t va, ui
             *value = entry & PTE_ADDRESS_MASK;
         } else {
             state = VMM_PARKED_COMPRESSED;
-            *value = (entry & PTE_ADDRESS_MASK) >> 12;
+            *value = parked_handle(entry);
         }
     }
     return state;
@@ -1383,7 +1396,7 @@ static void free_page_table(uint64_t *pt)
             if (entry & PTE_PARK_PENDING)
                 pmm_free_page(entry & PTE_ADDRESS_MASK);
             else
-                compressed_free((entry & PTE_ADDRESS_MASK) >> 12);
+                compressed_free(parked_handle(entry));
         }
     }
 }
