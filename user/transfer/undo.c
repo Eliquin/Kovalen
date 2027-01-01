@@ -345,6 +345,16 @@ static int build_items(const struct tj_job *done, const struct tu_plan *p, const
             err = tj_add_source(out, path);
         new_top[s] = k;
     }
+    /* A move back goes to the volume the items came from (K1456): its
+     * folder may have to be made again, and never on another disk. All
+     * members came from one folder, so one recorded volume says it. */
+    for (uint32_t k = 0; err == 0 && p->kind == TU_MOVE_BACK && k < job->count; k++) {
+        uint32_t s = p->members[job->first + k];
+        if (done->source_volumes[s][0] != '\0') {
+            err = tj_set_volume(out, TJ_NONE, done->source_volumes[s]);
+            break;
+        }
+    }
     /* A move back: each top goes back under its old name. */
     for (uint32_t k = 0; err == 0 && p->kind == TU_MOVE_BACK && k < job->count; k++) {
         uint32_t s = p->members[job->first + k];

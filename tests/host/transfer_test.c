@@ -812,6 +812,42 @@ static void test_sum_parse(void)
 #undef REFUSED
 }
 
+/* K1455: a failed job's end, with its error, is recorded, written whole
+ * and read back; a bad error or a second end is refused. */
+static void test_failed_end(void)
+{
+    struct tj_job j, back;
+    bool truncated;
+    uint32_t bad;
+    CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 9, "/dst", true) == 0);
+    CHECK(tj_add_source(&j, "/src/a") == 0);
+    CHECK(tj_set_failed(&j, 0) == -EINVAL && tj_set_failed(&j, 5000) == -EINVAL);
+    CHECK(tj_set_failed(&j, EIO) == 0 && j.ended == TJ_END_FAILED && j.end_error == EIO);
+    CHECK(tj_set_failed(&j, EIO) == -EINVAL && tj_set_end(&j, TJ_END_FINISHED) == -EINVAL);
+    CHECK(memmem(j.out.data, j.out.size, "end 3 5\n", 8) != NULL);
+    CHECK(replay_copy(j.out.data, j.out.size, &back, &truncated, &bad) == 0);
+    CHECK(back.ended == TJ_END_FAILED && back.end_error == EIO);
+    tj_free(&back);
+    CHECK(tj_write_all(&j) == 0 && memmem(j.out.data, j.out.size, "end 3 5\n", 8) != NULL);
+    tj_free(&j);
+    /* `end 3` needs its error; `end 1 5` takes none. */
+    static const char *const wrong[] = { "end 3\n", "end 1 5\n", "end 3 0\n", "end 4 5\n" };
+    for (size_t i = 0; i < sizeof wrong / sizeof wrong[0]; i++) {
+        CHECK(tj_init(&j, TJ_COPY, TJ_ASK, 0, 9, "/dst", true) == 0);
+        CHECK(tj_add_source(&j, "/src/a") == 0);
+        size_t n = j.out.size, add = strlen(wrong[i]);
+        char *buf = malloc(n + add);
+        memcpy(buf, j.out.data, n);
+        memcpy(buf + n, wrong[i], add);
+        int r = replay_copy(buf, n + add, &back, &truncated, &bad);
+        CHECK(r != 0 || back.ended == 0);
+        if (r == 0)
+            tj_free(&back);
+        free(buf);
+        tj_free(&j);
+    }
+}
+
 int main(void)
 {
     test_sum_lines();
@@ -824,6 +860,7 @@ int main(void)
     test_big();
     test_moved();
     test_sums_and_undo();
+    test_failed_end();
     if (failures != 0) {
         printf("transfer engine (journal, rules): %d of %d checks FAILED\n", failures, checks);
         return 1;

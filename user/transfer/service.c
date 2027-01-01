@@ -1141,7 +1141,9 @@ static void resume_when_back(struct ts_service *s)
             else
                 copy_text(at, sizeof at, j->dest);
             back = j->op == TJ_DELETE ||
-                   place_is_back(job->fs, at, j->dest_volume, (j->flags & TJ_RESTORE) != 0);
+                   place_is_back(job->fs, at, j->dest_volume,
+                                 (j->flags & TJ_RESTORE) != 0 ||
+                                     ((j->flags & TJ_UNDO) && j->op == TJ_MOVE));  /* K1456 */
             for (uint32_t k = 0; back && k < j->source_count; k++) {
                 folder_of(j->sources[k], at, sizeof at);
                 back = place_is_back(job->fs, at, j->source_volumes[k], false);
@@ -1192,6 +1194,14 @@ static void reap(struct ts_service *s, struct ts_job *job)
             copy_text(job->text, sizeof job->text,
                       "It can't run: a folder can't go into itself, nor a move onto "
                       "itself.");
+            /* Its end recorded (K1455), or it would be queued again at
+             * the next start. A journal that can't be written leaves it
+             * to fail the same way then. */
+            if (job->job_live && job->job.ended == 0 && tj_set_failed(&job->job, EINVAL) == 0 &&
+                tj_write_all(&job->job) == 0)
+                job->fs->journal_replace(job->fs->ctx, job->job.out.data, job->job.out.size);
+            if (job->job_live)
+                tj_out_clear(&job->job);
             job_ended(s, job);
             return;
         }
@@ -3225,7 +3235,15 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
          * nothing to pause. */
         if (paused)
             s->os->mark_paused(s->os->ctx, id, false);
-        job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
+        job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED
+                   : job->job.ended == TJ_END_FAILED    ? TX_FAILED : TX_FINISHED;
+        if (job->state == TX_FAILED) {
+            /* K1455: a job that failed before the restart stays failed,
+             * with its error; it is not run again. */
+            job->pause_error = job->job.end_error;
+            copy_text(job->text, sizeof job->text,
+                      "The job stopped with an error before the last restart.");
+        }
         /* An agent's, ended or not, is no agent's after a restart: agent
          * numbers come again each boot (fresh review of TR6). */
         job->reloaded = job->job.who_agent != 0;

@@ -533,7 +533,12 @@ a crash of transferk or a power cut.
 of each source, partitions of one disk counted as one) run one at a time,
 in the order they came. Jobs on different disks run side by side. A job
 is QUEUED, RUNNING, PAUSED, WAITING (only files that wait for the person
-are left), or ended: FINISHED, CANCELLED, FAILED. Ended jobs stay listed
+are left), or ended: FINISHED, CANCELLED, FAILED. A failed job's end is in
+its journal too (`end 3 ERRNO`, K1455), so a restart lists it as failed
+and never runs it again. Memory running short is not a failure: the job
+pauses ("Out of memory", ENOMEM) and the person resumes it; a record lost
+to it in memory is made good on resume by writing the journal whole
+(safe saving), so the journal never has a hole. Ended jobs stay listed
 (their summary only) until forgotten; past 32, the oldest go, with their
 journals.
 
@@ -1107,8 +1112,12 @@ job from the ended job's journal, and the original is marked undone.
   is put back from the Trash after its replacement is deleted. Folders
   it made are removed once empty.
 - A move: every item goes back to where it came from, under its old
-  name, if it is unchanged and the old name is free; folders made again.
-  A file a move across disks copied but whose source it never deleted
+  name, if it is unchanged and the old name is free; folders made again,
+  the folder it came from too if it was deleted since (K1456: only the
+  person asks for an undo; the folders are made through the job's own
+  confined file access, and only on the volume the items came from - on
+  another, or with that disk gone, the undo waits, "a folder or disk of
+  this job isn't there"). A file a move across disks copied but whose source it never deleted
   (stopped or cancelled in between, or the source couldn't go) is still
   in the undo (K819): if its old place holds a file byte for byte what
   was copied (the job's sum), the copy is removed - checked as a copy's

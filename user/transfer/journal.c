@@ -599,6 +599,20 @@ int tj_set_end(struct tj_job *j, enum tj_end end)
     return 0;
 }
 
+int tj_set_failed(struct tj_job *j, int error)
+{
+    if (j->ended != 0 || error <= 0 || error > ERROR_MAX)
+        return -EINVAL;
+    j->ended = TJ_END_FAILED;
+    j->end_error = (int16_t)error;
+    struct line l = { .size = 0 };
+    put_word(&l, "end");
+    put_u64(&l, TJ_END_FAILED);
+    put_u64(&l, (uint64_t)error);
+    emit(j, &l);
+    return 0;
+}
+
 static void put_hex(struct line *l, const uint8_t *bytes, size_t n)
 {
     static const char digits[] = "0123456789abcdef";
@@ -1013,6 +1027,8 @@ int tj_write_all(struct tj_job *j)
         struct line l = { .size = 0 };
         put_word(&l, "end");
         put_u64(&l, j->ended);
+        if (j->ended == TJ_END_FAILED)
+            put_u64(&l, (uint64_t)j->end_error);
         emit(j, &l);
     }
     if (j->undone_by != 0) {
@@ -1241,6 +1257,9 @@ static int apply(struct tj_job *j, char *line, uint32_t number)
         return tj_set_left(j, (uint32_t)a, (enum tj_reason)b, (int)c);
     }
     if (strcmp(w[0], "end") == 0) {
+        if (n == 3 && read_u64(w[1], TJ_END_FAILED, &a) && a == TJ_END_FAILED &&
+            read_u64(w[2], ERROR_MAX, &b))
+            return tj_set_failed(j, (int)b);
         if (n != 2 || !read_u64(w[1], TJ_END_CANCELLED, &a))
             return -EINVAL;
         return tj_set_end(j, (enum tj_end)a);

@@ -285,6 +285,31 @@ static enum step journal_ok(struct te_engine *e, int err)
     return STEP_FAIL;
 }
 
+/* Records still in memory written, or - when one was lost to memory
+ * (j->out.failed) - the whole journal written again from the job by safe
+ * saving, so what is on disk never has a hole (K1455). STEP_ON, or a
+ * pause (memory still short, the disk full or gone). */
+static enum step journal_whole(struct te_engine *e)
+{
+    struct tj_job *j = e->job;
+    if (!j->out.failed)
+        return flush_or_pause(e, true);
+    int err = tj_write_all(j);
+    if (err == 0)
+        err = e->fs->journal_replace(e->fs->ctx, j->out.data, j->out.size);
+    if (err < 0) {
+        tj_out_clear(j);                /* written whole next time */
+        j->out.failed = true;
+        return pause_for(e, -err, err == -ENOMEM ? NULL
+                                  : "The job's record can't be written (its disk is full or "
+                                    "gone). The job goes on when it can be.");
+    }
+    tj_out_clear(j);
+    e->unsynced = 0;
+    e->last_sync_ms = now(e);
+    return STEP_ON;
+}
+
 /* ------------------------------------------------------------ volumes -- */
 
 /* Does the id end in a real serial number (after its last ':'): 8 hex
@@ -657,9 +682,14 @@ void te_close(struct te_engine *e)
 }
 
 /* Make `path` and every folder above it that is missing (a Restore's
- * destination). From the deepest folder there, one level at a time; one
- * made meanwhile by someone else is fine. 0, or the first error. */
-static int make_folders(const struct te_fs *fs, const char *path)
+ * destination, an undo's move back: K1456). From the deepest folder
+ * there, one level at a time; one made meanwhile by someone else is
+ * fine. With a recorded `volume`, the folder found must be on it:
+ * otherwise nothing is made and the answer is -ENODEV (the disk the
+ * folders were on is not there - never make them on another). 0, or the
+ * first error. Every mkdir goes through the job's own file access, so it
+ * stays inside the same confinement as the job's other writes. */
+static int make_folders(const struct te_fs *fs, const char *path, const char *volume)
 {
     char at[TJ_PATH_MAX];
     copy_text(at, sizeof at, path);
@@ -674,6 +704,19 @@ static int make_folders(const struct te_fs *fs, const char *path)
     if (strcmp(at, path) == 0) {
         fs->close(fs->ctx, base);
         return 0;                       /* there already                    */
+    }
+    if (volume != NULL && volume[0] != '\0') {
+        struct te_volume v;
+        err = fs->volume(fs->ctx, base, &v);
+        if (err == 0) {
+            v.id[TJ_VOLUME_MAX - 1] = '\0';
+            if (!te_volume_match(volume, v.id))
+                err = -ENODEV;
+        }
+        if (err < 0) {
+            fs->close(fs->ctx, base);
+            return err;
+        }
     }
     char rel[TJ_PATH_MAX];
     copy_text(rel, sizeof rel, path + (strcmp(at, "/") == 0 ? 1 : strlen(at) + 1));
@@ -772,9 +815,13 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
             e->move_to[i][0] = '\0';
     }
     /* A Restore goes back where the items came from, even if that
-     * folder has gone since: it is made again (docs/TRANSFERS.md 14). */
-    if (err == 0 && (job->flags & TJ_RESTORE))
-        err = make_folders(fs, job->dest);
+     * folder has gone since: it is made again (docs/TRANSFERS.md 14).
+     * So does an undo's move back (K1456): the person asked for the
+     * undo (agents can't: agent_may_send), and the folders are made on
+     * the volume the items came from or not at all. */
+    if (err == 0 && ((job->flags & TJ_RESTORE) ||
+                     ((job->flags & TJ_UNDO) && job->op == TJ_MOVE)))
+        err = make_folders(fs, job->dest, job->dest_volume);
     if (err == 0 && job->op != TJ_DELETE) {
         /* A check's `dest` is its list: the folder it is in is opened. */
         char at[TJ_PATH_MAX];
@@ -2539,18 +2586,47 @@ static void trash_notes_after(struct te_engine *e)
         e->fs->trash_tidy(e->fs->ctx);
 }
 
+static enum te_result end_result(const struct tj_job *j)
+{
+    return j->ended == TJ_END_FINISHED ? TE_FINISHED
+         : j->ended == TJ_END_CANCELLED ? TE_CANCELLED : TE_FAILED;
+}
+
 static enum te_result stopped(struct te_engine *e, enum step s)
 {
-    flush(e, true);
+    int flushed = flush(e, true);
     tell(e);
+    /* The job had ended and only its last records were short of a write
+     * (memory, a full disk): written now, it is the end it reached. */
+    if (e->job->ended != 0 && s != STEP_CANCEL && flushed == 0) {
+        e->error = 0;
+        e->pause_error = 0;
+        e->pause_text[0] = '\0';
+        return end_result(e->job);
+    }
     if (s == STEP_CANCEL) {
         trash_notes_after(e);
         tj_set_end(e->job, TJ_END_CANCELLED);
         flush(e, true);
         return TE_CANCELLED;
     }
-    if (s == STEP_FAIL)
+    if (s == STEP_FAIL && e->error == ENOMEM) {
+        /* Memory short is passing (K1455): a pause the person (or the
+         * next start) resumes, never a job ended for good. A record lost
+         * on the way (j->out.failed) is made good on resume, when the
+         * journal is written whole (journal_whole). */
+        e->error = 0;
+        s = pause_for(e, ENOMEM, NULL);
+    } else if (s == STEP_FAIL) {
+        /* The end, recorded (K1455): without it the job would come back
+         * at the next start as if it had never stopped. A journal that
+         * can't take it leaves the job to come back - never worse than
+         * before. */
+        int error = e->error > 0 && e->error <= 4095 ? e->error : EIO;
+        if (e->job->ended == 0 && tj_set_failed(e->job, error) == 0)
+            flush(e, true);
         return TE_FAILED;
+    }
     /* A pause asked for, met in the middle of a file (-EINTR): taken. */
     __atomic_store_n(&e->pause_request, 0, __ATOMIC_RELEASE);
     if (e->pause_text[0] == '\0')
@@ -2595,6 +2671,15 @@ enum te_result te_run(struct te_engine *e)
     e->pause_text[0] = '\0';
     e->error = 0;
     if (j->ended != 0) {
+        /* Its `end` written at last (a pause met the flush after the end
+         * was set): the result it ended with. Else an ended job stays
+         * ended. */
+        if (j->out.size > 0 || j->out.failed || e->unsynced > 0) {
+            enum step w = journal_whole(e);
+            if (w != STEP_ON)
+                return stopped(e, w);
+            return end_result(j);
+        }
         e->error = EINVAL;
         return TE_FAILED;
     }
@@ -2604,9 +2689,13 @@ enum te_result te_run(struct te_engine *e)
     enum step s = take_request(e);
     if (s != STEP_ON)
         return stopped(e, s);
+    /* A record lost to memory before a pause (K1455): the whole journal
+     * written again from the job, so nothing goes on past a hole. */
+    if (j->out.failed && (s = journal_whole(e)) != STEP_ON)
+        return stopped(e, s);
     if (ensure_retry(e) < 0) {
         e->error = ENOMEM;
-        return TE_FAILED;
+        return stopped(e, STEP_FAIL);
     }
     if (!j->walked) {
         s = walk(e);
@@ -2614,12 +2703,12 @@ enum te_result te_run(struct te_engine *e)
             return stopped(e, s);
         if (ensure_retry(e) < 0) {
             e->error = ENOMEM;
-            return TE_FAILED;
+            return stopped(e, STEP_FAIL);
         }
     }
     if (index_build(e) < 0) {
         e->error = ENOMEM;
-        return TE_FAILED;
+        return stopped(e, STEP_FAIL);
     }
     /* Everything still to copy must fit (section 10, pre-checks). */
     if (j->op != TJ_DELETE) {
