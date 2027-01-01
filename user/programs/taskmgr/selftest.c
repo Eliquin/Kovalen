@@ -1746,7 +1746,7 @@ static void test_json_string(void)
     CHECK_EQ(json_string(out, sizeof out, "plain", SIZE_MAX), 7);
     CHECK_STR(out, "\"plain\"");
     json_string(out, sizeof out, "a\"b\\c\n\x01\x7f", SIZE_MAX);
-    CHECK_STR(out, "\"a\\\"b\\\\c\\u000a\\u0001\\u007f\"");
+    CHECK_STR(out, "\"a\\\"b\\\\c\\n\\u0001\\u007f\"");
     json_string(out, sizeof out, "caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80", SIZE_MAX);
     CHECK_STR(out, "\"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\"");    /* UTF-8 kept */
     json_string(out, sizeof out, "\xFF", SIZE_MAX);

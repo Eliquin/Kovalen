@@ -611,6 +611,12 @@ laptop.
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
   (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network
+  - `--json` (K1785): `ps`, `df`, `disk list|show|jobs`, `log`, `sensors`,
+    `netstat`, `ifconfig` and `service [list]|status` (and most other
+    commands) print one JSON object for scripts and agents - a
+    `"version"`, snake_case keys with their units, `"errors"` and `"ok"`,
+    no half object ever, and never more than the text shows the same
+    caller. The convention and every schema: docs/JSON_OUTPUT.md
   - `help` lists them by category (console, files, programs, accounts,
     system, disks, network, devices, power, debug) with a header and a
     blank line between groups; `help network` shows one category, `help

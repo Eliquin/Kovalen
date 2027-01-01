@@ -15,7 +15,9 @@
  *                              "message":"there is no /x"}],
  *                   "ok":false}
  *                A new key may be added within a version; a key changes
- *                meaning or goes away only with a new version.
+ *                meaning or goes away only with a new version. The
+ *                convention and the schemas: docs/JSON_OUTPUT.md (K1785).
+ *                A wrong command line (exit 2) prints no JSON at all.
  *   --preview    (commands that change things) say what would be done,
  *                and do nothing
  *   --selftest   the command checks itself (exit 0 = passed)
@@ -38,11 +40,12 @@
 
 #include "kovalen.h"
 #include "lib/safe_name.h"   /* safe_format (review of K1430, L1) */
+#include "json_write.h"      /* the JSON writer (K1785) */
 
 #define COMMAND_JSON       (1u << 0)    /* takes --json                     */
 #define COMMAND_PREVIEW    (1u << 1)    /* takes --preview                  */
 
-#define COMMAND_JSON_DEPTH  8
+#define COMMAND_JSON_DEPTH  JSON_WRITE_DEPTH
 #define COMMAND_ERRORS_KEPT 16          /* in the JSON; the rest counted     */
 #define COMMAND_OUT_SIZE    4096
 
@@ -71,10 +74,11 @@ struct command {
     bool   out_failed;                  /* standard output went away         */
     int    out_error;                   /* ...with this error (not -EPIPE):
                                          * command_end fails (audit 16 M1)   */
-    /* The JSON writer. */
-    unsigned depth;
-    bool     comma[COMMAND_JSON_DEPTH];
-    char     closer[COMMAND_JSON_DEPTH];
+    bool   out_started;                 /* some of it has been written: a
+                                         * usage error can no longer take
+                                         * the JSON back (K1785)             */
+    /* The JSON writer (user/lib/json_write.c), into `out`. */
+    struct json_writer jw;
     /* Failures, kept for the JSON. */
     struct command_error *errors;       /* malloc'd, COMMAND_ERRORS_KEPT     */
     unsigned error_count;
@@ -92,7 +96,11 @@ int  command_begin(struct command *c, int *argc, char **argv);
 int  command_end(struct command *c);
 
 /* A word that is no option of this command, or a missing argument:
- * "ls: no option -q" and the usage. Returns COMMAND_USAGE_EXIT. */
+ * "ls: no option -q" and the usage. Returns COMMAND_USAGE_EXIT. With
+ * --json, standard output stays empty (the JSON opened by command_begin
+ * is dropped), so a wrong command line never leaves half an object
+ * (docs/JSON_OUTPUT.md); if output had already gone out, the object is
+ * closed whole, the usage error in its "errors" and "ok": false. */
 int  command_usage(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
 
 /* The command's options: true when `arg` is one of the single letters in
@@ -212,6 +220,9 @@ void command_process_refused(struct command *c, const struct process_entry *p, i
 
 /* Within the object or array open now. `key` is NULL inside an array. */
 void json_string(struct command *c, const char *key, const char *value);
+/* The first `length` bytes of `value` (a '\0' among them is escaped, not
+ * an end): a long line from a log is never cut to fit a buffer. */
+void json_string_n(struct command *c, const char *key, const char *value, size_t length);
 void json_int(struct command *c, const char *key, int64_t value);
 void json_uint(struct command *c, const char *key, uint64_t value);
 void json_bool(struct command *c, const char *key, bool value);
@@ -283,6 +294,6 @@ bool command_contains(const char *haystack, const char *needle);
 /* Is `text` one whole JSON value and nothing else (RFC 8259's grammar,
  * strictly: no raw control characters in strings, nesting to 64)? For
  * self-tests checking --json output (audit 16, M4). */
-bool command_json_whole(const char *text);
+bool command_json_whole(const char *text);     /* json_whole (json_write.h) */
 
 #endif
