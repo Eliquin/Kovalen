@@ -31,7 +31,9 @@ static int selftest(void)
                   "the table");
     const char *json[] = { "df", "--json" };
     COMMAND_CHECK(failures, command_run_capture(json, 2, out, sizeof out) == 0 &&
+                            command_json_whole(out) &&
                             command_contains(out, "\"path\":\"/\"") &&
+                            command_contains(out, "\"used_bytes\":") &&
                             command_contains(out, "\"free_bytes\":"),
                   "as JSON");
     const char *extra[] = { "df", "/tmp" };
@@ -67,6 +69,7 @@ int main(int argc, char **argv)
             if (c.json) {
                 json_object(&c, NULL);
                 json_string(&c, "path", m->path);
+                json_bool(&c, "bind", true);
                 json_string(&c, "shows", m->shows);
                 json_end_object(&c);
             } else {
@@ -80,8 +83,13 @@ int main(int argc, char **argv)
         if (c.json) {
             json_object(&c, NULL);
             json_string(&c, "path", m->path);
+            json_bool(&c, "bind", false);
             json_string(&c, "type", info.type);
             json_uint(&c, "total_bytes", info.total_bytes);
+            /* As the table's Used: never below 0 if free > total. */
+            json_uint(&c, "used_bytes", info.total_bytes - (info.free_bytes < info.total_bytes
+                                                                ? info.free_bytes
+                                                                : info.total_bytes));
             json_uint(&c, "free_bytes", info.free_bytes);
             json_string(&c, "device", m->device);
             json_string(&c, "label", info.label);

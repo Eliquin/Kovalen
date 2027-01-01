@@ -427,12 +427,8 @@ int files_json(int argc, char **argv)
             return command_end(&c);
         settings = settings_path;
     }
-    if (problem != NULL) {
-        int code = command_usage(&c, "%s", problem);
-        c.status = 1;                   /* the JSON says it failed too */
-        command_end(&c);
-        return code;
-    }
+    if (problem != NULL)
+        return command_usage(&c, "%s", problem);     /* exit 2, no JSON (K1790) */
     switch (view) {
     case FOLDER:
     case SEARCH:

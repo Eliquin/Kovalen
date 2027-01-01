@@ -282,7 +282,7 @@ CSHARP_IMAGE_PROGRAMS := $(TEST_IMAGE_PROGRAMS) $(CSHARP_PROGRAMS)
 # (the programs to try - hello, greet, crashme, spin, inputtest, gfxdemo -
 # stay). They are still listed in hashes.b2; the kernel looks up only the
 # files it was given, so an entry with no file costs nothing.
-TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest kuitest locktest runastest \
+TEST_ONLY_PROGRAMS := abiprobe agenttest audiotest mictest avxtest cliptest filetest fputest fuzz gfxtest ipcchild ipctest jsoncheck kuitest locktest runastest \
                       maptest malloctest nettest permtest pipetest sectest settingstest \
                       signaltest sockettest syscalltest termtest threadtest transfertest wmtest \
                       $(ABI_V1_PROGRAMS) $(ABI_V1_ERA_PROGRAMS) \
@@ -1206,6 +1206,21 @@ build/host/lib_test: tests/host/lib_test.c $(LIB_HOST_SOURCES) build/host/errno_
 lib-host-test: build/host/lib_test
 	@printf '==> host check: '; build/host/lib_test
 host-tests: lib-host-test
+
+# The /bin commands' JSON writer and strict reader (user/lib/json_write.c,
+# K1790, docs/JSON_OUTPUT.md) with the sanitizers: exact output, escapes,
+# integer edges, every misuse refused, the reader on good and bad input.
+build/host/json_write_test: tests/host/json_write_test.c user/lib/json_write.c \
+                            user/lib/json_text.c user/include/json_write.h \
+                            user/include/json_text.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user/include -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/json_write_test.c user/lib/json_write.c user/lib/json_text.c -o $@
+.PHONY: json-write-host-test
+json-write-host-test: build/host/json_write_test
+	@printf '==> host check: '; build/host/json_write_test
+host-tests: json-write-host-test
 
 # kosh's command-line parser (user/programs/kosh/parse.c; G8d) with the
 # sanitizers: every part of the syntax, each refusal and each limit.

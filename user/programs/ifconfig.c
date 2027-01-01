@@ -22,12 +22,33 @@
  *                     system's own programs) - root. Over it the app's
  *                     sends fail; it gets what it already asked for
  *
+ *   ifconfig --json   the adapter listing as one JSON object (K1790; the
+ *                     keys: docs/JSON_OUTPUT.md). Only the listing: the
+ *                     other words have their own forms (`net status` is
+ *                     name=value lines) and refuse --json
+ *
  * The addresses come from DHCP by themselves (src/net/). Everything comes
  * from one system call, SYS_NET (abi/net.h): NET_STATUS for the summary,
  * NET_INFO for each adapter, NET_REPORT, NET_CONN_LOG and NET_OFF, and
- * G7b's NET_GUARD_* and NET_APP_*.
+ * G7b's NET_GUARD_* and NET_APP_*. The JSON is built from the very same
+ * answers as the text, so it shows a caller nothing the text doesn't: a
+ * MAC the kernel hides from this account is null there too.
  */
-#include "kovalen.h"
+#include "command.h"
+
+static struct command c = {
+    .name = "ifconfig",
+    .usage = "ifconfig | net [status | log | off | on | guard | unblock ADDRESS|all | apps |\n"
+             "                cap APP SIZE|off]",
+    .about = "The network adapters: link, MAC and IPv4 addresses, counters. 'net' words:\n"
+             "  status   the network as name=value lines\n"
+             "  log      every program's connections (root: every account's)\n"
+             "  off, on  the network switch (root)\n"
+             "  guard    the firewall's scan and flood guard; unblock ADDRESS|all (root)\n"
+             "  apps     each app's network use; cap APP SIZE|off (root)\n"
+             "--json is for the adapter listing only.",
+    .options = COMMAND_JSON,
+};
 
 static void print_ipv4(const char *label, uint32_t a)
 {
@@ -483,8 +504,169 @@ static int set_cap(const char *app, const char *size)
     return 0;
 }
 
+/* ------------------------------------------------ --json (K1790) -- */
+
+/* A fixed-size text from the kernel, read only up to its size (a field
+ * that fills its buffer has no '\0'). */
+static void json_field(const char *key, const char *text, size_t size)
+{
+    json_string_n(&c, key, text, strnlen(text, size));
+}
+
+static void json_ipv4(const char *key, uint32_t a)
+{
+    char text[16];
+    ipv4_text(a, text, sizeof text);
+    json_string(&c, key, text);
+}
+
+static void json_adapter(const struct net_adapter_info *a)
+{
+    bool up = (a->flags & NET_ADAPTER_LINK_UP) != 0;
+    json_object(&c, NULL);
+    json_field("name", a->ifname, sizeof a->ifname);
+    json_field("description", a->name, sizeof a->name);
+    json_field("pci", a->location, sizeof a->location);
+    json_field("driver", a->driver, sizeof a->driver);
+    json_bool(&c, "link_up", up);
+    if (up) {
+        json_uint(&c, "speed_mbps", a->speed_mbps);
+        json_bool(&c, "full_duplex", (a->flags & NET_ADAPTER_FULL_DUPLEX) != 0);
+    } else {
+        json_null(&c, "speed_mbps");
+        json_null(&c, "full_duplex");
+    }
+    bool hidden = (a->flags & NET_ADAPTER_MAC_HIDDEN) != 0;
+    json_bool(&c, "mac_hidden", hidden);
+    if (hidden) {
+        json_null(&c, "mac");
+    } else {
+        char mac[18];
+        snprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x", a->mac[0], a->mac[1],
+                 a->mac[2], a->mac[3], a->mac[4], a->mac[5]);
+        json_string(&c, "mac", mac);
+    }
+    if (a->flags & NET_ADAPTER_IPV4) {
+        json_ipv4("ipv4", a->ipv4);
+        json_uint(&c, "prefix_length", (uint64_t)prefix(a->netmask));
+        if (a->gateway)
+            json_ipv4("gateway", a->gateway);
+        else
+            json_null(&c, "gateway");
+        if (a->dns)
+            json_ipv4("dns_server", a->dns);
+        else
+            json_null(&c, "dns_server");
+    } else {
+        json_null(&c, "ipv4");
+        json_null(&c, "prefix_length");
+        json_null(&c, "gateway");
+        json_null(&c, "dns_server");
+    }
+    bool dhcp = (a->flags & NET_ADAPTER_IPV4) && (a->flags & NET_ADAPTER_DHCP);
+    json_bool(&c, "dhcp", dhcp);
+    if (dhcp && a->lease_seconds)
+        json_uint(&c, "lease_seconds", a->lease_seconds);
+    else
+        json_null(&c, "lease_seconds");
+    json_uint(&c, "rx_packets", a->rx_packets);
+    json_uint(&c, "rx_bytes", a->rx_bytes);
+    json_uint(&c, "rx_dropped", a->rx_dropped);
+    json_uint(&c, "rx_errors", a->rx_errors);
+    json_uint(&c, "tx_packets", a->tx_packets);
+    json_uint(&c, "tx_bytes", a->tx_bytes);
+    json_uint(&c, "tx_dropped", a->tx_dropped);
+    json_bool(&c, "interrupts", (a->flags & NET_ADAPTER_INTERRUPTS) != 0);
+    json_uint(&c, "link_changes", a->link_changes);
+    json_end_object(&c);
+}
+
+static int json_listing(void)
+{
+    struct net_status status;
+    int err = net_status(&status);
+    if (err < 0) {
+        command_error(&c, err, "the kernel has no networking (%s)", error_name(-err));
+        return command_end(&c);
+    }
+    static const char *const states[] = { "no_adapter", "unplugged", "link_up", "online" };
+    json_string(&c, "state", status.state <= NET_STATE_ONLINE ? states[status.state]
+                                                              : "unknown");
+    struct net_report report;
+    if (net_report(&report) == 0)
+        json_bool(&c, "network_off", (report.flags & NET_REPORT_OFF) != 0);
+    else
+        json_null(&c, "network_off");           /* not known: never a guess */
+    struct net_adapter_info adapters[NET_ADAPTERS_MAX];
+    int count = net_info(adapters, NET_ADAPTERS_MAX);
+    json_array(&c, "adapters");
+    for (int i = 0; i < count && i < NET_ADAPTERS_MAX; i++)
+        json_adapter(&adapters[i]);
+    json_end_array(&c);
+    if (count < 0)
+        command_error(&c, count, "can't read the adapters: %s", error_name(-count));
+    struct net_dns_info dns;
+    if (net_dns(&dns) == 0) {
+        json_object(&c, "dns");
+        json_array(&c, "servers");
+        for (uint32_t i = 0; i < dns.count && i < NET_DNS_SERVERS_MAX; i++) {
+            char text[16];
+            ipv4_text(dns.servers[i], text, sizeof text);
+            json_string(&c, NULL, text);
+        }
+        json_end_array(&c);
+        json_field("domain", dns.domain, sizeof dns.domain);
+        json_end_object(&c);
+    } else {
+        json_null(&c, "dns");
+    }
+    json_uint(&c, "adapters_without_driver", status.unsupported);
+    if (status.unsupported > 0)
+        json_field("first_without_driver", status.unsupported_name,
+                   sizeof status.unsupported_name);
+    else
+        json_null(&c, "first_without_driver");
+    json_bool(&c, "wifi_without_driver",
+              status.unsupported > 0 && (status.flags & NET_STATUS_WIFI_PRESENT));
+    return command_end(&c);
+}
+
+static int selftest(void)
+{
+    int failures = 0;
+    static char out[16384];
+    const char *plain[] = { "ifconfig" };
+    COMMAND_CHECK(failures, command_run_capture(plain, 1, out, sizeof out) == 0 &&
+                            command_contains(out, "Network: "),
+                  "the listing");
+    const char *json[] = { "ifconfig", "--json" };
+    COMMAND_CHECK(failures, command_run_capture(json, 2, out, sizeof out) == 0 &&
+                            command_json_whole(out) &&
+                            command_contains(out, "{\"command\":\"ifconfig\",\"version\":1,") &&
+                            command_contains(out, "\"state\":\"") &&
+                            command_contains(out, "\"adapters\":[") &&
+                            command_contains(out, "\"ok\":true}"),
+                  "--json");
+    const char *words[] = { "ifconfig", "--json", "status" };
+    COMMAND_CHECK(failures, command_run_capture(words, 3, out, sizeof out) == 2 &&
+                            !command_contains(out, "{\"command\""),
+                  "--json on another word: exit 2 and no half object");
+    printf("ifconfig selftest: %s\n", failures == 0 ? "passed" : "FAILED");
+    return failures == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
+    int r = command_begin(&c, &argc, argv);
+    if (r != COMMAND_RUN)
+        return r;
+    if (c.selftest)
+        return selftest();
+    if (c.json) {
+        if (argc > 1)
+            return command_usage(&c, "--json is for the adapter listing only");
+        return json_listing();
+    }
     if (argc == 2 && strcmp(argv[1], "guard") == 0)
         return show_guard();
     if (argc == 3 && strcmp(argv[1], "unblock") == 0)

@@ -2158,7 +2158,9 @@ static void test_json_views(void)
           strstr(out, "\"volume\":{") != NULL && strstr(out, "\"path\"") == NULL,
           "the folder view: %d %s", code, out);
 
-    /* Wrong calls: refused, the JSON says so. */
+    /* Wrong calls: refused with exit 2 and the reason on standard error;
+     * standard output gets no JSON at all, never half an object (K1790,
+     * docs/JSON_OUTPUT.md). The capture holds both streams. */
     static const char *const wrong[][6] = {
         { "files", "--json", "--trash", "--recent" },
         { "files", "--json", "--search" },
@@ -2169,7 +2171,8 @@ static void test_json_views(void)
     static const size_t wrong_argc[] = { 4, 3, 4, 4, 3 };
     for (size_t i = 0; i < sizeof wrong_argc / sizeof wrong_argc[0]; i++) {
         code = command_run_capture(wrong[i], wrong_argc[i], out, sizeof out);
-        CHECK(code == 2 && strstr(out, "\"ok\":false") != NULL, "wrong call %lu refused: %d %s",
+        CHECK(code == 2 && strstr(out, "{\"command\"") == NULL && strstr(out, "Usage:") != NULL,
+              "wrong call %lu refused: %d %s",
               (unsigned long)i, code, out);
     }
 }

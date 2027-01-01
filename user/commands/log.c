@@ -40,18 +40,15 @@ static int selftest(void)
     return failures == 0 ? 0 : 1;
 }
 
-/* Each line of the text as a JSON string. */
+/* Each line of the text as a JSON string, whole (K1790: a line past
+ * 1023 bytes used to be cut here, though the text form printed it all). */
 static void json_lines(const char *text)
 {
     json_array(&c, "lines");
-    char line[1024];
     for (const char *p = text; *p != '\0';) {
         const char *end = strchr(p, '\n');
         size_t n = end != NULL ? (size_t)(end - p) : strlen(p);
-        size_t keep = n < sizeof line - 1 ? n : sizeof line - 1;
-        memcpy(line, p, keep);
-        line[keep] = '\0';
-        json_string(&c, NULL, line);
+        json_string_n(&c, NULL, p, n);
         p += n;
         if (*p == '\n')
             p++;

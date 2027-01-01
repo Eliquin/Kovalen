@@ -32,6 +32,7 @@
 #include "security/agents.h"
 #include "proc/accounts.h"
 #include "abi/agent.h"
+#include "proc/json_run_test.h"       /* K1790: service --json */
 #include "test/ktest.h"
 
 #define DIR       "/tmp/ktinitk"
@@ -1407,4 +1408,77 @@ KTEST(initk_left_alone_stops_looking_for_roots_list_once_it_is_read)
     KCHECK(listed0 && listed1);
     KCHECK(w1 - w0 <= 1);               /* was one a second: 5 */
     KCHECK_EQ(code, 0);
+}
+
+/*
+ * K1790: `service --json` and `service --json status NAME` with a real
+ * initk - one service ready, one that crashed until initk gave up - as
+ * root and as another account (anyone may look, as with the text). The
+ * output is one whole object with the keys of docs/JSON_OUTPUT.md, read
+ * by /bin/jsoncheck; the states and counts are initk's.
+ */
+KTEST(service_json_gives_initk_s_answers_whole)
+{
+    fresh_dir();
+    service("ktjfine", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    service("ktjcrash", "program = \"crashme\"\narguments = [\"null\"]\nrestart = \"always\"\n"
+                        "restart_limit = 2\nrestart_window = 60\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktjfine: starting -> ready", 5000);
+    bool failed = wait_seen("ktjcrash: ready -> failed", 10000) ||
+                  seen("ktjcrash: starting -> failed");
+    static const char *const list_keys[] = {
+        "command", "version", "services", "name", "state", "restarts", "at_boot", "critical",
+        "protected", "session", "network_service", "account_service", "left_out", "ready",
+        "failed", "total", "cut", "errors", "ok", NULL,
+    };
+    static const char *const status_keys[] = {
+        "command", "version", "service", "name", "description", "state", "since_ms", "why",
+        "pid", "user", "restarts", "last_exit_status", "last_exit", "should_run", "at_boot",
+        "at_boot_note", "errors", "ok", NULL,
+    };
+    const char *list[] = { "service", "--json" };
+    const char *status_fine[] = { "service", "--json", "status", "ktjfine" };
+    const char *status_crash[] = { "service", "--json", "status", "ktjcrash" };
+    const char *status_none[] = { "service", "--json", "status", "ktjnone" };
+    struct cred root = CRED_ROOT, user = CRED_USER;
+    struct json_run as_root, as_user, fine, crash, none;
+    json_run(&root, list, 2, &as_root);
+    json_run(&user, list, 2, &as_user);
+    json_run(&root, status_fine, 4, &fine);
+    json_run(&root, status_crash, 4, &crash);
+    json_run(&root, status_none, 4, &none);
+    int code = stop_initk(init, 20000);
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(failed);
+    KCHECK_EQ(as_root.code, 0);
+    KCHECK(as_root.out != NULL && json_run_check(as_root.out, list_keys) == 0);
+    KCHECK(as_root.out != NULL &&
+           strstr(as_root.out, "{\"name\":\"ktjfine\",\"state\":\"ready\"") != NULL &&
+           strstr(as_root.out, "{\"name\":\"ktjcrash\",\"state\":\"failed\"") != NULL &&
+           strstr(as_root.out, "\"failed\":1,") != NULL);
+    KCHECK_EQ(as_user.code, 0);                 /* anyone may look */
+    KCHECK(as_user.out != NULL && json_run_check(as_user.out, list_keys) == 0);
+    KCHECK_EQ(fine.code, 0);
+    KCHECK(fine.out != NULL && json_run_check(fine.out, status_keys) == 0);
+    KCHECK(fine.out != NULL && strstr(fine.out, "\"last_exit\":null") != NULL &&
+           strstr(fine.out, "\"should_run\":true") != NULL);
+    KCHECK_EQ(crash.code, 0);
+    KCHECK(crash.out != NULL && json_run_check(crash.out, status_keys) == 0);
+    KCHECK(crash.out != NULL && strstr(crash.out, "\"last_exit\":\"") != NULL &&
+           strstr(crash.out, "\"pid\":null") != NULL);
+    KCHECK_EQ(none.code, 1);                    /* no such service: said, whole */
+    KCHECK(none.out != NULL && strstr(none.out, "no service called ktjnone") != NULL &&
+           strstr(none.out, "\"ok\":false}\n") != NULL);
+    KCHECK_EQ(code, 0);
+    json_run_free(&as_root);
+    json_run_free(&as_user);
+    json_run_free(&fine);
+    json_run_free(&crash);
+    json_run_free(&none);
 }

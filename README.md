@@ -622,6 +622,12 @@ laptop.
     tools are programs of their own without a group yet (K1788). The
     rescue console's own `help` (the kernel shell) still lists its
     commands by category, marking root's `[root]`
+  - `--json` (K1790): `ps`, `df`, `disk list|show|jobs`, `log`, `sensors`,
+    `netstat`, `ifconfig` and `service [list]|status` (and most other
+    commands) print one JSON object for scripts and agents - a
+    `"version"`, snake_case keys with their units, `"errors"` and `"ok"`,
+    no half object ever, and never more than the text shows the same
+    caller. The convention and every schema: docs/JSON_OUTPUT.md
   - `eject` makes a USB drive safe to remove. The person logged in may
     `mount`, `umount` and `eject` their USB drives (root: any disk, and
     a directory of its choice), the same rule the kernel applies to the

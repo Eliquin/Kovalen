@@ -1,6 +1,8 @@
 # tools/fuzz/taskmgr/fuzz.mk - host-side fuzzing of the Task Manager's
 # JSON string writer (user/programs/taskmgr/json_string.c, `taskmgr
-# --json`: program and account names are outside data). Included by the
+# --json`: program and account names are outside data) and, through it,
+# the escaper of every /bin command's --json (user/lib/json_text.c) and
+# the strict JSON reader (user/lib/json_write.c). Included by the
 # GNUmakefile after the storage fuzzers, whose FUZZ_* settings and
 # tools/fuzz/driver.c it uses.
 #
@@ -14,12 +16,15 @@ FUZZ_TASKMGR_SRC := tools/fuzz/taskmgr
 
 $(FUZZ_DIR)/fuzz-taskmgr-json: $(FUZZ_TASKMGR_SRC)/fuzz_json_string.c \
                                user/programs/taskmgr/json_string.c \
-                               user/programs/taskmgr/json_string.h $(FUZZ_DIR)/obj/driver.o \
+                               user/programs/taskmgr/json_string.h \
+                               user/lib/json_text.c user/include/json_text.h \
+                               user/lib/json_write.c user/include/json_write.h $(FUZZ_DIR)/obj/driver.o \
                                $(FUZZ_TASKMGR_SRC)/fuzz.mk
 	@mkdir -p $(dir $@)
 	@echo "  CC   $@"
-	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -Iuser/programs/taskmgr \
+	@$(FUZZ_CC) $(FUZZ_BASE) $(FUZZ_COV) -Wextra -Werror -Iuser/programs/taskmgr -Iuser/include \
 	    $(FUZZ_TASKMGR_SRC)/fuzz_json_string.c user/programs/taskmgr/json_string.c \
+	    user/lib/json_text.c user/lib/json_write.c \
 	    $(FUZZ_DIR)/obj/driver.o -o $@
 
 $(FUZZ_DIR)/seeds-taskmgr/.done: $(FUZZ_TASKMGR_SRC)/make_seeds.py $(FUZZ_TASKMGR_SRC)/fuzz.mk

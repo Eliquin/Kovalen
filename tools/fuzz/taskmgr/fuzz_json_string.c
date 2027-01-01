@@ -8,6 +8,11 @@
  * is valid UTF-8. With room enough nothing is cut: decoding the output
  * gives the input back, each invalid byte as U+FFFD.
  *
+ * Since K1790 the pieces come from user/lib/json_text.c, the escaper
+ * every /bin command's --json uses, so this fuzzes that one too; and the
+ * strict reader json_whole (user/lib/json_write.c) must accept every
+ * output and survive the raw input as a document.
+ *
  * Input: the first byte picks the buffer size (3..258, or 0..2 to check
  * the refusal); the rest is the text, which may hold NULs (they end it).
  */
@@ -15,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "json_string.h"
+#include "json_write.h"             /* json_whole: the strict reader */
 
 #define MUST(c) do { if (!(c)) abort(); } while (0)
 
@@ -58,6 +64,13 @@ static void check(const char *o, size_t n, const unsigned char *text, size_t len
             if (e == '"' || e == '\\') {
                 if (whole)
                     MUST(at < length && text[at] == (unsigned char)e);
+                at++;
+                i += 2;
+                continue;
+            }
+            if (e == 'n' || e == 'r' || e == 't') {
+                if (whole)
+                    MUST(at < length && text[at] == (e == 'n' ? '\n' : e == 'r' ? '\r' : '\t'));
                 at++;
                 i += 2;
                 continue;
@@ -119,5 +132,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     check(big, m, text, text_length, true);
     /* A cut output is the start of the whole one, closed with a quote. */
     MUST(n <= m && memcmp(out, big, n - 1) == 0);
+    /* The strict reader the commands' self-tests and /bin/jsoncheck use
+     * (K1790) takes every string the writer makes, cut or whole, and is
+     * fed the raw input too: it must never read past the end or crash. */
+    MUST(json_whole(out) && json_whole(big));
+    static char raw[4096 + 1];
+    memcpy(raw, text, text_length);
+    raw[text_length] = '\0';
+    (void)json_whole(raw);
     return 0;
 }

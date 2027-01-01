@@ -20,9 +20,25 @@
  * look, only root may change a service or read its lines. Exit code 0 when done (also when
  * there was nothing to do: starting a running service), 1 when initk
  * refused or could not be asked, 2 for a command line that is wrong.
+ *
+ * `service --json` (list) and `service --json status NAME` give the same
+ * answers as one JSON object (K1790; the keys: docs/JSON_OUTPUT.md): the
+ * very fields the text shows, from the same questions to initk, so never
+ * more than initk lets this caller see. The forms that change a service,
+ * and `log`, refuse --json.
  */
-#include "kovalen.h"
+#include "command.h"
 #include "init_client.h"
+
+static struct command c = {
+    .name = "service",
+    .usage = "service [list] | status NAME | start|stop|restart NAME | enable|disable NAME | "
+             "log NAME | help",
+    .about = "The system services: every one's state (list), one in detail (status);\n"
+             "as root, start, stop, restart, enable or disable at boot, and read its\n"
+             "last lines (log). --json is for list and status.",
+    .options = COMMAND_JSON,
+};
 
 #define EXIT_OK      0
 #define EXIT_FAILED  1
@@ -291,6 +307,166 @@ static int show_log(const char *name)
     return EXIT_OK;
 }
 
+/* ------------------------------------------------ --json (K1790) -- */
+
+/* initk's words for a state or a boot setting, as one snake_case word. */
+static const char *state_key(uint8_t state)
+{
+    switch (state) {
+    case INIT_STATE_STOPPED:  return "stopped";
+    case INIT_STATE_STARTING: return "starting";
+    case INIT_STATE_READY:    return "ready";
+    case INIT_STATE_STOPPING: return "stopping";
+    case INIT_STATE_WAITING:  return "waiting_to_restart";
+    case INIT_STATE_FAILED:   return "failed";
+    default:                  return "unknown";
+    }
+}
+
+/* A name from initk: outside data, read only up to its field's size. */
+static void json_field(const char *key, const char *text, size_t size)
+{
+    json_string_n(&c, key, text, strnlen(text, size));
+}
+
+/* The notes the text's NOTES column shows (init_flags_text), one key each. */
+static void json_notes(uint8_t flags)
+{
+    json_bool(&c, "critical", (flags & INIT_SERVICE_CRITICAL) != 0);
+    json_bool(&c, "protected", (flags & INIT_SERVICE_PROTECTED) != 0);
+    json_bool(&c, "session", (flags & INIT_SERVICE_SESSION) != 0);
+    json_bool(&c, "network_service", (flags & INIT_SERVICE_NET) != 0);
+    json_bool(&c, "account_service", (flags & INIT_SERVICE_ACCOUNTS) != 0);
+    json_bool(&c, "left_out", (flags & INIT_SERVICE_LEFT_OUT) != 0);
+}
+
+/* cannot_ask's words, into the JSON's errors (and standard error). */
+static int json_cannot_ask(int err)
+{
+    if (err == -ENOENT)
+        command_error(&c, err, "initk is not running (no process 1)");
+    else if (err == -ETIMEDOUT)
+        command_error(&c, err, "initk did not answer");
+    else if (err == -EPROTO)
+        command_error(&c, err, "initk's answer made no sense");
+    else
+        command_error(&c, err, "can't ask initk: %s", error_name(err));
+    return command_end(&c);
+}
+
+static int json_list(void)
+{
+    size_t total = 0;
+    int err = init_client_list(NULL, 0, &total);
+    if (err < 0)
+        return json_cannot_ask(err);
+    size_t room = total + 8;                /* as list(): a few more may come */
+    struct init_service_brief *services = calloc(room, sizeof *services);
+    if (services == NULL) {
+        command_error(&c, -ENOMEM, "out of memory");
+        return command_end(&c);
+    }
+    int n = init_client_list(services, room, &total);
+    if (n < 0) {
+        free(services);
+        return json_cannot_ask(n);
+    }
+    unsigned ready = 0, failed = 0;
+    json_array(&c, "services");
+    for (int i = 0; i < n; i++) {
+        const struct init_service_brief *s = &services[i];
+        json_object(&c, NULL);
+        json_field("name", s->name, sizeof s->name);
+        json_string(&c, "state", state_key(s->state));
+        json_uint(&c, "restarts", s->restarts);
+        json_string(&c, "at_boot", init_boot_text(s->boot));
+        json_notes(s->flags);
+        json_end_object(&c);
+        ready += s->state == INIT_STATE_READY;
+        failed += s->state == INIT_STATE_FAILED;
+    }
+    json_end_array(&c);
+    json_uint(&c, "ready", ready);
+    json_uint(&c, "failed", failed);
+    json_uint(&c, "total", total);
+    json_bool(&c, "cut", (size_t)n < total);
+    free(services);
+    return command_end(&c);
+}
+
+static int json_status(const char *name)
+{
+    struct init_service_status st;
+    int err = init_client_status(name, &st);
+    if (err == -ENOENT && init_client_up()) {
+        command_error(&c, err, "no service called %s", name);
+        return command_end(&c);
+    }
+    if (err < 0)
+        return json_cannot_ask(err);
+    json_object(&c, "service");
+    json_field("name", st.name, sizeof st.name);
+    json_field("description", st.description, sizeof st.description);
+    json_string(&c, "state", state_key(st.state));
+    json_uint(&c, "since_ms", st.since_ms);
+    json_field("why", st.why, sizeof st.why);
+    if (st.pid > 0)
+        json_int(&c, "pid", st.pid);
+    else
+        json_null(&c, "pid");
+    if (st.user[0] != '\0')
+        json_field("user", st.user, sizeof st.user);
+    else
+        json_null(&c, "user");
+    json_uint(&c, "restarts", st.restarts);
+    char last[64];
+    init_last_exit_text(&st, last, sizeof last);
+    if (st.flags & INIT_SERVICE_EXITED) {
+        json_int(&c, "last_exit_status", st.last_exit);
+        json_string(&c, "last_exit", last);
+    } else {
+        json_null(&c, "last_exit_status");
+        json_null(&c, "last_exit");
+    }
+    json_bool(&c, "should_run", (st.flags & INIT_SERVICE_WANTED) != 0);
+    json_string(&c, "at_boot", init_boot_text(st.boot));
+    const char *lasting = init_boot_list_text(st.boot_list);
+    if (lasting != NULL)
+        json_string(&c, "at_boot_note", lasting);
+    else
+        json_null(&c, "at_boot_note");
+    json_notes(st.flags);
+    json_end_object(&c);
+    return command_end(&c);
+}
+
+static int selftest(void)
+{
+    int failures = 0;
+    static char out[16384];
+    /* With initk (a real boot) the list; without it (the test kernel)
+     * "initk is not running" - whole JSON and exit 1 either way. */
+    const char *json[] = { "service", "--json" };
+    int r = command_run_capture(json, 2, out, sizeof out);
+    COMMAND_CHECK(failures, (r == 0 && command_contains(out, "\"services\":[") &&
+                             command_contains(out, "\"ok\":true}")) ||
+                            (r == 1 && command_contains(out, "initk is not running") &&
+                             command_contains(out, "\"ok\":false}")),
+                  "--json");
+    /* Standard error is captured with it, so the strict read is for a run
+     * without an error line; the kernel test reads the two apart. */
+    COMMAND_CHECK(failures, r != 0 || command_json_whole(out), "whole JSON");
+    const char *change[] = { "service", "--json", "stop", "netk" };
+    COMMAND_CHECK(failures, command_run_capture(change, 4, out, sizeof out) == 2 &&
+                            !command_contains(out, "{\"command\""),
+                  "--json on a change: refused, exit 2, no half object");
+    const char *bad[] = { "service", "--json", "status", "../netk" };
+    COMMAND_CHECK(failures, command_run_capture(bad, 4, out, sizeof out) == 2,
+                  "a wrong name: exit 2");
+    printf("service selftest: %s\n", failures == 0 ? "passed" : "FAILED");
+    return failures == 0 ? 0 : 1;
+}
+
 /* ---------------------------------------------------------------- main -- */
 
 /* The NAME argument: checked here, so a wrong one is a usage error even
@@ -306,6 +482,23 @@ static bool name_ok(const char *name)
 
 int main(int argc, char **argv)
 {
+    int r = command_begin(&c, &argc, argv);
+    if (r != COMMAND_RUN)
+        return r;
+    if (c.selftest)
+        return selftest();
+    if (c.json) {
+        if (argc == 1 || (argc == 2 && strcmp(argv[1], "list") == 0))
+            return json_list();
+        if (argc == 3 && strcmp(argv[1], "status") == 0) {
+            if (!init_service_name_valid(argv[2]))
+                return command_usage(&c, "'%s' is not a service name (1 to %d letters, "
+                                         "digits, '-' and '_')", argv[2],
+                                     INIT_SERVICE_NAME_SIZE - 1);
+            return json_status(argv[2]);
+        }
+        return command_usage(&c, "--json is for list and status NAME");
+    }
     if (argc == 1 || (argc == 2 && strcmp(argv[1], "list") == 0))
         return list();
     const char *command = argv[1];

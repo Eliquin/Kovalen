@@ -11,7 +11,7 @@
  * the driver; that is in the log, and the message says so.
  */
 #include "command.h"
-#include "json_text.h"
+#include "json_write.h"
 #include "fileops/fileops.h"
 #include "lib/errno.h"
 #include "lib/time.h"
@@ -36,6 +36,7 @@ void command_flush(struct command *c)
                 c->out_error = (int)n;
         } else {
             done += (size_t)n;
+            c->out_started = true;
         }
     }
     c->used = 0;
@@ -106,7 +107,7 @@ void command_would(struct command *c, const char *format, ...)
     /* Inside the JSON (audit 16, M4: the plain line used to land in the
      * middle of it): an element of the array being written, or the
      * object's "would". */
-    if (c->depth > 0 && c->closer[c->depth - 1] == ']') {
+    if (json_write_in_array(&c->jw)) {
         json_object(c, NULL);
         json_string(c, "would", text);
         json_end_object(c);
@@ -437,103 +438,85 @@ bool command_confirm(struct command *c, const char *prompt, const char *word)
 
 /* -------------------------------------------------------------- JSON -- */
 
+/* The writer is user/lib/json_write.c (K1790: moved there to be tested on
+ * the host); its sink is the command's buffered standard output. Strings
+ * from outside (file names, account names) go through json_text.c: what
+ * isn't valid UTF-8 becomes \ufffd, so the output stays valid JSON. A
+ * call that breaks the shape (a key in an array, too deep) is a bug in
+ * the command, never input: it fails loudly here. */
+static void json_sink_out(void *context, const char *data, size_t size)
+{
+    command_write(context, data, size);
+}
+
 static void json_raw(struct command *c, const char *text)
 {
     command_write(c, text, strlen(text));
 }
 
-/* Text from outside (file names, account names) as a JSON string: what
- * isn't valid UTF-8 becomes \ufffd, so the output stays valid JSON
- * (json_text.c; tested on the host in lib_test.c). */
-static void json_quoted(struct command *c, const char *text)
+static void json_checked(struct command *c)
 {
-    command_write(c, "\"", 1);
-    const unsigned char *p = (const unsigned char *)text;
-    size_t left = strlen(text);
-    while (left > 0) {
-        char piece[JSON_TEXT_PIECE_MAX];
-        size_t used;
-        size_t n = json_text_piece(p, left, piece, &used);
-        command_write(c, piece, n);
-        p += used;
-        left -= used;
-    }
-    command_write(c, "\"", 1);
-}
-
-/* A comma when needed, then "key": inside an object. */
-static void json_key(struct command *c, const char *key)
-{
-    assert(c->depth > 0 && c->depth <= COMMAND_JSON_DEPTH);
-    if (c->comma[c->depth - 1])
-        command_write(c, ",", 1);
-    c->comma[c->depth - 1] = true;
-    if (key != NULL) {
-        json_quoted(c, key);
-        command_write(c, ":", 1);
-    }
+    assert(!c->jw.misused);
 }
 
 void json_string(struct command *c, const char *key, const char *value)
 {
-    json_key(c, key);
-    json_quoted(c, value);
+    json_write_string(&c->jw, key, value, strlen(value));
+    json_checked(c);
+}
+
+void json_string_n(struct command *c, const char *key, const char *value, size_t length)
+{
+    json_write_string(&c->jw, key, value, length);
+    json_checked(c);
 }
 
 void json_int(struct command *c, const char *key, int64_t value)
 {
-    char text[24];
-    json_key(c, key);
-    snprintf(text, sizeof text, "%ld", (long)value);
-    json_raw(c, text);
+    json_write_int(&c->jw, key, value);
+    json_checked(c);
 }
 
 void json_uint(struct command *c, const char *key, uint64_t value)
 {
-    char text[24];
-    json_key(c, key);
-    snprintf(text, sizeof text, "%lu", (unsigned long)value);
-    json_raw(c, text);
+    json_write_uint(&c->jw, key, value);
+    json_checked(c);
 }
 
 void json_bool(struct command *c, const char *key, bool value)
 {
-    json_key(c, key);
-    json_raw(c, value ? "true" : "false");
+    json_write_bool(&c->jw, key, value);
+    json_checked(c);
 }
 
 void json_null(struct command *c, const char *key)
 {
-    json_key(c, key);
-    json_raw(c, "null");
+    json_write_null(&c->jw, key);
+    json_checked(c);
 }
 
-static void json_open(struct command *c, const char *key, const char *bracket)
+void json_object(struct command *c, const char *key)
 {
-    if (c->depth > 0)
-        json_key(c, key);
-    /* Deeper than the commands need is a bug in a command, not input. */
-    assert(c->depth < COMMAND_JSON_DEPTH);
-    json_raw(c, bracket);
-    c->closer[c->depth] = bracket[0] == '[' ? ']' : '}';
-    c->comma[c->depth++] = false;
+    json_write_open(&c->jw, key, '{');
+    json_checked(c);
 }
 
-void json_object(struct command *c, const char *key)  { json_open(c, key, "{"); }
-void json_array(struct command *c, const char *key)   { json_open(c, key, "["); }
+void json_array(struct command *c, const char *key)
+{
+    json_write_open(&c->jw, key, '[');
+    json_checked(c);
+}
 
 void json_end_object(struct command *c)
 {
-    assert(c->depth > 0);
-    c->depth--;
-    json_raw(c, "}");
+    json_write_close(&c->jw);
+    json_checked(c);
 }
 
 void json_end_array(struct command *c)
 {
-    assert(c->depth > 0);
-    c->depth--;
-    json_raw(c, "]");
+    json_write_close(&c->jw);
+    json_checked(c);
 }
 
 /* ----------------------------------------------------------- options -- */
@@ -550,7 +533,8 @@ static void show_help(struct command *c)
     }
     command_print(c, "\n  --help       this text\n");
     if (c->options & COMMAND_JSON)
-        command_print(c, "  --json       the result as JSON (version 1), for programs\n");
+        command_print(c, "  --json       the result as one JSON object (version 1), for programs;\n"
+                         "               its keys: docs/JSON_OUTPUT.md in Kovalen's source\n");
     if (c->options & COMMAND_PREVIEW)
         command_print(c, "  --preview    say what would be done, and do nothing\n");
     command_print(c, "  --selftest   check this command\n");
@@ -568,7 +552,8 @@ int command_begin(struct command *c, int *argc, char **argv)
     c->used = 0;
     c->out_failed = false;
     c->out_error = 0;
-    c->depth = 0;
+    c->out_started = false;
+    json_write_start(&c->jw, json_sink_out, c);
     c->error_count = 0;
     c->errors = NULL;
     if (getcwd(c->cwd, sizeof c->cwd) < 0)
@@ -615,15 +600,14 @@ int command_begin(struct command *c, int *argc, char **argv)
     return COMMAND_RUN;
 }
 
-int command_end(struct command *c)
+/* The end of the JSON object: whatever is still open closed, the
+ * errors, "ok", and the line end. Once only: --json is off after it. */
+static void json_finish(struct command *c)
 {
     if (c->json) {
         /* A command that stops inside an array or object (after a
          * failure) still gives whole JSON. */
-        while (c->depth > 1) {
-            c->depth--;
-            json_raw(c, c->closer[c->depth] == ']' ? "]" : "}");
-        }
+        json_write_close_to(&c->jw, 1);
         json_array(c, "errors");
         unsigned kept = c->error_count < COMMAND_ERRORS_KEPT ? c->error_count
                                                              : COMMAND_ERRORS_KEPT;
@@ -647,7 +631,13 @@ int command_end(struct command *c)
         json_raw(c, "\n");
         free(c->errors);
         c->errors = NULL;
+        c->json = false;
     }
+}
+
+int command_end(struct command *c)
+{
+    json_finish(c);
     command_flush(c);
     if (c->out_error != 0) {
         /* The output is cut: never a success (M1). Said on standard error
@@ -663,6 +653,8 @@ int command_end(struct command *c)
     return c->status;
 }
 
+static void keep_error(struct command *c, int err, const char *path, const char *message);
+
 int command_usage(struct command *c, const char *format, ...)
 {
     char text[SAFE_NAME_SIZE(512)];
@@ -675,6 +667,26 @@ int command_usage(struct command *c, const char *format, ...)
                         c->usage);
     if (m >= sizeof line)
         m = sizeof line - 1;
+    if (c->json && c->jw.depth > 0) {
+        if (!c->out_started) {
+            /* Nothing has gone out yet (the usual case: the command line
+             * is read before anything is printed): drop the object begun
+             * by command_begin, so standard output stays empty and the
+             * error goes to standard error alone (K1790) - never half an
+             * object on standard output. */
+            c->used = 0;
+            json_write_start(&c->jw, json_sink_out, c);
+            c->json = false;
+            free(c->errors);
+            c->errors = NULL;
+        } else {
+            /* Output went out already: the object is closed whole, the
+             * usage error in it. */
+            keep_error(c, -EINVAL, NULL, text);
+            json_finish(c);
+            c->status = COMMAND_USAGE_EXIT;
+        }
+    }
     write_error_text(c, line, m);
     return COMMAND_USAGE_EXIT;
 }
@@ -1419,118 +1431,7 @@ bool command_contains(const char *haystack, const char *needle)
     return strstr(haystack, needle) != NULL;
 }
 
-/* A strict reader for command_json_whole: each returns where the value it
- * read ends, or NULL (not JSON). `depth` bounds the nesting. */
-static const char *json_skip_space(const char *p)
-{
-    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
-        p++;
-    return p;
-}
-
-static const char *json_read_value(const char *p, int depth);
-
-static const char *json_read_string(const char *p)
-{
-    if (*p++ != '"')
-        return NULL;
-    while (*p != '"') {
-        unsigned char ch = (unsigned char)*p;
-        if (ch < 0x20)
-            return NULL;                /* a raw control character, or the end */
-        if (ch == '\\') {
-            p++;
-            if (*p == 'u') {
-                for (int i = 1; i <= 4; i++) {
-                    char h = p[i];
-                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
-                          (h >= 'A' && h <= 'F')))
-                        return NULL;
-                }
-                p += 4;
-            } else if (*p == '\0' || strchr("\"\\/bfnrt", *p) == NULL) {
-                return NULL;
-            }
-        }
-        p++;
-    }
-    return p + 1;
-}
-
-static const char *json_read_number(const char *p)
-{
-    if (*p == '-')
-        p++;
-    if (*p == '0')
-        p++;
-    else if (*p >= '1' && *p <= '9')
-        while (*p >= '0' && *p <= '9')
-            p++;
-    else
-        return NULL;
-    if (*p == '.') {
-        p++;
-        if (!(*p >= '0' && *p <= '9'))
-            return NULL;
-        while (*p >= '0' && *p <= '9')
-            p++;
-    }
-    if (*p == 'e' || *p == 'E') {
-        p++;
-        if (*p == '+' || *p == '-')
-            p++;
-        if (!(*p >= '0' && *p <= '9'))
-            return NULL;
-        while (*p >= '0' && *p <= '9')
-            p++;
-    }
-    return p;
-}
-
-static const char *json_read_list(const char *p, int depth, char close, bool keys)
-{
-    p = json_skip_space(p + 1);
-    if (*p == close)
-        return p + 1;
-    for (;;) {
-        if (keys) {
-            p = json_read_string(p);
-            if (p == NULL)
-                return NULL;
-            p = json_skip_space(p);
-            if (*p++ != ':')
-                return NULL;
-        }
-        p = json_read_value(p, depth + 1);
-        if (p == NULL)
-            return NULL;
-        p = json_skip_space(p);
-        if (*p == close)
-            return p + 1;
-        if (*p++ != ',')
-            return NULL;
-        p = json_skip_space(p);
-    }
-}
-
-static const char *json_read_value(const char *p, int depth)
-{
-    if (depth > 64)
-        return NULL;
-    p = json_skip_space(p);
-    switch (*p) {
-    case '{': return json_read_list(p, depth, '}', true);
-    case '[': return json_read_list(p, depth, ']', false);
-    case '"': return json_read_string(p);
-    case 't': return strncmp(p, "true", 4) == 0 ? p + 4 : NULL;
-    case 'f': return strncmp(p, "false", 5) == 0 ? p + 5 : NULL;
-    case 'n': return strncmp(p, "null", 4) == 0 ? p + 4 : NULL;
-    default:  return json_read_number(p);
-    }
-}
-
 bool command_json_whole(const char *text)
 {
-    const char *end = json_read_value(text, 0);
-    return end != NULL && *json_skip_space(end) == '\0';
+    return json_whole(text);
 }
