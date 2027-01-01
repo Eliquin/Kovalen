@@ -40,6 +40,16 @@ int avx_started_clean(void);
 /* `avxtest ud`: an AVX instruction (for a processor or kernel without it). */
 int avx_execute_one(void);
 
+/* Every ymm register set to `byte`, MXCSR and the x87 control word to
+ * something else than the default (a signal handler's mess). */
+void avx_scribble(uint8_t byte);
+
+/* storm.c (plain flags: runs on any processor) ---------------------------- */
+
+/* `avxtest storm`: THREADS workers for MS ms (see storm.c); `ymm` only when
+ * programs may use AVX2. 0 if every check passed, else a line number. */
+int storm_check(int threads, int milliseconds, bool ymm, bool churn, bool hold);
+
 /* Fill `buffer` with a pattern no other (seed, round) gives. */
 void ymm_pattern(uint8_t *buffer, uint32_t seed, uint32_t round);
 

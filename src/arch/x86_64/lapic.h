@@ -103,14 +103,23 @@ void lapic_eoi(void);
 /* Send `vector` to the CPU with APIC ID `apic_id` (interrupts may be on
  * or off). An NMI ignores the vector and can't be blocked by `cli`.
  * false: not sent - in xAPIC mode the previous IPI never left the ICR
- * (its "pending" bit stayed set for 2^24 polls); writing over a command
- * still being sent could garble both (K876), so nothing is written and
- * the time-out is counted (lapic_ipi_timeouts). */
+ * (its "pending" bit stayed set for LAPIC_ICR_WAIT_US, by the TSC; before
+ * the TSC's rate is known, for LAPIC_ICR_WAIT_POLLS polls); writing over
+ * a command still being sent could garble both (K876), so nothing is
+ * written and the time-out is counted (lapic_ipi_timeouts). */
+#define LAPIC_ICR_WAIT_US    10000      /* 10 ms: lapic.c, send() says why */
+#define LAPIC_ICR_WAIT_POLLS (1u << 18)
 bool lapic_send_ipi(uint32_t apic_id, uint8_t vector);
 bool lapic_send_nmi(uint32_t apic_id);
 uint64_t lapic_ipi_timeouts(void);
-/* For the tests: this CPU's ICR reads as still busy (true) or as it is. */
+/* For the tests: this CPU's ICR reads as still busy (true) or as it is;
+ * with `no_clock`, the wait also acts as if the TSC's rate were unknown
+ * (the poll count). */
 void lapic_test_icr_busy(bool busy);
+void lapic_test_icr_busy_no_clock(bool busy);
+/* For the tests: an NMI straight into the ICR, touching no per-CPU data
+ * (GS may be a program's: nmi_test.c). */
+void lapic_test_send_nmi_raw(uint32_t apic_id);
 /* Can lapic_id() be read yet (the registers are mapped, or x2APIC)? A
  * panic before that has no local APIC to name its CPU by. */
 bool lapic_ready(void);

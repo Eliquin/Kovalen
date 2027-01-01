@@ -101,6 +101,12 @@ static void ymm_scribble(uint8_t byte)
                       : "memory", YMM_CLOBBERS);
 }
 
+/* For storm.c (built without -mavx2): the same mess from a signal handler. */
+void avx_scribble(uint8_t byte)
+{
+    ymm_scribble(byte);
+}
+
 static void fpu_defaults(void)
 {
     uint32_t mxcsr = 0x1F80;

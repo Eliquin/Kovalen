@@ -2145,7 +2145,10 @@ from user mode, and report through their exit code. `avxtest` needs a
 processor with AVX2 for most of its checks: `TEST_CPU=max make test-one
 KTEST=fpu` (QEMU's software "max" CPU has XSAVE and AVX2; add `TEST_SMP=4`
 for threads moving between processors); the plain run's `qemu64` has no
-XSAVE and tests the fallback, as does `KTEST_CMDLINE=noxsave`.
+XSAVE and tests the fallback, as does `KTEST_CMDLINE=noxsave`. Its `storm`
+mode runs on every processor (xmm0-15, ymm0-15 with AVX2): threads with
+their own registers, MXCSR and x87 control word moved, preempted, signalled
+every millisecond and (with `churn`) ending all the while (K1736, K1737).
 
 **The Foundation's exit check** is two tests. `stress` (a real program,
 also on the stick) runs everything at once in two programs: a big file
