@@ -489,7 +489,13 @@ wm/protocol.h "MEDIA SESSIONS"; the library's `wm_media_*` in wm.h).
   the big cover, title, artist and album, the progress line with its times
   (a press and drag on it seeks, sent on release, only when the session
   offers seek and knows its length), previous, play/pause and next (each
-  only if offered). It shrinks back 400 ms after the pointer leaves.
+  only if offered), and the program's own volume slider (K1371): the
+  value of its row in the sound flyout's Apps list
+  (`AUDIO_PROGRAM_VOLUME`; a press and a drag set it as the flyout's do,
+  a move unmutes), greyed without a knob while the kernel lists no sound
+  stream of the program; only the person's pointer moves it, an agent
+  reads `volume=` (and `muted=yes`) and sees "Volume" among the opened
+  island's actions. It shrinks back 400 ms after the pointer leaves.
 - Which session: a person's program's before any agent's, then the one
   that last started playing (else the newest).
 - When it shows: while the session plays; for 2 minutes after it paused
@@ -557,7 +563,8 @@ KUI_WHAT_MEDIA, `m->raw` the `struct wm_media_event`). The Video Player
   island and notifications); every refusal with its rule, the session limit, the
   rate, the clock, opening and shrinking (and with reduce motion), each
   control from the island (only the offered ones), a press dragged off a
-  button, the seek, X and its return, the paused grace, stopped, the
+  button, the seek, the volume slider (press, drag past the end, let go,
+  muted, no stream; K1371), X and its return, the paused grace, stopped, the
   keys (held, Stop as a pause, none without a session), two sessions, the
   program gone, the switch, Do Not Disturb, the double-click; review 3
   (K1377): the rate across a CLEAR, a CLEAR/SET loop neither taking the
