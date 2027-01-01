@@ -232,6 +232,17 @@ bool kc_expr_backspace(struct kc_expr *e)
     return true;
 }
 
+bool kc_expr_delete(struct kc_expr *e)
+{
+    clamp_cursor(e);
+    if (e->cursor >= e->count)
+        return false;
+    memmove(&e->tok[e->cursor], &e->tok[e->cursor + 1],
+            (size_t)(e->count - e->cursor - 1) * sizeof e->tok[0]);
+    e->count--;
+    return true;
+}
+
 void kc_expr_left(struct kc_expr *e)
 {
     clamp_cursor(e);

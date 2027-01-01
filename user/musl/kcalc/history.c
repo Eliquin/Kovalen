@@ -167,6 +167,67 @@ void sci_recall(struct sci *s, int index)
     s->result_text[0] = s->result_plain[0] = '\0';
 }
 
+/* Is the editor's expression the one a walk step put there (the tokens;
+ * the cursor may have moved)? */
+static bool walk_still_shown(const struct sci *s)
+{
+    if (s->walk_index < 0 || s->walk_index >= s->history_count || s->phase != SP_EDIT ||
+        s->walk_generation != s->history_generation || s->expr.count != s->walk_shown.count)
+        return false;
+    for (int i = 0; i < s->expr.count; i++)
+        if (s->expr.tok[i].kind != s->walk_shown.tok[i].kind ||
+            s->expr.tok[i].arg != s->walk_shown.tok[i].arg)
+            return false;
+    return true;
+}
+
+void sci_history_walk(struct sci *s, bool older)
+{
+    s->shift = false;
+    if (!walk_still_shown(s))
+        s->walk_index = -1;             /* edited, a new line: start again */
+    int to;
+    if (older) {
+        if (s->history_count == 0) {
+            s->message = "The history is empty.";
+            return;
+        }
+        if (s->walk_index + 1 >= s->history_count) {
+            s->message = "That is the oldest line of the history.";
+            return;
+        }
+        to = s->walk_index + 1;
+    } else {
+        if (s->walk_index < 0) {
+            s->message = s->history_count == 0 ? "The history is empty."
+                                               : "Ctrl+Up walks back through the history.";
+            return;
+        }
+        to = s->walk_index - 1;
+    }
+    if (s->walk_index < 0)
+        s->walk_draft = s->expr;        /* what was being typed */
+    if (to < 0) {
+        /* past the newest line: what was being typed before the walk */
+        s->expr = s->walk_draft;
+        s->expr.cursor = s->expr.count;
+        s->phase = SP_EDIT;
+        s->message = NULL;
+        s->walk_index = -1;
+        return;
+    }
+    kc_expr_clear(&s->expr);
+    s->phase = SP_EDIT;
+    s->message = NULL;
+    /* a line that can't be read back leaves the editor empty with
+     * sci_recall's reason; the walk still stands on it, so the next step
+     * goes past it */
+    sci_recall(s, to);
+    s->walk_index = to;
+    s->walk_generation = s->history_generation;
+    s->walk_shown = s->expr;
+}
+
 void sci_clear_history(struct sci *s)
 {
     s->history_count = 0;

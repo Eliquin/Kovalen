@@ -57,7 +57,9 @@ enum sci_phase { SP_EDIT, SP_RESULT, SP_ERROR };
 enum sci_stat {
     STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2, STAT_SX, STAT_SIGMA_X,
     STAT_MIN_X, STAT_MAX_X,
+    STAT_Q1_X, STAT_MEDIAN_X, STAT_Q3_X,    /* K1261: fx-991's Q1, med, Q3 of x */
     STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2, STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
+    STAT_MIN_Y, STAT_MAX_Y,                 /* K1261 */
     STAT_A, STAT_B, STAT_C, STAT_R, STAT_R2,
     STAT_COUNT
 };
@@ -142,6 +144,14 @@ struct sci {
     struct sci_history_entry history[SCI_HISTORY_MAX];   /* newest at [0] */
     int history_count;
     uint32_t history_generation;
+    /* Ctrl+Up/Down walking the history into the editor (K1263;
+     * sci_history_walk): the line shown (-1: not walking), the history
+     * and the expression as they were when it was put there (any other
+     * change ends the walk), and the expression from before the walk,
+     * given back by Ctrl+Down past the newest line */
+    int walk_index;
+    uint32_t walk_generation;
+    struct kc_expr walk_shown, walk_draft;
 
     /* STAT (stat.c): x values or x, y pairs on 256-bit numbers, and the
      * statistics worked out after every change */
@@ -200,6 +210,15 @@ void sci_history_push(struct sci *s);
 void sci_history_add_basic(struct sci *s, const char *expression, double value,
                            const char *result);
 void sci_recall(struct sci *s, int index);
+/* Ctrl+Up (older true) and Ctrl+Down (K1263; Windows' Calculator walks
+ * its history with the arrows, but kui's Up/Down move the keyboard focus):
+ * the editor's expression becomes the next older or newer history line
+ * (a Scientific line's expression, a Basic line's value, as sci_recall
+ * reads them); Ctrl+Down past the newest line gives back what was being
+ * typed before the walk began. Editing the expression, a new line or a
+ * cleared history ends the walk (the next Ctrl+Up starts at the newest
+ * line again). s->message says when there is nothing further. */
+void sci_history_walk(struct sci *s, bool older);
 /* A line as the meaning tree names it: "2*3 = 6" ("5 + 3 = 8" for a
  * Basic line), the expression with its result (audit 14: only the
  * result). */
@@ -234,6 +253,11 @@ size_t sci_expression(const struct sci *s, bool plain, char *out, size_t cap, si
  * or doesn't fit: all or nothing. */
 bool sci_paste(struct sci *s, const char *text, size_t length);
 
+/* The Delete key (K1263, as Windows' Calculator's CE/Delete): while
+ * editing, delete the key after the cursor; after a result or an error,
+ * clear the entry (the expression and its result: one entry here). */
+void sci_delete(struct sci *s);
+
 /* Home (end false) and End: the cursor to the expression's start or end;
  * after a result or an error, back to editing it as ◀ ▶ do. */
 void sci_cursor_to(struct sci *s, bool end);
@@ -251,7 +275,12 @@ const char *sci_note(const struct sci *s);
  * memory M = 42, STAT 3 values." - the chips the person sees, in words.
  * The note is sci_note(). Both: the bytes written (always terminated, cut
  * at cap). The view gives each its own element, as the meaning tree
- * shows at most 200 bytes of a name. */
+ * shows at most 200 bytes of a name (kui's contract, meaning.c). K1263:
+ * sci_describe keeps within SCI_DESCRIBE_SHOWN bytes itself, so the part
+ * that matters is never the part cut off: a long expression is shortened
+ * with "…" around the caret while editing, and to its end before the
+ * result or the error (which are kept whole); Copy gives it whole. */
+#define SCI_DESCRIBE_SHOWN 200
 size_t sci_describe(const struct sci *s, char *out, size_t cap);
 size_t sci_modes_text(const struct sci *s, char *out, size_t cap);
 

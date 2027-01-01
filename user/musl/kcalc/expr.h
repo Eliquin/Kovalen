@@ -116,6 +116,9 @@ bool kc_expr_insert(struct kc_expr *e, struct kc_token t);
 bool kc_expr_insert_n(struct kc_expr *e, const struct kc_token *t, int n);
 /* Delete the token before the cursor. False if there is none. */
 bool kc_expr_backspace(struct kc_expr *e);
+/* Delete the token after the cursor (the Delete key; the cursor stays).
+ * False if there is none. */
+bool kc_expr_delete(struct kc_expr *e);
 void kc_expr_left(struct kc_expr *e);
 void kc_expr_right(struct kc_expr *e);
 

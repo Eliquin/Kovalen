@@ -50,11 +50,11 @@
 #define GOLDEN_SCI_FORMAT          0x138e4951aa0d5410ull
 #define GOLDEN_SCI_OTHER           0xe7bb4833803cededull
 #define GOLDEN_SCI_VARIABLES       0x4122700e2bb2bd03ull
-#define GOLDEN_SCI_STAT            0xd4da419a017ac2dcull
-#define GOLDEN_SCI_STAT_FITS       0xeb39aa9c133da329ull
-#define GOLDEN_SCI_STAT_QUAD_DARK  0xd79fc002eb1d0035ull
-#define GOLDEN_SCI_STAT_QUAD_LIGHT 0x2d2de91839d658a4ull
-#define GOLDEN_SCI_STAT_QUAD_HC    0xb2ae5e1bde92aecbull
+#define GOLDEN_SCI_STAT            0x155f479969d2fb14ull
+#define GOLDEN_SCI_STAT_FITS       0x6dd94e4d1fb40379ull
+#define GOLDEN_SCI_STAT_QUAD_DARK  0x3eeddf6c94dffc95ull
+#define GOLDEN_SCI_STAT_QUAD_LIGHT 0x16574b19d2269354ull
+#define GOLDEN_SCI_STAT_QUAD_HC    0xc34323774abd08cbull
 #define GOLDEN_SCI_TABLE_DARK      0x76f99703509063c4ull
 #define GOLDEN_SCI_TABLE_LIGHT     0xfcf60d719c3ca41dull
 #define GOLDEN_SCI_TABLE_HC        0x5d646f3e869751cbull
@@ -263,6 +263,14 @@ static void type_key_event(kui_app *app, uint32_t key, int32_t w, int32_t h)
 {
     struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
                            .time_ms = now };
+    kui_app_event(app, &e);
+    step(app, w, h);
+}
+
+static void type_key_mods(kui_app *app, uint32_t key, uint32_t mods, int32_t w, int32_t h)
+{
+    struct kui_event e = { .size = sizeof e, .kind = KUI_EV_KEY_DOWN, .key = key,
+                           .modifiers = mods, .time_ms = now };
     kui_app_event(app, &e);
     step(app, w, h);
 }
@@ -781,6 +789,25 @@ static void test_window(void)
         CHECK(a.sci.env.m.angle == KC_GRAD);
         type_key_event(app, KUI_KEY_F3, SW, SH);
         CHECK(a.sci.env.m.angle == KC_DEG);
+        /* K1263: Delete deletes forward; Ctrl+Up/Down walk the history
+         * (6×7 is its newest line) into the expression and back; plain
+         * Up/Down are kui's focus moves and leave the expression alone */
+        sci_press(&a.sci, SK_AC);
+        type_text_event(app, "12", SW, SH);
+        type_key_event(app, KUI_KEY_HOME, SW, SH);
+        type_key_event(app, KUI_KEY_DELETE, SW, SH);
+        CHECK(a.sci.expr.count == 1 && a.sci.expr.tok[0].kind == T_D2 && a.sci.expr.cursor == 0);
+        type_key_mods(app, KUI_KEY_UP, KUI_MOD_CTRL, SW, SH);
+        CHECK(a.sci.expr.count == 3 && a.sci.expr.tok[0].kind == T_D6 &&
+              a.sci.expr.tok[1].kind == T_MUL && a.sci.phase == SP_EDIT);
+        type_key_mods(app, KUI_KEY_DOWN, KUI_MOD_CTRL, SW, SH);
+        CHECK(a.sci.expr.count == 1 && a.sci.expr.tok[0].kind == T_D2);
+        type_key_event(app, KUI_KEY_UP, SW, SH);
+        CHECK(a.sci.expr.count == 1 && a.sci.expr.tok[0].kind == T_D2);
+        type_key_event(app, KUI_KEY_ENTER, SW, SH);
+        CHECK(result_is(&a.sci, "2"));
+        type_key_event(app, KUI_KEY_DELETE, SW, SH);
+        CHECK(a.sci.phase == SP_EDIT && a.sci.expr.count == 0);
         /* the lines worked out here stay out of the history checks below */
         while (a.sci.history_count > lines) {
             memmove(&a.sci.history[0], &a.sci.history[1],

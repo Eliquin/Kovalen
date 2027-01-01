@@ -16,14 +16,21 @@
  *   +-----------------------------------+  | | art  |  The Quiet Hours · Music          |
  *                                          | |      |  ======o-----------------------    |
  *                                          | +------+  1:23                     3:34     |
- *                                          |                |<<    (||)    >>|          |
+ *                                          |           |<< (||) >>|   <) ===o----       |
  *                                          +------------------------------------------+
  *
  * It grows when the pointer comes over it (over the theme's long motion,
  * at once with reduce motion) and shrinks back COLLAPSE_MS after the
  * pointer left. Its buttons are previous, play/pause and next, each only
  * if the session offers it; the progress line takes a press and a drag
- * (WM_MEDIA_CAN_SEEK with a known length) and says where on release. A
+ * (WM_MEDIA_CAN_SEEK with a known length) and says where on release. The
+ * volume slider beside them (K1371; the owner's mock-up had one) is the
+ * program's own volume - AUDIO_PROGRAM_VOLUME, the very value of its row
+ * in the sound flyout's Apps list (volume.c: volume_program_get/set) - set
+ * by a press and a drag, as the flyout's; greyed without a knob while the
+ * kernel lists no sound stream of the program (nothing to set). Only the
+ * person's pointer moves it (below); an agent reads it (media_describe:
+ * volume=, and "Volume" among the person's actions). A
  * double-click on the island (not on a control) opens the sender - its
  * window, or its app started - from the kernel-checked subject, never from
  * what the message says; the island stays (it is the app's view, not a
@@ -97,6 +104,9 @@
 #define BUTTON           28             /* the X and the compact play/pause */
 #define PLAY_BIG         40             /* the opened play/pause             */
 #define SKIP             32             /* previous, next                   */
+#define CONTROL_GAP      52             /* the opened controls' centres apart */
+#define VOLUME_SPEAKER   160            /* the speaker's centre, from the column */
+#define VOLUME_TRACK     176            /* the volume track's start, from it    */
 #define LINE_H           4              /* the progress line                */
 #define KNOB_R           6.0f
 #define COLLAPSE_MS      400            /* the pointer gone: shrink after   */
@@ -108,7 +118,7 @@
 #define MEDIA_SWEEP_MS   2000           /* the per-app switches looked at  */
 #define ART_PAGE         4096u          /* shared memory comes in pages     */
 
-enum part { MP_NONE, MP_X, MP_PLAY, MP_PREV, MP_NEXT, MP_LINE, MP_BODY };
+enum part { MP_NONE, MP_X, MP_PLAY, MP_PREV, MP_NEXT, MP_LINE, MP_VOLUME, MP_BODY };
 
 struct session {
     bool                used;
@@ -149,6 +159,9 @@ static struct {
     enum part      hot, down;
     bool           seeking;
     uint32_t       seek_ms;             /* where the drag is                */
+    bool           volume_drag;         /* the volume slider is held (K1371) */
+    int            volume_drawn;        /* the volume as last drawn: 0-100,
+                                           +1000 muted, -1 none (no stream) */
     uint64_t       click_at;
     uint64_t       key_until;           /* full screen: shown till then      */
     struct gfx_rect placed;             /* where notify.c's layout put it    */
@@ -634,7 +647,7 @@ bool media_island_size(int32_t *w, int32_t *h)
         md.open = false;
         md.turned_at = 0;
         md.hot = md.down = MP_NONE;
-        md.seeking = false;
+        md.seeking = md.volume_drag = false;
         md.click_at = 0;
         md.hover_since = stamp();
     }
@@ -717,14 +730,55 @@ static struct gfx_rect control_rect(struct gfx_rect r, enum part p)
     }
     if (!fully_open(r))
         return gfx_rect_make(0, 0, 0, 0);
-    int32_t x0 = column_x(r), x1 = r.x + r.w - OPEN_PAD;
-    int32_t cx = (x0 + x1) / 2, cy = r.y + 120;
+    /* previous, play/pause, next at the column's left, the volume
+     * slider after them (K1371) */
+    int32_t cx = column_x(r) + SKIP / 2 + 4 + CONTROL_GAP, cy = r.y + 120;
     switch (p) {
     case MP_PLAY: return gfx_rect_make(cx - PLAY_BIG / 2, cy - PLAY_BIG / 2, PLAY_BIG, PLAY_BIG);
-    case MP_PREV: return gfx_rect_make(cx - 64 - SKIP / 2, cy - SKIP / 2, SKIP, SKIP);
-    case MP_NEXT: return gfx_rect_make(cx + 64 - SKIP / 2, cy - SKIP / 2, SKIP, SKIP);
+    case MP_PREV: return gfx_rect_make(cx - CONTROL_GAP - SKIP / 2, cy - SKIP / 2, SKIP, SKIP);
+    case MP_NEXT: return gfx_rect_make(cx + CONTROL_GAP - SKIP / 2, cy - SKIP / 2, SKIP, SKIP);
     default:        return gfx_rect_make(0, 0, 0, 0);
     }
+}
+
+/* The opened island's volume track (K1371), and the band a press takes
+ * (the knob's reach past both ends). */
+static struct gfx_rect volume_track(struct gfx_rect r)
+{
+    int32_t x0 = column_x(r) + VOLUME_TRACK, x1 = r.x + r.w - OPEN_PAD - (int32_t)KNOB_R;
+    return gfx_rect_make(x0, r.y + 120 - LINE_H / 2, x1 - x0, LINE_H);
+}
+
+static struct gfx_rect volume_hit(struct gfx_rect r)
+{
+    struct gfx_rect t = volume_track(r);
+    int32_t reach = (int32_t)KNOB_R + 2;
+    return gfx_rect_make(t.x - reach, t.y - 10, t.w + 2 * reach, t.h + 20);
+}
+
+/* The program's own volume now (K1371): 0-100, +1000 when muted, -1 when
+ * the kernel lists no sound stream of it. */
+static int volume_now(const struct session *s)
+{
+    unsigned v = 0;
+    bool muted = false;
+    if (s == NULL || !volume_program_get(s->pid, &v, &muted))
+        return -1;
+    return (int)(v > 100 ? 100 : v) + (muted ? 1000 : 0);
+}
+
+/* The person's press or drag on the slider: the volume at x. */
+static void volume_to(struct session *s, struct gfx_rect r, int32_t x)
+{
+    struct gfx_rect t = volume_track(r);
+    int32_t at = x - t.x;
+    if (at < 0)
+        at = 0;
+    if (at > t.w)
+        at = t.w;
+    unsigned v = t.w > 0 ? (unsigned)((int64_t)at * 100 / t.w) : 0;
+    if (volume_program_set(s->pid, v))
+        damage(volume_hit(r));
 }
 
 static bool offers(const struct session *s, enum part p)
@@ -753,6 +807,8 @@ static enum part part_at(const struct session *s, struct gfx_rect r, int32_t x, 
     }
     if (fully_open(r) && gfx_rect_contains(line_rect(r), x, y) && offers(s, MP_LINE))
         return MP_LINE;
+    if (fully_open(r) && gfx_rect_contains(volume_hit(r), x, y) && volume_now(s) >= 0)
+        return MP_VOLUME;
     return MP_BODY;
 }
 
@@ -1021,6 +1077,27 @@ static void draw_open(struct gfx_surface *s, const struct session *se, struct gf
     draw_control(s, se, control_rect(r, MP_PREV), MP_PREV);
     draw_control(s, se, control_rect(r, MP_PLAY), MP_PLAY);
     draw_control(s, se, control_rect(r, MP_NEXT), MP_NEXT);
+
+    /* the program's own volume (K1371): the speaker as the flyout draws
+     * it, the track as the progress line (the part up to the knob in the
+     * accent; the text colour in high contrast; greyed while muted), the
+     * knob always there; all greyed, no knob, without a sound stream */
+    int v = volume_now(se);
+    md.volume_drawn = v;
+    bool known = v >= 0, muted = v >= 1000;
+    unsigned level = known ? (unsigned)(v % 1000) : 0;
+    struct gfx_rect t = volume_track(r);
+    float cy = (float)t.y + LINE_H / 2.0f;
+    draw_speaker_for(s, (float)(x0 + VOLUME_SPEAKER), cy, known ? FLAT_TEXT_DIM : look.disabled,
+                     level, muted || !known);
+    gfx_fill_round_rect(s, t, LINE_H / 2, shell_track(0x40));
+    if (known) {
+        int32_t done = (int32_t)((int64_t)t.w * (muted ? 0 : level) / 100);
+        uint32_t fill = muted ? shell_tint(0x60) : look.high_contrast ? look.text : look.accent;
+        if (done > 0)
+            gfx_fill_round_rect(s, gfx_rect_make(t.x, t.y, done, LINE_H), LINE_H / 2, fill);
+        gfx_fill_circle(s, (float)(t.x + done), cy, KNOB_R, look.knob);
+    }
 }
 
 /* Where notify.c's layout put the island (empty: not shown). */
@@ -1080,12 +1157,24 @@ bool media_pointer(const struct input_event *e)
     struct session *s = md.shown;
     if (s == NULL || gfx_rect_empty(r)) {
         md.hot = md.down = MP_NONE;
-        md.seeking = false;
+        md.seeking = md.volume_drag = false;
         return false;
     }
     bool press_now = (e->changed & BUTTON_LEFT) && (e->buttons & BUTTON_LEFT);
     bool release = (e->changed & BUTTON_LEFT) && !(e->buttons & BUTTON_LEFT);
     int32_t x0 = column_x(r), x1 = r.x + r.w - OPEN_PAD;
+    if (md.volume_drag) {
+        /* a drag on the volume slider is the island's wherever the
+         * pointer goes, and sets as it moves (as the flyout's) */
+        if (fully_open(r))
+            volume_to(s, r, e->x);
+        if (release) {
+            md.volume_drag = false;
+            md.down = MP_NONE;
+            damage(r);
+        }
+        return true;
+    }
     if (md.seeking) {
         /* a drag on the line is the island's wherever the pointer goes */
         md.seek_ms = island_media_seek_at(e->x, x0, x1 - x0, s->now.length_ms);
@@ -1118,6 +1207,9 @@ bool media_pointer(const struct input_event *e)
         if (p == MP_LINE) {
             md.seeking = true;
             md.seek_ms = island_media_seek_at(e->x, x0, x1 - x0, s->now.length_ms);
+        } else if (p == MP_VOLUME) {
+            md.volume_drag = true;
+            volume_to(s, r, e->x);
         }
         damage(r);                  /* (its controls are inside it) */
     } else if (release) {
@@ -1261,6 +1353,15 @@ uint64_t media_tick(void)
         md.key_until = 0;
         notify_islands_changed();
     }
+    /* open: the program's volume moved elsewhere (the flyout, the app's
+     * own slider; volume.c asks the kernel every 2 s) is drawn here too -
+     * looked at twice a second, only while open */
+    if (md.open && !gfx_rect_empty(md.placed) && !growing()) {
+        if (volume_now(s) != md.volume_drawn)
+            damage(volume_hit(md.placed));
+        if (next > 500)
+            next = 500;
+    }
     /* open and playing: its time words each second (compact: nothing) */
     if (md.open && !gfx_rect_empty(md.placed) && s->now.state == WM_MEDIA_PLAYING) {
         uint32_t into = position_now(s) % 1000;
@@ -1322,6 +1423,11 @@ static void describe_one(char *out, size_t size, size_t *at, const struct sessio
     put(out, size, at, "\" state=%s position=%ums length=%ums artwork=%s", state_word(s->now.state),
         (unsigned)position_now(s), (unsigned)s->now.length_ms,
         s->has_art && s->art_track == s->now.track ? "yes" : "no");
+    int v = volume_now(s);
+    if (v < 0)
+        put(out, size, at, " volume=none");
+    else
+        put(out, size, at, " volume=%d%s", v % 1000, v >= 1000 ? " muted=yes" : "");
     if (shown)
         put(out, size, at, " form=%s", md.open ? "open" : "compact");
     else
@@ -1354,6 +1460,8 @@ static void describe_one(char *out, size_t size, size_t *at, const struct sessio
             put(out, size, at, "%s%s", first ? "" : ", ", w);
             first = false;
         }
+    if (shown && md.open && v >= 0)
+        put(out, size, at, ", Volume");     /* the slider: the opened island's only */
     put(out, size, at, "\"\n");
 }
 
@@ -1407,6 +1515,7 @@ struct gfx_rect media_scene_part(int which)
     case 3:  return control_rect(r, MP_PREV);
     case 4:  return control_rect(r, MP_NEXT);
     case 5:  return line_rect(r);
+    case 7:  return volume_track(r);
     default: return art_rect(r);
     }
 }

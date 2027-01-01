@@ -48,6 +48,7 @@ void sci_init(struct sci *s)
     s->base = 10;
     s->word_bits = 32;
     s->phase = SP_EDIT;
+    s->walk_index = -1;
     sci_stat_init(s);
 }
 
@@ -484,6 +485,25 @@ static void add(struct text *t, const char *fmt, ...)
         t->len = (size_t)n < t->cap - t->len ? t->len + (size_t)n : t->cap - 1;
 }
 
+/* Where a cut may fall in UTF-8 text: moved back (or forward) off the
+ * middle of a character. */
+static size_t utf8_back(const char *t, size_t at)
+{
+    while (at > 0 && ((unsigned char)t[at] & 0xC0) == 0x80)
+        at--;
+    return at;
+}
+
+static size_t utf8_forward(const char *t, size_t at, size_t end)
+{
+    while (at < end && ((unsigned char)t[at] & 0xC0) == 0x80)
+        at++;
+    return at;
+}
+
+#define ELLIPSIS "\xE2\x80\xA6"       /* …, 3 bytes */
+#define CARET    "\xE2\x80\xB8"       /* ‸, 3 bytes */
+
 size_t sci_describe(const struct sci *s, char *out, size_t cap)
 {
     if (cap == 0)
@@ -493,18 +513,65 @@ size_t sci_describe(const struct sci *s, char *out, size_t cap)
     char expr[KC_TEXT_MAX];
     size_t caret = 0;
     size_t len = kc_expr_text(&s->expr, true, expr, sizeof expr, &caret);
-    if (s->phase == SP_ERROR) {
-        add(&t, "%s: %s. %s", expr, kc_err_title(s->last.err),
-            s->last.why != NULL ? s->last.why : "");
-    } else if (s->phase == SP_RESULT) {
-        add(&t, "%s %s %s", expr, s->approximate ? "~" : "=", s->result_plain);
-    } else if (len == 0) {
-        add(&t, "\xE2\x80\xB8 (empty)");
+    if (caret > len)
+        caret = len;
+    if (s->phase == SP_EDIT) {
+        if (len == 0) {
+            add(&t, CARET " (empty)");
+        } else if (len + 3 <= SCI_DESCRIBE_SHOWN) {
+            /* the caret where the next key goes in */
+            add(&t, "%.*s" CARET "%s", (int)caret, expr, expr + caret);
+        } else {
+            /* K1263: the part around the caret, "…" for what is left out
+             * on either side (the caret and two ellipses: 9 bytes) */
+            size_t keep = SCI_DESCRIBE_SHOWN - 9;
+            size_t start = caret > keep / 2 ? caret - keep / 2 : 0;
+            size_t end = start + keep;
+            if (end > len) {
+                end = len;
+                start = len - keep;
+            }
+            start = utf8_forward(expr, start, caret);
+            end = utf8_back(expr, end);
+            if (end < caret)
+                end = caret;
+            add(&t, "%s%.*s" CARET "%.*s%s", start > 0 ? ELLIPSIS : "", (int)(caret - start),
+                expr + start, (int)(end - caret), expr + caret, end < len ? ELLIPSIS : "");
+        }
+        return t.len;
+    }
+    /* after the expression: the result, or the error with its reason -
+     * always whole; the expression gives way (keeping its end, at least
+     * 24 bytes of it) */
+    char tail[KC_NUM_TEXT_MAX + 256];
+    if (s->phase == SP_ERROR)
+        snprintf(tail, sizeof tail, ": %s. %s", kc_err_title(s->last.err),
+                 s->last.why != NULL ? s->last.why : "");
+    else
+        snprintf(tail, sizeof tail, " %s %s", s->approximate ? "~" : "=", s->result_plain);
+    size_t tl = strlen(tail);
+    if (len + tl <= SCI_DESCRIBE_SHOWN) {
+        add(&t, "%s%s", expr, tail);
     } else {
-        /* the caret where the next key goes in */
-        add(&t, "%.*s\xE2\x80\xB8%s", (int)caret, expr, expr + caret);
+        size_t keep = SCI_DESCRIBE_SHOWN >= tl + 3 + 24 ? SCI_DESCRIBE_SHOWN - tl - 3 : 24;
+        if (keep >= len)
+            add(&t, "%s%s", expr, tail);
+        else
+            add(&t, ELLIPSIS "%s%s", expr + utf8_forward(expr, len - keep, len), tail);
     }
     return t.len;
+}
+
+/* The Delete key (K1263). */
+void sci_delete(struct sci *s)
+{
+    if (s->phase != SP_EDIT) {
+        sci_press(s, SK_AC);            /* the entry: expression and result */
+        return;
+    }
+    s->shift = false;
+    kc_expr_delete(&s->expr);
+    s->message = NULL;
 }
 
 size_t sci_modes_text(const struct sci *s, char *out, size_t cap)

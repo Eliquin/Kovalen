@@ -471,6 +471,39 @@ static void test_stat(void)
     stat_is("x", STAT_MIN_X, "2");
     stat_is("x", STAT_MAX_X, "6");
     stat_is("x", STAT_A, NULL);                  /* no pairs: no regression */
+    /* K1261: median and quartiles (fx-991's halves), min y / max y */
+    stat_is("x", STAT_MEDIAN_X, "4");
+    stat_is("x", STAT_Q1_X, "2");
+    stat_is("x", STAT_Q3_X, "6");
+    stat_is("x", STAT_MIN_Y, NULL);              /* x values only */
+    stat_data("7;1;3;9;5;11");                   /* sorted 1 3 5 7 9 11 */
+    stat_is("even", STAT_MEDIAN_X, "6");
+    stat_is("even", STAT_Q1_X, "3");
+    stat_is("even", STAT_Q3_X, "9");
+    stat_data("8;2;6;4;10;12;14");               /* 2 4 6 8 10 12 14 */
+    stat_is("odd", STAT_MEDIAN_X, "8");
+    stat_is("odd", STAT_Q1_X, "4");
+    stat_is("odd", STAT_Q3_X, "12");
+    stat_data("1;2;3;4");
+    stat_is("four", STAT_MEDIAN_X, "2.5");
+    stat_is("four", STAT_Q1_X, "1.5");
+    stat_is("four", STAT_Q3_X, "3.5");
+    stat_data("-3;-3;5");                        /* ties kept in order */
+    stat_is("ties", STAT_MEDIAN_X, "-3");
+    stat_is("ties", STAT_Q1_X, "-3");
+    stat_is("ties", STAT_Q3_X, "5");
+    stat_data("9E9999;9E9999");                  /* the middle two's mean stays in range */
+    stat_is("edge", STAT_MEDIAN_X, "9E9999");
+    stat_data("5");
+    stat_is("one", STAT_MEDIAN_X, "5");
+    stat_is("one", STAT_Q1_X, NULL);
+    expect(sci_stat_why(&stat_sci, STAT_Q3_X) != NULL &&
+           strstr(sci_stat_why(&stat_sci, STAT_Q3_X), "two values") != NULL,
+           "one value: the quartiles say why");
+    stat_data("3,-2;1,8;2,0.5");
+    stat_is("pairs", STAT_MIN_Y, "-2");
+    stat_is("pairs", STAT_MAX_Y, "8");
+    stat_is("pairs", STAT_MEDIAN_X, "2");
     /* far from zero: 1E15 + 1, 2, 3 keep their spread (doubles lose it) */
     stat_data("1E15+1;1E15+2;1E15+3");
     stat_is("far", STAT_SX, "1");
@@ -820,6 +853,156 @@ static void test_history_file(void)
     sci_end(b);
 }
 
+/* K1263: Delete forward, Ctrl+Up/Down through the history, and the
+ * display's description kept within the 200 bytes kui shows of a name. */
+static struct sci keys_sci;
+
+static bool utf8_whole(const char *t)
+{
+    for (const unsigned char *p = (const unsigned char *)t; *p != 0;) {
+        int n = *p < 0x80 ? 1 : (*p & 0xE0) == 0xC0 ? 2 : (*p & 0xF0) == 0xE0 ? 3
+              : (*p & 0xF8) == 0xF0 ? 4 : 0;
+        if (n == 0)
+            return false;
+        for (int i = 1; i < n; i++)
+            if ((p[i] & 0xC0) != 0x80)
+                return false;
+        p += n;
+    }
+    return true;
+}
+
+static void test_keys_k1263(void)
+{
+    struct sci *s = &keys_sci;
+    sci_init(s);
+    char text[2048];
+
+    /* Delete: the key after the caret, the caret stays */
+    type_text(s, "12+34");
+    sci_cursor_to(s, false);
+    sci_delete(s);
+    expect(expr_is(s, "2+34") && s->expr.cursor == 0, "Delete at the start");
+    sci_press(s, SK_RIGHT);
+    sci_delete(s);
+    expect(expr_is(s, "234") && s->expr.cursor == 1, "Delete in the middle");
+    sci_cursor_to(s, true);
+    sci_delete(s);
+    expect(expr_is(s, "234"), "Delete at the end changes nothing");
+    /* after a result (and an error): the entry cleared, as CE */
+    sci_equals(s);
+    expect(s->phase == SP_RESULT, "234 =");
+    sci_delete(s);
+    expect(s->phase == SP_EDIT && s->expr.count == 0 && !s->has_result,
+           "Delete after a result clears the entry");
+    type_text(s, "1/0");
+    sci_equals(s);
+    sci_delete(s);
+    expect(s->phase == SP_EDIT && s->expr.count == 0, "Delete after an error clears it");
+
+    /* Ctrl+Up/Down: nothing to walk */
+    sci_clear_history(s);
+    sci_history_walk(s, true);
+    expect(s->message != NULL && strstr(s->message, "empty") != NULL, "an empty history says so");
+    /* three lines, newest first: 3*3, 2*2, 1+1; a Basic line on top */
+    type_text(s, "1+1");
+    sci_equals(s);
+    type_text(s, "2*2");
+    sci_equals(s);
+    type_text(s, "3*3");
+    sci_equals(s);
+    sci_history_add_basic(s, "5 + 3 =", 8.0, "8");
+    type_text(s, "7-");                 /* being typed */
+    sci_history_walk(s, false);
+    expect(expr_is(s, "7-") && s->message != NULL, "Ctrl+Down before a walk changes nothing");
+    sci_history_walk(s, true);
+    expect(expr_is(s, "8") && s->phase == SP_EDIT, "Ctrl+Up: the Basic line's value");
+    sci_history_walk(s, true);
+    expect(expr_is(s, "3*3"), "Ctrl+Up again: the next older line");
+    sci_history_walk(s, true);
+    sci_history_walk(s, true);
+    expect(expr_is(s, "1+1"), "Ctrl+Up to the oldest line");
+    sci_history_walk(s, true);
+    expect(expr_is(s, "1+1") && s->message != NULL && strstr(s->message, "oldest") != NULL,
+           "past the oldest line: stays, says so");
+    sci_press(s, SK_LEFT);              /* a caret move keeps the walk */
+    sci_history_walk(s, false);
+    expect(expr_is(s, "2*2"), "Ctrl+Down: newer");
+    sci_history_walk(s, false);
+    sci_history_walk(s, false);
+    expect(expr_is(s, "8"), "Ctrl+Down to the newest line");
+    sci_history_walk(s, false);
+    expect(expr_is(s, "7-") && s->expr.cursor == s->expr.count && s->walk_index < 0,
+           "past the newest: what was being typed comes back");
+    /* an edit ends the walk: the next Ctrl+Up starts at the newest again */
+    sci_history_walk(s, true);
+    sci_history_walk(s, true);
+    expect(expr_is(s, "3*3"), "walk again");
+    sci_press(s, SK_ADD);
+    sci_press(s, SK_1);
+    sci_history_walk(s, true);
+    expect(expr_is(s, "8"), "an edit ends the walk");
+    sci_history_walk(s, false);
+    expect(expr_is(s, "3*3+1"), "the edited line is the draft given back");
+    /* "=" adds a line: the walk starts over from the new newest */
+    sci_history_walk(s, true);
+    sci_history_walk(s, true);
+    sci_equals(s);
+    sci_history_walk(s, true);
+    expect(expr_is(s, "3*3"), "after = the newest line is the one just worked out");
+
+    /* the description: a short one whole; a long one within 200 bytes,
+     * the caret kept while editing, the result or error whole */
+    type_text(s, "12+3");
+    sci_describe(s, text, sizeof text);
+    expect(strcmp(text, "12+3\xE2\x80\xB8") == 0, "a short description is whole");
+    /* 25 × "asinh(1)+": 100 parts, 225 bytes of plain text */
+    char longx[600];
+    size_t n = 0;
+    for (int i = 0; i < 25; i++)
+        n += (size_t)snprintf(longx + n, sizeof longx - n, "asinh(%d)+", i % 9 + 1);
+    longx[n - 1] = '\0';               /* no "+" at the end */
+    char longer[1400];
+    snprintf(longer, sizeof longer, "%s+\xCF\x80+%s", longx, longx);   /* π in the middle */
+    type_text(s, longer);
+    expect(s->expr.count > 200, "the long expression was typed");
+    sci_describe(s, text, sizeof text);
+    if (strlen(text) > SCI_DESCRIBE_SHOWN)
+        printf("    description (%zu bytes): %s\n", strlen(text), text);
+    expect(strlen(text) <= SCI_DESCRIBE_SHOWN && utf8_whole(text) &&
+           strstr(text, "\xE2\x80\xB8") != NULL && strncmp(text, "\xE2\x80\xA6", 3) == 0 &&
+           strcmp(text + strlen(text) - 3, "\xE2\x80\xB8") == 0,
+           "a long expression: cut before the caret at its end, within 200 bytes");
+    sci_cursor_to(s, false);
+    sci_describe(s, text, sizeof text);
+    expect(strlen(text) <= SCI_DESCRIBE_SHOWN && strncmp(text, "\xE2\x80\xB8" "asinh(1)", 11) == 0 &&
+           strcmp(text + strlen(text) - 3, "\xE2\x80\xA6") == 0,
+           "a long expression: the caret at its start, the end cut");
+    for (int i = 0; i < 101; i++)
+        sci_press(s, SK_RIGHT);         /* past the π in the middle */
+    sci_describe(s, text, sizeof text);
+    expect(strlen(text) <= SCI_DESCRIBE_SHOWN && utf8_whole(text) &&
+           strncmp(text, "\xE2\x80\xA6", 3) == 0 &&
+           strcmp(text + strlen(text) - 3, "\xE2\x80\xA6") == 0,
+           "a long expression: the caret in the middle, both sides cut, UTF-8 whole");
+    sci_equals(s);
+    sci_describe(s, text, sizeof text);
+    char want[KC_NUM_TEXT_MAX + 8] = " = ";
+    memcpy(want + 3, s->result_plain, strnlen(s->result_plain, KC_NUM_TEXT_MAX - 1) + 1);
+    expect(s->phase == SP_RESULT && strlen(text) <= SCI_DESCRIBE_SHOWN && utf8_whole(text) &&
+           strlen(text) > strlen(want) && strcmp(text + strlen(text) - strlen(want), want) == 0 &&
+           strncmp(text, "\xE2\x80\xA6", 3) == 0,
+           "a long expression's result: kept whole at the end");
+    snprintf(longer, sizeof longer, "%s+1/0+%s", longx, longx);
+    type_text(s, longer);
+    sci_equals(s);
+    sci_describe(s, text, sizeof text);
+    expect(s->phase == SP_ERROR && strlen(text) <= SCI_DESCRIBE_SHOWN &&
+           s->last.why != NULL && strstr(text, s->last.why) != NULL,
+           "a long expression's error: its reason kept whole");
+    sci_end(s);
+}
+
 int main(void)
 {
     kc_math_init();
@@ -834,6 +1017,7 @@ int main(void)
     test_stat();
     test_table();
     test_history_file();
+    test_keys_k1263();
     kc_env_free(&env);
     kc_math_end();
     printf("kcalc engine: %zu cases, %d failed\n", sizeof cases / sizeof cases[0] + 6, failures);

@@ -123,7 +123,10 @@ gcd, lcm, the comma and the polar form. **CNST**: 31 constants (below).
 pressure, energy, power, temperature; a temperature below absolute zero
 is refused in words). **STAT**: a list of x values or x,
 y pairs (up to 200): n, mean, Σx, Σx², sample and population deviations,
-min, max, and for pairs Σy, Σy², Σxy and a regression chosen in the
+min, max, Q1, median and Q3 of x (the medians of the sorted values and
+of their lower and upper halves, the middle value in neither half when n
+is odd, as Casio's fx-991 class; one value has no quartiles, said in
+words), and for pairs Σy, Σy², Σxy, min y, max y and a regression chosen in the
 dialog's drop-down - linear y = a + bx, quadratic y = a + bx + cx²,
 logarithmic y = a + b·ln x, e exponential y = a·e^(bx), ab exponential
 y = a·b^x, power y = a·x^b and inverse y = a + b/x (as Casio's
@@ -159,9 +162,14 @@ Typed by character, so every keyboard layout works. Scientific: digits,
 as Paste reads it), `+ - * / ^ ( )`, `%`, `!`, `=` or Enter (equals),
 `p` π, `e`, `i`, `s` sin, `c` cos, `t` tan, `l` ln, `g` log, `r` √, `x`
 X, `y` Y, `m` MR, `E` EXP, `n` +/−, `a` Ans, and the signs on the keys
-typed or from an input method (× ÷ − π √ ² ³); Backspace, Esc or Delete
-(AC), the arrows (move the caret), Home and End, F2 (SHIFT), F3, F4, F5
-(degrees, radians, gradians, as Windows' Calculator), F9 (+/−). A
+typed or from an input method (× ÷ − π √ ² ³); Backspace, Esc (AC),
+Delete (deletes the key after the caret; after a result or an error it
+clears the entry, as Windows' CE), the arrows (move the caret), Home and
+End, Ctrl+Up and Ctrl+Down (walk the history into the expression: each
+Ctrl+Up the next older line, Ctrl+Down back; past the newest line what
+was being typed comes back; plain Up and Down stay the keyboard focus
+moves), F2 (SHIFT), F3, F4, F5 (degrees, radians, gradians, as Windows'
+Calculator), F9 (+/−). A
 character no key takes is said under the expression, never dropped
 silently. A typed character means itself: SHIFT lit on the screen
 doesn't change it (only F2, the keyboard's SHIFT, gives the next typed
@@ -227,7 +235,10 @@ note` is the refusal or reason shown under it ("Work something out
 first: there is no result to store."); `display-top > modes` is the mode
 chips in words ("Modes: radians, complex results, SHIFT on, hyperbolic
 on, fixed 4 decimals, shown in binary, word size 32-bit, memory M = 42,
-STAT 3 values."). The meaning tree shows 200 bytes of a name (K1263).
+STAT 3 values."). The meaning tree shows 200 bytes of a name; the
+display's name keeps within them itself (K1263: a long expression
+shortened with "…" around the caret, or to its end before a result or
+an error, which stay whole).
 STAT's rows are named with their values ("Remove 2.5", "Remove x = 1, y =
 6"), its statistics with theirs ("mean x = 4", or "sx: none. sx needs at
 least two values."); history lines with their expression ("2*3 = 6");
@@ -289,6 +300,11 @@ parser made.
 Matrices (MTRX, K947). Against Windows 11's Scientific mode: sec, csc and
 cot, Γ for n! of non-integers, a memory list, deleting one history line,
 the converter's breadth (K1260). STAT's typed entry, editing,
-frequencies, median and quartiles, and keeping the data (K1261). Cancelling
-a long calculation (K1262). Up/Down through the history, Delete-forward
-(K1263).
+frequencies, the mode, the estimates x̂ and ŷ, and keeping the data
+(K1261). Cancelling
+a long calculation (K1262).
+
+The display's name in the meaning tree keeps within the 200 bytes kui
+shows of a name: a long expression is shortened with "…" around the
+caret, or to its end before the result or error, which stay whole
+(K1263); Copy gives the whole expression.
