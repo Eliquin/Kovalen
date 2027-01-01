@@ -282,6 +282,70 @@ KTEST(musl_a_signal_ends_a_long_read_of_dev_urandom)
     KCHECK_EQ(code, 0);
 }
 
+/* K1281: a musl program that spawns while the computer shuts down (the
+ * door to new programs closed, process_spawns_close, as power.c does at
+ * its save) gets Kovalen's own ESHUTTINGDOWN, named by musl's <errno.h>
+ * and strerror - before, EBUSY through most calls and an unnamed 142
+ * ("No error information") through posix_spawn. */
+KTEST(musl_a_spawn_while_shutting_down_says_eshuttingdown)
+{
+    const char *argv[] = { "muslhello", "spawn-closed" };
+    struct cred user = CRED_USER;
+    struct vfs_file *log = NULL;
+    KCHECK_EQ(vfs_open(OUT, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &log), 0);
+    struct spawn_std std = { 0 };
+    std.object[1] = &log->object;
+    std.object[2] = &log->object;
+    std.rights[1] = RIGHT_WRITE;
+    std.rights[2] = RIGHT_WRITE;
+    struct process *p;
+    int err = process_spawn_with(argv[0], argv, 2, NULL, "/", 0, &user, &std, &p);
+    vfs_close(log);
+    KCHECK_EQ(err, 0);
+    if (err < 0)
+        return;
+    bool waiting = false;
+    uint64_t end = timer_uptime_ms() + 20000;
+    while (!waiting && timer_uptime_ms() < end) {
+        void *data = NULL;
+        size_t size = 0;
+        if (vfs_read_whole(OUT, 4096, &data, &size) == 0 && data != NULL) {
+            char text[256] = { 0 };
+            memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+            waiting = strstr(text, "muslhello: waiting") != NULL;
+        }
+        kfree(data);
+        if (!waiting)
+            thread_sleep_ms(10);
+    }
+    /* The door is shut only while the program spawns, and always opened
+     * again before any check can end the test. */
+    process_spawns_close(true);
+    signal_send_kernel(p, SIGUSR1, 0);
+    int code = -99999;
+    bool ended = process_wait(p, &code, false, timer_deadline_ms(20000)) >= 0;
+    process_spawns_close(false);
+    if (!ended) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -99999;
+    }
+    process_release(p);
+    void *data = NULL;
+    size_t size = 0;
+    char text[512] = { 0 };
+    if (vfs_read_whole(OUT, 4096, &data, &size) == 0 && data != NULL)
+        memcpy(text, data, size < sizeof text - 1 ? size : sizeof text - 1);
+    kfree(data);
+    vfs_unlink(OUT);
+    if (code != 0)
+        kprintf("muslhello said:\n%s\n", text);
+    KCHECK(waiting);
+    KCHECK(!process_spawns_closed());
+    KCHECK_EQ(code, 0);
+    KCHECK(strstr(text, "posix_spawn said 142 (The computer is shutting down)") != NULL);
+}
+
 /* Run a Phase 2 test program as `who` (spawn `flags`) with its output in
  * OUT; it must exit 0 and say "<name>: all checks passed". */
 static void run_checks_as(struct ktest_context *ktest_ctx, const char *name,

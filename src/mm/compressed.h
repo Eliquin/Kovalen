@@ -75,6 +75,11 @@ struct compressed_stats {
 };
 void compressed_get_stats(struct compressed_stats *stats);
 
+/* At boot, once RAM can be had (kernel.c): the pool's first table pages
+ * made now, so the first compression - which comes when RAM is short -
+ * needs none for its bookkeeping (K1175). */
+void compressed_init(void);
+
 /* What compression adds to what may be promised (THE PROMISE, above). */
 uint64_t compressed_counted_pages(void);
 /* Pool pages in use now (cheap: one load). */
@@ -82,6 +87,8 @@ uint64_t compressed_pool_pages(void);
 bool compressed_strict(void);
 void compressed_set_strict(bool strict);
 
+/* Tests only (K1175): did compressed_init make the first table pages? */
+bool compressed_boot_pages_made_for_tests(void);
 /* Tests only: the pool's cap in pages (0: back to a quarter of RAM). */
 void compressed_set_cap_for_tests(uint64_t pages);
 /* Tests only: where a stored page's slot is, and its size in bytes (it

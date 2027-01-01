@@ -86,7 +86,10 @@ All-zero pages are stored as a mark alone, with no pool space.
   descriptor and the slot (K877): damage to a pool page spoils only the
   pages stored in it - each load fails and ends its program - and the
   programs' teardown frees them normally; no handle makes the kernel read
-  a frame the pool doesn't own. Empty
+  a frame the pool doesn't own. The descriptors' table only grows; its
+  first two pages (the directory and room for 85 pool pages) are made at
+  boot, so the first compression - which comes when RAM is short - needs
+  no RAM for its bookkeeping (K1175). Empty
   pool pages go back at once. The pool is capped at a quarter of RAM.
 - **Unmapping and exit.** Unmapping a range frees its parked pages, and
   so does destroying an address space.

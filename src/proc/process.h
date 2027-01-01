@@ -1093,6 +1093,10 @@ int  process_memory_free_range_locked(struct process *p, size_t pages, uintptr_t
  * RAM: the program is ended), -EIO (the file could not be read).
  */
 int  process_handle_fault(struct process *p, uintptr_t address, bool write, bool exec);
+/* K1243: is `address` in a region whose protection refuses this access
+ * (a signal's SIGNAL_FAULT_PROTECTION)? False with no region there. */
+bool process_fault_refused_by_protection(struct process *p, uintptr_t address, bool write,
+                                         bool exec);
 
 /* What a futex at user `address` is keyed by (sync/futex.c): the shared
  * memory object or page cache and the byte offset in it if the word is in

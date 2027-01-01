@@ -72,16 +72,14 @@ static __inline long __kv_raw3(long n, long a1, long a2, long a3)
 #endif
 
 /* Kovalen's error numbers are Linux's, but for its own EUNTRUSTED
- * (a program in a place not trusted to hold programs): EACCES there;
- * ENOTREADY (the random generator not ready yet, K470): EAGAIN; and
- * ESHUTTINGDOWN (the computer is shutting down, K1106): EBUSY, what such
- * a refusal said before. */
+ * (a program in a place not trusted to hold programs): EACCES there; and
+ * ENOTREADY (the random generator not ready yet, K470): EAGAIN.
+ * ESHUTTINGDOWN (142, the computer is shutting down, K1106) goes through
+ * as it is: musl's <errno.h> and strerror name it (patch 0012, K1281). */
 static __inline long __kv_err(long r)
 {
 	if (r == -KV_ENOTREADY)
 		return -11;                     /* EAGAIN */
-	if (r == -KV_ESHUTTINGDOWN)
-		return -16;                     /* EBUSY */
 	return r == -KV_EUNTRUSTED ? -13 /* EACCES */ : r;
 }
 

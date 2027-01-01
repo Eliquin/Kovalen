@@ -24,6 +24,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <spawn.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -175,6 +176,50 @@ static void check_context_change(void)
 	CHECK(got_signal == SIGILL);
 	CHECK(rax == 1234);
 	signal(SIGILL, SIG_DFL);
+}
+
+/* K1243: si_code tells a fault on an address nothing maps (SEGV_MAPERR)
+ * from one a mapping refuses (SEGV_ACCERR): a write to a read-only page,
+ * a read of a PROT_NONE one - what a garbage collector's write barrier
+ * by protection relies on. The handler skips the 3-byte access. */
+static volatile int segv_code;
+static void *volatile segv_addr;
+
+static void skip_access(int sig, siginfo_t *si, void *ctx)
+{
+	ucontext_t *uc = ctx;
+	got_signal = sig;
+	segv_code = si->si_code;
+	segv_addr = si->si_addr;
+	uc->uc_mcontext.gregs[REG_RIP] += 3;
+}
+
+static void check_fault_codes(void)
+{
+	struct sigaction sa = { .sa_sigaction = skip_access, .sa_flags = SA_SIGINFO };
+	CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+	char *p = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(p != MAP_FAILED);
+	if (p == MAP_FAILED)
+		return;
+	p[0] = 1;
+	CHECK(mprotect(p, 4096, PROT_READ) == 0);
+	CHECK(mprotect(p + 4096, 4096, PROT_NONE) == 0);
+	/* mov %rax, (%rdx): 48 89 02 */
+	got_signal = 0;
+	__asm__ volatile (".byte 0x48, 0x89, 0x02" : : "a"(7L), "d"(p) : "memory");
+	CHECK(got_signal == SIGSEGV && segv_code == SEGV_ACCERR && segv_addr == p);
+	/* mov (%rdx), %rax: 48 8b 02 */
+	long v = 0;
+	got_signal = 0;
+	__asm__ volatile (".byte 0x48, 0x8b, 0x02" : "+a"(v) : "d"(p + 4096) : "memory");
+	CHECK(got_signal == SIGSEGV && segv_code == SEGV_ACCERR && segv_addr == p + 4096);
+	CHECK(munmap(p, 2 * 4096) == 0);
+	/* Nothing mapped there now: SEGV_MAPERR. */
+	got_signal = 0;
+	__asm__ volatile (".byte 0x48, 0x8b, 0x02" : "+a"(v) : "d"(p) : "memory");
+	CHECK(got_signal == SIGSEGV && segv_code == SEGV_MAPERR && segv_addr == p);
+	signal(SIGSEGV, SIG_DFL);
 }
 
 /* ------------------------------------------- EINTR and SA_RESTART -- */
@@ -1063,6 +1108,7 @@ int main(int argc, char **argv)
 	check_mask_pending_suspend();
 	check_altstack_and_resethand();
 	check_context_change();
+	check_fault_codes();
 	check_eintr_and_restart();
 	check_ppoll_mask();
 	check_ppoll_mask_when_another_thread_takes_it();

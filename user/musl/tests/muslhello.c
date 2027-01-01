@@ -8,7 +8,8 @@
  * only getrandom's wait for an unseeded generator, K466, K584;
  * "urandom-wait": the same for a read of /dev/urandom, K649;
  * "urandom-keep", "urandom-signal": what a read of it leaves behind in
- * the kernel and how a signal ends a long one, K649's review). The kernel's test
+ * the kernel and how a signal ends a long one, K649's review;
+ * "spawn-closed": a spawn while the computer shuts down, K1281). The kernel's test
  * (src/proc/musl_test.c) runs it and reads its exit code and output.
  */
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <spawn.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
@@ -180,8 +182,35 @@ static int urandom_signal(void)
 	return failures != 0 ? 1 : 0;
 }
 
+/* "muslhello spawn-closed" (K1281): the kernel's test closes the door to
+ * new programs, as a shutdown does, and sends SIGUSR1. A spawn then must
+ * fail with Kovalen's own ESHUTTINGDOWN (142), named by <errno.h> and
+ * strerror - not EBUSY, not an unnamed number. */
+static int spawn_closed(char *self)
+{
+	CHECK(ESHUTTINGDOWN == 142);
+	CHECK(strcmp(strerror(ESHUTTINGDOWN), "The computer is shutting down") == 0);
+	sigset_t usr1;
+	sigemptyset(&usr1);
+	sigaddset(&usr1, SIGUSR1);
+	CHECK(sigprocmask(SIG_BLOCK, &usr1, NULL) == 0);
+	printf("muslhello: waiting\n");
+	fflush(stdout);
+	int sig = 0;
+	CHECK(sigwait(&usr1, &sig) == 0 && sig == SIGUSR1);
+	char *argv[] = { self, "quiet", NULL };
+	char *envp[] = { NULL };
+	pid_t pid = 0;
+	int r = posix_spawn(&pid, "/bin/muslhello", NULL, NULL, argv, envp);
+	printf("muslhello: posix_spawn said %d (%s)\n", r, strerror(r));
+	CHECK(r == ESHUTTINGDOWN);
+	return failures != 0 ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "spawn-closed") == 0)
+		return spawn_closed(argv[0]);
 	if (argc == 2 && strcmp(argv[1], "random-wait") == 0)
 		return random_wait(0);
 	if (argc == 2 && strcmp(argv[1], "random-wait-insecure") == 0)

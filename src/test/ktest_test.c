@@ -28,6 +28,9 @@
 #include "lib/errno.h"
 #include "lib/kprintf.h"
 #include "security/security.h"
+#include "security/apps.h"
+#include "fs/vfs.h"
+#include "proc/cred.h"
 #include "proc/port.h"
 #include "proc/process.h"
 #include "mm/dma.h"
@@ -224,6 +227,83 @@ KTEST(ktest_switches_and_programs_left_by_a_failed_test_are_put_back)
     /* All off now: a second look finds nothing. */
     KCHECK_EQ(ktest_knobs_disarm(what, sizeof what), 0);
     KCHECK_EQ(ktest_leftovers_check(&before, what, sizeof what, note, sizeof note), 0);
+}
+
+/* K1311: a test that moves the security store and the place for apps to
+ * a folder of its own under /tmp (as the app tests do) and fails before
+ * putting them back: the runner's after-test check names both and puts
+ * back what was there before, so the folder can go without the store
+ * pointing into it (the next app test's unmount of it crashed the run
+ * once). A store that is where it was is not touched (the second look). */
+#define STORE_TOP "/tmp/ktharness-store"
+#define KEEP_TOP  "/ktharness-keep"
+static struct filesystem *store_test_fs;
+
+static void leaves_the_store_moved(struct ktest_context *ktest_ctx)
+{
+    apps_attach(store_test_fs, STORE_TOP "/apps");
+    security_store_attach(store_test_fs, STORE_TOP, "Kovalen/System");
+    KCHECK(false);                      /* the failure before the clean-up */
+}
+
+KTEST(ktest_a_security_store_left_by_a_failed_test_is_put_back)
+{
+    static char mount[FILE_PATH_MAX], folder[FILE_PATH_MAX], dir[FILE_PATH_MAX];
+    store_test_fs = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(store_test_fs != NULL);
+    vfs_mkdir(STORE_TOP);
+    KCHECK_EQ(vfs_mount(STORE_TOP, store_test_fs), 0);
+    vfs_mkdir(STORE_TOP "/Kovalen");
+    vfs_mkdir(STORE_TOP "/Kovalen/System");
+    vfs_chmod(STORE_TOP "/Kovalen/System", 0700);
+    vfs_mkdir(STORE_TOP "/apps");
+    struct ktest_leftovers before;
+    ktest_leftovers_before(&before);
+    struct ktest_context inner;
+    ktest_run_inner_into(leaves_the_store_moved, &inner);
+    char what[512], note[160];
+    size_t found = ktest_leftovers_check(&before, what, sizeof what, note, sizeof note);
+    kprintf("(found: %s) ", what);
+    struct filesystem *store_fs, *apps_fs;
+    security_store_test_get(&store_fs, mount, folder);
+    apps_test_get(&apps_fs, dir);
+    bool store_back = store_fs == before.store_fs && strcmp(mount, before.store_mount) == 0 &&
+                      strcmp(folder, before.store_folder) == 0;
+    bool apps_back = apps_fs == before.apps_fs && strcmp(dir, before.apps_dir) == 0;
+    /* The folder goes, as the next app test's start removes it. */
+    vfs_unlink(STORE_TOP "/Kovalen/System/" SECURITY_STORE_MARKER);
+    vfs_unmount(STORE_TOP);
+    vfs_rmdir(STORE_TOP);
+    KCHECK(inner.failed);
+    KCHECK_EQ(found, 2);
+    KCHECK(strstr(what, "the security store at " STORE_TOP "/Kovalen/System") != NULL);
+    KCHECK(strstr(what, "the place for apps at " STORE_TOP "/apps") != NULL);
+    KCHECK(store_back);
+    KCHECK(apps_back);
+    KCHECK_EQ(ktest_leftovers_check(&before, what, sizeof what, note, sizeof note), 0);
+
+    /* A move onto a file system mounted outside /tmp is the system's own
+     * (homes moving to /vault): left where it is, not a leftover. */
+    struct filesystem *keep = ramfs_create(UID_ROOT, GID_ROOT, 0755);
+    KCHECK(keep != NULL);
+    KCHECK_EQ(vfs_mkdir(KEEP_TOP), 0);
+    KCHECK_EQ(vfs_mount(KEEP_TOP, keep), 0);
+    vfs_mkdir(KEEP_TOP "/Kovalen");
+    vfs_mkdir(KEEP_TOP "/Kovalen/System");
+    vfs_chmod(KEEP_TOP "/Kovalen/System", 0700);
+    ktest_leftovers_before(&before);
+    security_store_attach(keep, KEEP_TOP, "Kovalen/System");
+    found = ktest_leftovers_check(&before, what, sizeof what, note, sizeof note);
+    security_store_test_get(&store_fs, mount, folder);
+    bool left_alone = store_fs == keep;
+    if (before.store_fs != NULL)
+        security_store_attach(before.store_fs, before.store_mount, before.store_folder);
+    else
+        security_store_detach();
+    vfs_unmount(KEEP_TOP);
+    vfs_rmdir(KEEP_TOP);
+    KCHECK_EQ(found, 0);
+    KCHECK(left_alone);
 }
 
 /* wait_for_disks used to keep a reference on every disk at each of its
