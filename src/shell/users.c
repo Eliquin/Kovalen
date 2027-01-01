@@ -46,6 +46,7 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/errno.h"
+#include "lib/password_rule.h"         /* PASSWORD_RULE_TEXT (K1435) */
 
 #define MAX_WORDS   16
 #define SU_DEPTH    SHELL_SU_DEPTH
@@ -453,8 +454,8 @@ void cmd_passwd(const char *args)
             kprintf("The password of %s was changed%s.\n", name,
                     accounts_persistent() ? "" : " (kept in memory only: no system disk)");
         else if (err == -EINVAL)
-            kprintf("passwd: a password is 1-%d characters, no control characters\n",
-                    ACCOUNT_PASSWORD_MAX);
+            kprintf("passwd: refused by %s (at most %d bytes, no control characters, "
+                    "not the built-in one)\n", PASSWORD_RULE_TEXT, ACCOUNT_PASSWORD_MAX);
         else
             kprintf("passwd: %s\n", error_name(err));
     }
@@ -498,8 +499,8 @@ static void users_create(const char *name)
     int err = account_create(name, secret, &uid);
     secure_zero(secret, sizeof secret);
     if (err == -EINVAL) {
-        kprintf("users: a password is 1-%d characters, no control characters\n",
-                ACCOUNT_PASSWORD_MAX);
+        kprintf("users: refused by %s (at most %d bytes, no control characters, "
+                "not the built-in one)\n", PASSWORD_RULE_TEXT, ACCOUNT_PASSWORD_MAX);
         return;
     }
     if (err == -ENOSPC) {

@@ -512,9 +512,9 @@ folder) keeps the folder lock `.lock`, and a second one there stops
    programs): a program that ended without a word gives its place back.
 2. Only the person's own account is served. Another account's hello is
    answered with `TX_RULE_NOT_YOURS` and its port dropped.
-3. An agent of the person may look (hello, list, items, paths, watch),
-   not start or change anything (`TX_RULE_AGENT_LATER`) until TR6
-   brings grants and the person's yes.
+3. An agent of the person may look (hello, list, items, paths, watch)
+   at its own jobs and those inside its folder grants (K1452), ask for a
+   job and control its own (TR6, section 16).
 4. Every message has its exact size and the version; anything else is
    `TX_RULE_BAD_MESSAGE`.
 
@@ -1339,6 +1339,25 @@ day an agent is granted the transfer tool. It fails closed until then.
   has run out (a timed one the kernel hasn't removed yet) counts for
   nothing.
 
+**What an agent sees** (K1452, the owner's rule, 31 December 2026). A
+job's title, paths and file names are the person's. An agent sees the
+jobs it asked for itself (not one read back after a restart: agent
+numbers come again after a boot) and, of the others, only those whose
+every path - each source and the destination (a check's list; a delete
+has none) - is inside its read grants, each looked up from the grant
+as the kernel judges a grant (no link, no other disk on the way). Every
+other job is left out of its list (`TX_LIST`) and its watch
+(`TX_WATCH`: its events, and the counts its answer gives), and asking
+about one by number (`TX_ITEMS`, `TX_PATHS`, `TX_FILES`, `TX_SUMS`,
+`TX_LEFT`, pause, resume, cancel) is refused with `TX_RULE_GRANTS`:
+"That job is outside the agent's folder grants...". An agent that isn't
+running sees only its own. The grants are read afresh for each request
+and each tick (a grant taken back counts from the next one); a job keeps
+its verdict for the grant set it was judged under (its paths never
+change), so the lookups run once per job and grant set. The person's
+programs see every job, as before. Host test
+`test_agent_sees_only_its_share`; transferk --selftest.
+
 **The person's yes.** An accepted request becomes a job in the new
 state `TX_ASKING`: nothing is done, no journal is written, the panel
 counts it and the Transfers window shows "An agent asks to copy ..."
@@ -1568,7 +1587,8 @@ all seven mediums were true (M7 needs the owner: K1452). Fixed with tests
   shortened " - Copy" name; volume_same no longer compares free space.
 
 Left as debt rows: K1451 (a Replace's failed rename after the Trash),
-K1452 (what agents may list: the owner decides), K1453 (a link replaced
+K1452 (what agents may list; since done: section 16, "What an agent
+sees"), K1453 (a link replaced
 by a plain unlink: needs a kernel call), K1454, K1455, K1456, K1457,
 K1458 (a program under a picture's name), K1459 (a private folder made
 in one step; folder times).

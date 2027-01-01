@@ -46,6 +46,7 @@
 #include "mm/kheap.h"
 #include "lib/sha256.h"                 /* secure_zero */
 #include "lib/string.h"
+#include "lib/password_rule.h"         /* K1435 */
 #include "lib/format.h"
 #include "lib/errno.h"
 #include "lib/klog.h"
@@ -189,12 +190,19 @@ static bool password_valid(const char *password)
     return true;
 }
 
+static bool is_built_in(const char *password)
+{
+    return strcmp(password, ACCOUNT_DEFAULT_ROOT_PASSWORD) == 0;
+}
+
+/* K1435: every new password meets the rule (lib/password_rule.h: at
+ * least PASSWORD_MIN_CHARACTERS (8) characters - not bytes - and not one of
+ * the most common), and is not root's built-in one. Checked here before
+ * accountk is asked, and by accountk again. */
 bool account_new_password_acceptable(const char *password)
 {
-    size_t n = strlen(password);
-    size_t d = sizeof ACCOUNT_DEFAULT_ROOT_PASSWORD - 1;
-    return password_valid(password) && n >= LOGIN_NEW_PASSWORD_MIN &&
-           !(n == d && memcmp(password, ACCOUNT_DEFAULT_ROOT_PASSWORD, d) == 0);
+    return password_valid(password) && password_rule_met(password) &&
+           !is_built_in(password);
 }
 
 bool account_must_change_password(const char *name)
@@ -735,7 +743,7 @@ int account_create(const char *name, const char *password, uint32_t *uid_out)
 {
     if (!caller_is_root())
         return -EPERM;
-    if (!account_name_valid(name) || !password_valid(password))
+    if (!account_name_valid(name) || !account_new_password_acceptable(password))
         return -EINVAL;
     int err = changes_refused();
     if (err < 0)
@@ -786,7 +794,12 @@ int account_delete(const char *name)
 
 int account_set_password(const char *name, const char *password)
 {
-    if (!password_valid(password))
+    /* A new password meets the rule (K1435). One exception: root given
+     * its built-in password back (a test, or a person putting it back) -
+     * accountk stores it as the built-in one, which must be changed at
+     * the next login, so it is never a usable well-known password. */
+    if (!account_new_password_acceptable(password) &&
+        !(strcmp(name, "root") == 0 && is_built_in(password)))
         return -EINVAL;
     int refused = changes_refused();
     if (refused < 0)

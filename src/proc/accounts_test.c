@@ -46,8 +46,8 @@ KTEST(accounts_names_are_checked)
     KCHECK(!account_name_valid("root"));
     KCHECK(!account_name_valid("nobody"));
     /* ...and accountk refuses the reserved ones it keeps. */
-    KCHECK_EQ(account_create("login", "x", NULL), -EINVAL);
-    KCHECK_EQ(account_create("netk", "x", NULL), -EINVAL);
+    KCHECK_EQ(account_create("login", "valid password", NULL), -EINVAL);
+    KCHECK_EQ(account_create("netk", "valid password", NULL), -EINVAL);
 }
 
 KTEST(accounts_root_has_the_built_in_password)
@@ -70,12 +70,12 @@ KTEST(accounts_create_check_change_delete)
     size_t before = account_count();
     uint32_t alice, bob;
     KCHECK_EQ(account_create("ktalice", "wonder land", &alice), 0);
-    KCHECK_EQ(account_create("ktbob", "builder", &bob), 0);
+    KCHECK_EQ(account_create("ktbob", "builder bob", &bob), 0);
     KCHECK(alice >= ACCOUNT_FIRST_UID);
     KCHECK(bob != alice);
     KCHECK_EQ(account_count(), before + 2);
-    KCHECK_EQ(account_create("ktalice", "again", NULL), -EEXIST);
-    KCHECK_EQ(account_create("Bad Name", "x", NULL), -EINVAL);
+    KCHECK_EQ(account_create("ktalice", "again and again", NULL), -EEXIST);
+    KCHECK_EQ(account_create("Bad Name", "valid password", NULL), -EINVAL);
     KCHECK_EQ(account_create("ktcarol", "", NULL), -EINVAL);           /* no password */
     KCHECK_EQ(account_create("ktcarol", "tab\there", NULL), -EINVAL);  /* control char */
 
@@ -93,26 +93,26 @@ KTEST(accounts_create_check_change_delete)
     KCHECK_EQ(c.uid, alice);
     KCHECK_EQ(c.gid, alice);
     KCHECK_EQ(account_check_password("ktalice", "wonder lane", NULL), -EACCES);
-    KCHECK_EQ(account_check_password("ktalice", "builder", NULL), -EACCES);
-    KCHECK_EQ(account_check_password("nosuchuser", "builder", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("ktalice", "builder bob", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("nosuchuser", "builder bob", NULL), -EACCES);
     KCHECK_EQ(account_check_password("nobody", "", NULL), -EACCES);    /* can't log in */
 
     /* A new password replaces the old one. */
-    KCHECK_EQ(account_set_password("ktalice", "rabbit"), 0);
+    KCHECK_EQ(account_set_password("ktalice", "white rabbit"), 0);
     KCHECK_EQ(account_check_password("ktalice", "wonder land", NULL), -EACCES);
-    KCHECK_EQ(account_check_password("ktalice", "rabbit", NULL), 0);
-    KCHECK_EQ(account_set_password("nosuchuser", "x"), -ENOENT);
+    KCHECK_EQ(account_check_password("ktalice", "white rabbit", NULL), 0);
+    KCHECK_EQ(account_set_password("nosuchuser", "valid password"), -ENOENT);
 
     /* The calls check who asks, not only the shell: another account
      * makes and deletes nothing, and sets only its own password. */
     struct cred before_cred = cred_set_current((struct cred){ alice, alice, 0 });
     KCHECK_EQ(account_create("ktmallory", "x", NULL), -EPERM);
     KCHECK_EQ(account_delete("ktbob"), -EPERM);
-    KCHECK_EQ(account_set_password("ktbob", "stolen"), -EPERM);
-    KCHECK_EQ(account_set_password("root", "stolen"), -EPERM);
-    KCHECK_EQ(account_set_password("ktalice", "rabbit"), 0);         /* her own */
+    KCHECK_EQ(account_set_password("ktbob", "stolen password"), -EPERM);
+    KCHECK_EQ(account_set_password("root", "stolen password"), -EPERM);
+    KCHECK_EQ(account_set_password("ktalice", "white rabbit"), 0);         /* her own */
     cred_set_current(before_cred);
-    KCHECK_EQ(account_check_password("ktbob", "builder", NULL), 0);
+    KCHECK_EQ(account_check_password("ktbob", "builder bob", NULL), 0);
     KCHECK(!account_by_name("ktmallory", &e));
 
     /* Homes on FAT are owned by name, in any case. */
@@ -125,7 +125,7 @@ KTEST(accounts_create_check_change_delete)
     KCHECK_EQ(account_delete("ktalice"), 0);
     KCHECK_EQ(account_delete("ktalice"), -ENOENT);
     KCHECK(!account_by_name("ktalice", &e));
-    KCHECK_EQ(account_check_password("ktalice", "rabbit", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("ktalice", "white rabbit", NULL), -EACCES);
     KCHECK_EQ(account_home_owner("ktalice", 7), UID_ROOT);  /* its home: root's now */
     KCHECK_EQ(account_delete("ktbob"), 0);
     KCHECK_EQ(account_count(), before);
@@ -334,7 +334,7 @@ static bool wait_attached(bool want, uint64_t ms)
 KTEST(accounts_without_the_service_nothing_is_checked_and_a_new_one_takes_over)
 {
     account_delete("ktkill");
-    KCHECK_EQ(account_create("ktkill", "before", NULL), 0);
+    KCHECK_EQ(account_create("ktkill", "before the kill", NULL), 0);
     struct process *svc = accounts_service_process();
     KCHECK(svc != NULL);
     if (svc == NULL)
@@ -346,10 +346,17 @@ KTEST(accounts_without_the_service_nothing_is_checked_and_a_new_one_takes_over)
     /* No service: every check and change fails, and says why; the
      * directory stays as it was. */
     struct cred c;
-    KCHECK_EQ(account_check_password("ktkill", "before", &c), -EHOSTDOWN);
+    KCHECK_EQ(account_check_password("ktkill", "before the kill", &c), -EHOSTDOWN);
     KCHECK_EQ(account_check_password("root", "toor", &c), -EHOSTDOWN);
-    KCHECK_EQ(account_create("ktother", "x", NULL), -EHOSTDOWN);
-    KCHECK_EQ(account_set_password("ktkill", "x"), -EHOSTDOWN);
+    KCHECK_EQ(account_create("ktother", "other password", NULL), -EHOSTDOWN);
+    KCHECK_EQ(account_set_password("ktkill", "other password"), -EHOSTDOWN);
+    /* K1435: the kernel judges a new password itself, before accountk is
+     * asked (accountk judges it again): refused here without a service. */
+    KCHECK_EQ(account_create("ktother", "short", NULL), -EINVAL);
+    KCHECK_EQ(account_create("ktother", "Password", NULL), -EINVAL);
+    KCHECK_EQ(account_set_password("ktkill", "1234567"), -EINVAL);
+    KCHECK_EQ(account_set_password("ktkill", "iloveyou"), -EINVAL);
+    KCHECK_EQ(account_set_password("root", "toor"), -EHOSTDOWN);   /* the one exception */
     KCHECK_EQ(account_wait_ms("ktkill"), 0);
     struct account_entry e;
     KCHECK(account_by_name("ktkill", &e));
@@ -360,7 +367,7 @@ KTEST(accounts_without_the_service_nothing_is_checked_and_a_new_one_takes_over)
     KCHECK(accounts_service_attached());
     KCHECK_EQ(account_check_password("root", "toor", &c), 0);
     if (accounts_persistent()) {
-        KCHECK_EQ(account_check_password("ktkill", "before", &c), 0);
+        KCHECK_EQ(account_check_password("ktkill", "before the kill", &c), 0);
         KCHECK_EQ(account_delete("ktkill"), 0);
     } else {
         /* Memory only: gone with the old accountk. ktuser too: make it
@@ -368,6 +375,6 @@ KTEST(accounts_without_the_service_nothing_is_checked_and_a_new_one_takes_over)
         KCHECK(!account_by_name("ktkill", &e));
         uint32_t uid;
         if (!account_by_name("ktuser", &e))
-            KCHECK_EQ(account_create("ktuser", "ktuser", &uid), 0);
+            KCHECK_EQ(account_create("ktuser", KTUSER_PASSWORD, &uid), 0);
     }
 }

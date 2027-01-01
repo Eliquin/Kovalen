@@ -827,7 +827,7 @@ __attribute__((noreturn)) static void kmain_phase2(void)
         struct account_entry who;
         if (account_by_name("ktuser", &who))
             uid = who.uid;
-        else if (account_create("ktuser", "ktuser", &uid) == 0)
+        else if (account_create("ktuser", KTUSER_PASSWORD, &uid) == 0)
             homes_create("ktuser", uid);
         if (uid != UID_USER)
             klog_warn("Tests: ktuser is uid %u, not %u", uid, UID_USER);
