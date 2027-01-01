@@ -156,6 +156,8 @@ static void save_report(void)
     }
     char path[256];
     int err = report_default_path(path, sizeof path, app.snap->unix_time);
+    if (err == 0)
+        err = report_unique_path(path, sizeof path);
     if (err < 0) {
         app_message(true, "No place to save the report: %s.", error_name(err));
         return;
@@ -401,7 +403,9 @@ static void take_new(void)
     if (seq != app.shown_seq) {
         const struct snapshot *s = snapshot_acquire();
         if (s != NULL) {
-            if (app.snap != NULL)
+            /* the newer is marked as read now: giving back the older
+             * leaves that mark alone (audit 17, S1) */
+            if (app.snap != NULL && app.snap != s)
                 snapshot_release(app.snap);
             app.snap = s;
             app.shown_seq = s->seq;
@@ -412,7 +416,7 @@ static void take_new(void)
     if (gen != app.shown_inv) {
         const struct inventory *inv = inventory_acquire();
         if (inv != NULL) {
-            if (app.inv != NULL)
+            if (app.inv != NULL && app.inv != inv)
                 inventory_release(app.inv);
             app.inv = inv;
             app.shown_inv = inv->generation;

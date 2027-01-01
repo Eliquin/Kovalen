@@ -105,6 +105,9 @@ void format_value(enum unit u, int64_t milli, char *out, size_t size);
 /* The status colours. */
 enum status { STATUS_NONE, STATUS_OK, STATUS_WARN, STATUS_BAD };
 const char *status_name(enum status s);     /* "OK", "Near limit", ... */
+/* The stable, lower-case words of `sysmon --json` (audit 17, J1): a
+ * contract for programs and agents, never changed for the look. */
+const char *status_key(enum status s);      /* "ok", "near_limit", ... */
 
 /*
  * Where a value is expected to be. low/high are present only with their
@@ -228,6 +231,12 @@ bool answer_ok(long rc, void *answer, size_t size, char *why, size_t why_size);
  * zero). answer_ok is this with newest = 1. */
 bool answer_ok_version(long rc, void *answer, size_t size, uint32_t newest, char *why,
                        size_t why_size);
+/* HWINFO_POWER's answer (`rc` bytes in *pw), checked as every other
+ * answer is (audit 17, S3): versions 1-4, the battery count cut to the
+ * array, every string ended. false (and *pw zero, the reason in why) if
+ * it can't be used. */
+#define HWINFO_POWER_NEWEST 4u
+bool power_answer_ok(long rc, struct hwinfo_power *pw, char *why, size_t why_size);
 /* ---- the firmware: sensors, power, events (all pure) ---- */
 
 /* ACPI's tenths of a kelvin as milli-degrees Celsius: 3132 -> 40000. */
@@ -311,6 +320,8 @@ struct app_power {
     int64_t  mw;                    /* ESTIMATE over the last sample, in mW
                                        (UNIT_WATT's milli-units)             */
     uint64_t energy_uj;             /* ESTIMATE since it started             */
+    bool     measuring;             /* first listed in this sample: no interval
+                                       yet, so `mw` is not a figure (S4)    */
 };
 
 /* A diagnostic finding. */
@@ -368,6 +379,10 @@ struct snapshot {
     uint32_t group_count;
     struct group groups[GROUPS_MAX];
     uint32_t sensor_count;
+    uint32_t sensors_untracked;     /* shown, but no history, statistics or
+                                       events: the sampler's table is full
+                                       of keys seen in the last 10 minutes */
+    uint32_t sensors_dropped;       /* not shown at all: past SENSORS_MAX   */
     struct sensor sensors[SENSORS_MAX];
     uint32_t finding_count;
     struct finding findings[FINDINGS_MAX];
@@ -454,6 +469,8 @@ struct snapshot {
     struct wake_source wake[WAKE_TOP];
     bool     apps_valid;            /* HWINFO_APP_ENERGY answered             */
     uint32_t apps_flags;            /* HWINFO_APP_ENERGY_*                    */
+    bool     apps_truncated;        /* the kernel listed only the first
+                                       HWINFO_APPS_MAX programs (S4)        */
     char     apps_why[64];
     uint32_t app_count;             /* entries in apps[] (the most first)     */
     struct app_power apps[APP_TOP];
@@ -586,6 +603,12 @@ size_t sampler_log_copy(char *out, size_t size);
 /* The self-test's view of the triple buffer (selftest.c). */
 struct snapshot *snapshot_begin_write(void);
 void snapshot_publish(struct snapshot *s);
+/* The sampler's table of sensors (S5): track `key` as a sample at
+ * `now_ms` would; false when it has no slot for it. */
+bool sampler_track_for_test(const char *key, uint64_t now_ms);
+/* The same for the inventory's buffers. */
+struct inventory *inventory_begin_write(void);
+void inventory_publish(struct inventory *inv);
 
 /* --------------------------------------------------------- sensorlog.c -- */
 
@@ -688,6 +711,10 @@ enum severity boot_policy_state(const struct hwinfo_system *sy, char *value, siz
                                 char *detail, size_t detail_size);
 const char *verdict_name(enum verdict v);
 const char *severity_name(enum severity s);
+/* The same as stable lower-case words for `sysmon --json` (J1). */
+const char *verdict_key(enum verdict v);    /* healthy, attention, problem */
+const char *severity_key(enum severity s);  /* ok, info, attention, problem,
+                                               unchecked */
 /* Counts in a kernel log text: lines with [ WARN ], [FAILED]/[ERROR],
  * the kernel's crash marker ("*** KERNEL CRASH ***", "KERNEL PANIC"),
  * programs that crashed, Wi-Fi firmware restarts. */
@@ -732,6 +759,10 @@ size_t report_build(const struct snapshot *snap, const struct inventory *inv,
 /* Write it to `path` (creating ~/Documents when it is the default
  * place). 0 or a negative error. */
 int report_save(const char *path, const char *text, size_t length);
+/* A name no file has yet: `path` itself, or with -2, -3, ... before its
+ * extension (two saves in one second keep both reports). 0, -EEXIST (99
+ * taken) or -ENAMETOOLONG. */
+int report_unique_path(char *path, size_t size);
 /* The default name: ~/Documents/sysmon-YYYYMMDD-HHMMSS.txt. */
 int report_default_path(char *out, size_t size, int64_t unix_time);
 /* Names for PCI classes, NVMe warnings, ... shared with the views. */

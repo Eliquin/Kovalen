@@ -922,17 +922,35 @@ int report_save(const char *path, const char *text, size_t length)
                 return err;
         }
     }
-    int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-    if (h < 0)
-        return h;
-    size_t done = 0;
-    while (done < length) {
-        long n = file_write(h, text + done, length - done);
-        if (n <= 0) {
-            handle_close(h);
-            return n < 0 ? (int)n : -EIO;
+    /* Whole or not at all (docs/SAFE_SAVING.md; audit 17, R1): a power cut
+     * or a full disk leaves the file as it was, never empty or cut. */
+    return file_save_atomic(path, text, length);
+}
+
+int report_unique_path(char *path, size_t size)
+{
+    struct file_info info;
+    if (file_stat(path, &info) != 0)
+        return 0;                       /* free: the name as it is */
+    size_t len = strlen(path);
+    const char *dot = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    size_t stem = dot != NULL && (slash == NULL || dot > slash) ? (size_t)(dot - path) : len;
+    char base[256], ext[16];
+    if (stem >= sizeof base || len - stem >= sizeof ext)
+        return -ENAMETOOLONG;
+    memcpy(base, path, stem);
+    base[stem] = '\0';
+    strlcpy(ext, path + stem, sizeof ext);
+    for (int i = 2; i < 100; i++) {
+        char next[256];
+        size_t n = (size_t)snprintf(next, sizeof next, "%s-%d%s", base, i, ext);
+        if (n >= sizeof next || n >= size)
+            return -ENAMETOOLONG;
+        if (file_stat(next, &info) != 0) {
+            strlcpy(path, next, size);
+            return 0;
         }
-        done += (size_t)n;
     }
-    return handle_close(h);
+    return -EEXIST;
 }

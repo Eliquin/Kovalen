@@ -44,6 +44,7 @@
  */
 #include "disks.h"
 #include "golden.h"
+#include <stddef.h>
 
 #define MESSAGE_MS     10000
 #define POLL_MS        500
@@ -121,7 +122,7 @@ static void message(bool error, const char *format, ...)
 }
 
 /* Read the selected disk's layout again; keep the selection by start. */
-static void load_layout(void)
+static void read_layout(void)
 {
     bool had = app.have_layout;
     app.have_layout = false;
@@ -137,6 +138,7 @@ static void load_layout(void)
     if (plug <= 0 || disk_layout(app.disk_name, &app.layout) < 0 ||
         disk_plug(app.disk_name) != plug)
         return;
+    disk_clean_layout(&app.layout);
     app.layout_plug = (uint64_t)plug;
     app.have_layout = true;
     app.item_count = layout_items(&app.layout, false, app.items, ITEM_MAX);
@@ -152,11 +154,48 @@ static void load_layout(void)
         app.item_start = app.items[keep].start;
 }
 
+static void dlg_close(void);
+
+/* Is the open dialog's disk still the very disk it was opened on? The
+ * same name is not enough: a stick pulled and another pushed in gets the
+ * old one's name (audit 17, D1). */
+static bool dialog_disk_same(const struct dialog *d)
+{
+    return d->plug != 0 && app.have_layout && app.layout_plug == d->plug &&
+           strcmp(d->req.disk, app.disk_name) == 0;
+}
+
+/* The dialog is about a disk that is no longer there under its name:
+ * close it, start nothing, and say why. */
+static void dialog_disk_changed(void)
+{
+    char name[DISK_NAME_MAX];
+    strlcpy(name, app.dlg.req.disk, sizeof name);
+    dlg_close();
+    message(true, "%s changed while the dialog was open (it was unplugged, or another "
+            "disk has its name now). Nothing was done; look at it again and choose.",
+            name[0] ? name : "The disk");
+}
+
+void disks_layout_loaded(void)
+{
+    if (app.dlg.kind != DLG_NONE && !dialog_disk_same(&app.dlg))
+        dialog_disk_changed();
+}
+
+static void load_layout(void)
+{
+    read_layout();
+    disks_layout_loaded();
+}
+
 /* Read the list of disks; keep the selected one by name. */
 static void load_disks(void)
 {
     long n = disk_list(app.disks, DISK_MAX);
     app.disk_count = n < 0 ? 0 : (size_t)n > DISK_MAX ? DISK_MAX : (size_t)n;
+    for (size_t i = 0; i < app.disk_count; i++)
+        disk_clean_info(&app.disks[i]);
     int found = -1;
     for (size_t i = 0; i < app.disk_count; i++)
         if (strcmp(app.disks[i].name, app.disk_name) == 0)
@@ -199,13 +238,11 @@ static void choose_disk(int index)
 
 /* ---------------------------------------------------------------- jobs -- */
 
-static void start_job(struct disk_request *req)
+/* Start `req` on the disk with plug number `plug`: the kernel refuses it
+ * (-ESTALE) when another disk has the name by now. */
+static void start_job_on(struct disk_request *req, long plug)
 {
-    /* That very disk (review r3, finding 16): the one the person saw and
-     * chose; another stick under its name now is refused (-ESTALE). */
     req->disk[sizeof req->disk - 1] = '\0';
-    long plug = app.have_layout && strcmp(req->disk, app.disk_name) == 0
-              ? (long)app.layout_plug : disk_plug(req->disk);
     long id = plug <= 0 ? (plug < 0 ? plug : -ENODEV) : disk_start_on(req, (uint64_t)plug);
     if (id < 0) {
         message(true, "%s", req->reply[0] ? req->reply : error_name((int)-id));
@@ -220,6 +257,16 @@ static void start_job(struct disk_request *req)
         int t = kui_timer_start(the_app, MSG_JOB, JOB_POLL_MS, true);
         app.job_timer = t > 0 ? t : 0;
     }
+}
+
+/* A job that needs no dialog: on that very disk (review r3, finding 16),
+ * the one whose layout is on the screen as the person pressed. */
+static void start_job(struct disk_request *req)
+{
+    req->disk[sizeof req->disk - 1] = '\0';
+    long plug = app.have_layout && strcmp(req->disk, app.disk_name) == 0
+              ? (long)app.layout_plug : disk_plug(req->disk);
+    start_job_on(req, plug);
 }
 
 static void job_ended(void)
@@ -425,6 +472,7 @@ static void open_dialog(enum action a)
     d->generation = generation;
     d->action = a;
     d->kind = DLG_CONFIRM;
+    d->plug = app.have_layout ? app.layout_plug : 0;   /* the disk the person sees */
     struct context c = current_context();
     const struct disk_part *p = context_part(&c);
     const struct disk_part *other = a == ACT_MERGE ? other_for_merge() : NULL;
@@ -595,7 +643,6 @@ static void open_dialog(enum action a)
         d->req.flags |= DISK_REQ_UNMOUNT_FIRST;
     if (typed != NULL)
         dlg_add_typed(d, typed);
-    if (d->typed != NULL && d->kind == DLG_CONFIRM)
     app.menu_open = false;
 }
 
@@ -611,6 +658,14 @@ static void dlg_accept(void)
         snprintf(d->error, sizeof d->error, "Type \"%s\" exactly to confirm.", d->typed);
         return;
     }
+    /* The disk the dialog was opened on, or nothing (audit 17, D1): the
+     * poll closes the dialog when it sees the change, and this catches a
+     * change it has not seen yet being read. */
+    if (!dialog_disk_same(d)) {
+        dialog_disk_changed();
+        return;
+    }
+    long plug = (long)d->plug;
     struct disk_request r = d->req;
     bool gpt = app.layout.info.table == DISK_TABLE_GPT;
     if (d->typed != NULL)
@@ -700,7 +755,7 @@ static void dlg_accept(void)
             !(p->flags & DPART_MOUNTED))
             r.flags &= ~DISK_REQ_UNMOUNT_FIRST;
         if (r.flags & (DISK_REQ_SET_NAME | DISK_REQ_SET_TYPE))
-            for (uint32_t i = 0; i < app.layout.info.partition_count; i++)
+            for (uint32_t i = 0; i < app.layout.info.partition_count && i < DISK_PART_MAX; i++)
                 if (app.layout.parts[i].flags & DPART_MOUNTED)
                     r.flags |= DISK_REQ_UNMOUNT_FIRST;
         break;
@@ -712,7 +767,7 @@ static void dlg_accept(void)
         break;
     }
     dlg_close();
-    start_job(&r);
+    start_job_on(&r, plug);
 }
 
 /* Actions that need no dialog. */
@@ -979,13 +1034,75 @@ static void poll_pace(void)
     poll_ms = id > 0 ? want : 0;
 }
 
+/* A fingerprint of everything the painters draw from: the whole state
+ * but the version itself (the last field). Cheap next to a frame: a few
+ * thousand words, once per message. */
+static uint64_t state_print(void)
+{
+    const unsigned char *bytes = (const unsigned char *)&app;
+    size_t n = offsetof(struct disks_app, version);
+    uint64_t h = 0xCBF29CE484222325ull;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, bytes + i, 8);
+        h = (h ^ w) * 0x100000001B3ull;
+        h ^= h >> 29;
+    }
+    for (; i < n; i++)
+        h = (h ^ bytes[i]) * 0x100000001B3ull;
+    return h;
+}
+
+static void update(kui_app *a, kui_ui *ui, const struct kui_msg *m);
+
+/* kui's update. The painters draw again only when something they draw
+ * from changed (audit 17, D3): an idle poll twice a second that finds
+ * nothing new draws nothing. The person's choices (theme, scale) always
+ * draw again. */
 void disks_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 {
     (void)state;
     (void)user;
     the_app = a;
-    kui_ui *ui = kui_app_ui(a);
-    app.version++;                      /* the painters draw again */
+    static uint64_t drawn;
+    static bool have_drawn;
+    update(a, kui_app_ui(a), m);
+    uint64_t now = state_print();
+    if (!have_drawn || now != drawn || m->msg == MSG_CHOICES)
+        app.version++;
+    drawn = now;                        /* the version is not in it */
+    have_drawn = true;
+}
+
+/* The person's alone (audit 17, D4; docs/AI.md 3.1): starting any disk
+ * job from a dialog, typing the name that confirms it, and the actions
+ * that erase data. kui refuses an agent on these elements already
+ * (KUI_PERSON_ONLY, and K539 in a root program); this is the second
+ * lock, for a message that reaches update another way. */
+static bool agent_refused(const struct kui_msg *m)
+{
+    if (m->source != KUI_SOURCE_AGENT)
+        return false;
+    const char *what = NULL;
+    if (m->msg == MSG_DLG_OK && app.dlg.kind != DLG_NONE && !app.dlg.view_only)
+        what = "confirm a change to a disk";
+    else if (m->msg >= MSG_DLG_FIELD && m->msg - MSG_DLG_FIELD < (uint32_t)app.dlg.field_count &&
+             app.dlg.fields[m->msg - MSG_DLG_FIELD].typed_name)
+        what = "type the name that confirms a change to a disk";
+    else if (m->msg == MSG_ACTION && m->value >= 0 && m->value < ACT_COUNT &&
+             action_destroys((enum action)m->value))
+        what = "start an action that erases data";
+    if (what == NULL)
+        return false;
+    message(true, "An agent can't %s: only the person can (docs/AI.md 3.1).", what);
+    return true;
+}
+
+static void update(kui_app *a, kui_ui *ui, const struct kui_msg *m)
+{
+    if (agent_refused(m))
+        return;
     if (m->msg >= MSG_DLG) {
         dialog_message(m);
         return;
@@ -1091,6 +1208,8 @@ int disks_fill(const struct disk_info *disks, size_t count, const struct disk_la
     app.item = -1;
     if (count > 0)
         memcpy(app.disks, disks, count * sizeof *disks);
+    for (size_t i = 0; i < count; i++)
+        disk_clean_info(&app.disks[i]);
     app.disk_count = count;
     app.have_status = true;
     app.status.disks = (uint32_t)count;
@@ -1098,7 +1217,9 @@ int disks_fill(const struct disk_info *disks, size_t count, const struct disk_la
         strlcpy(app.disk_name, disks[0].name, sizeof app.disk_name);
     if (layout != NULL && count > 0) {
         app.layout = *layout;
+        disk_clean_layout(&app.layout);
         app.have_layout = true;
+        app.layout_plug = DISKS_FILL_PLUG;  /* made up: no disk has it */
         app.item_count = layout_items(&app.layout, false, app.items, ITEM_MAX);
         app.map_count = layout_items(&app.layout, true, app.map, ITEM_MAX);
         if (item >= 0 && (size_t)item < app.item_count) {
@@ -1183,6 +1304,7 @@ int main(int argc, char **argv)
         .size = sizeof def, .title = "Disks", .icon = "disk", .width = WINDOW_W,
         .height = WINDOW_H, .resizable = true, .state = &app, .view = disks_view,
         .update = disks_update, .keys_msg = MSG_KEYS, .close_msg = MSG_CLOSE, .setup = setup,
+        .choices_msg = MSG_CHOICES,
     };
     int r = kui_run_app(&def);
     disks_view_free();

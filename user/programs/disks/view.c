@@ -461,7 +461,9 @@ static void tool_bar(kui_ui *ui, int32_t w)
                            .color = ok && action_destroys(a) ? danger
                                                              : (struct kui_color){ 0 },
                            .width = KUI_FIXED(bw), .height = KUI_FIXED(32),
-                           .flags = ok ? 0 : KUI_DISABLED, .msg = MSG_ACTION, .value = (int32_t)a,
+                           .flags = (ok ? 0 : KUI_DISABLED) |
+                                    (action_destroys(a) ? KUI_PERSON_ONLY : 0),
+                           .msg = MSG_ACTION, .value = (int32_t)a,
                            .name = action_names[a], .tooltip = tip[0] ? tip : NULL);
             }
             if (app.standalone) {
@@ -569,7 +571,8 @@ static void banner(kui_ui *ui, int index, enum kui_color_token token, bool lock,
                            .msg = MSG_ACTION, .value = ACT_DISCARD_WRITES,
                            .variant = KUI_BUTTON_DANGER,
                            .width = KUI_FIT,
-                           .height = KUI_FIXED(26), .flags = ok ? 0 : KUI_DISABLED,
+                           .height = KUI_FIXED(26),
+                           .flags = (ok ? 0 : KUI_DISABLED) | KUI_PERSON_ONLY,
                            .tooltip = ok ? NULL : tip);
             }
         }
@@ -851,7 +854,9 @@ static void menu(kui_ui *ui)
             kui_menu_item(ui, label, .key = kui_key_n("item", (uint64_t)a), .msg = MSG_ACTION,
                           .value = (int32_t)a, .detail = shortcut, .image = &icons[a],
                           .image_version = (uint64_t)a, .template_id = menu_template,
-                          .flags = ok ? 0 : KUI_DISABLED, .tooltip = ok ? NULL : tip);
+                          .flags = (ok ? 0 : KUI_DISABLED) |
+                                   (action_destroys(a) ? KUI_PERSON_ONLY : 0),
+                          .tooltip = ok ? NULL : tip);
         }
     }
 }
@@ -926,7 +931,8 @@ static void dialog(kui_ui *ui, int32_t width, int32_t height)
                          .color = KUI_TOKEN(f->typed_name ? KUI_C_WARNING : KUI_C_TEXT_2));
                 kui_field(ui, f->text, KUI_KEY("box"), .msg = MSG_DLG_FIELD + (uint32_t)i,
                           .max_length = (uint32_t)f->max, .width = KUI_GROW,
-                          .height = KUI_FIXED(LOOK_FIELD_H), .name = label);
+                          .height = KUI_FIXED(LOOK_FIELD_H), .name = label,
+                          .flags = f->typed_name ? KUI_PERSON_ONLY : 0);
             }
         }
         if (d->show_type) {
@@ -982,7 +988,8 @@ static void dialog(kui_ui *ui, int32_t width, int32_t height)
                            .variant = action_destroys(d->action) ? KUI_BUTTON_DANGER
                                                                  : KUI_BUTTON_PRIMARY,
                            .width = KUI_FIXED(140), .height = KUI_FIXED(32),
-                           .flags = ready ? 0 : KUI_DISABLED, .tooltip = ready ? NULL : tip);
+                           .flags = (ready ? 0 : KUI_DISABLED) | KUI_PERSON_ONLY,
+                           .tooltip = ready ? NULL : tip);
             }
             kui_button(ui, d->view_only ? "Close" : "Cancel", KUI_KEY("cancel"),
                        .msg = MSG_DLG_CANCEL,

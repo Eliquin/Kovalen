@@ -448,11 +448,18 @@ size_t power_app_rows(const struct snapshot *snap, struct info_row *rows, size_t
     char v[32];
     for (uint32_t i = 0; i < snap->app_count && i < APP_TOP; i++) {
         const struct app_power *a = &snap->apps[i];
-        format_value(UNIT_WATT, a->mw, v, sizeof v);
-        ROW(rows, n, max, a->name, KUI_C_TEXT, "%s now, %llu.%03llu J since it started" DOT
-            "estimate", v, (unsigned long long)(a->energy_uj / 1000000),
+        if (a->measuring)
+            strlcpy(v, "measuring", sizeof v);
+        else
+            format_value(UNIT_WATT, a->mw, v, sizeof v);
+        ROW(rows, n, max, a->name, KUI_C_TEXT, "%s%s, %llu.%03llu J since it started" DOT
+            "estimate", v, a->measuring ? "" : " now",
+            (unsigned long long)(a->energy_uj / 1000000),
             (unsigned long long)(a->energy_uj / 1000 % 1000));
     }
+    if (snap->apps_truncated)
+        ROW(rows, n, max, "More programs", KUI_C_TEXT_3, "not listed: the kernel names the "
+            "first %u programs only", (unsigned)HWINFO_APPS_MAX);
     format_value(UNIT_WATT, snap->apps_kernel_mw, v, sizeof v);
     ROW(rows, n, max, "The kernel", KUI_C_TEXT_2, "%s now" DOT "estimate", v);
     if (snap->apps_others_mw > 0) {

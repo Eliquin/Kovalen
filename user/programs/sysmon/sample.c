@@ -12,7 +12,11 @@
  * writer always takes a buffer that is neither of the other two, so the
  * window never sees a snapshot change under it and the sampler never
  * waits for the window to finish drawing. The inventory (slow, read once
- * and on demand) is published the same way with two buffers.
+ * and on demand) is published the same way, with three buffers too.
+ * Releasing a buffer unmarks it only if it is the one marked as read
+ * (audit 17, S1): the window takes the newer one before it gives back
+ * the older, and the older's release must not unmark the newer, or the
+ * writer would pick the buffer on the screen once `latest` moves on.
  *
  * The statistics and the 10-minute rings belong to this thread; the lock
  * is held only while they change (microseconds) so the window can copy
@@ -41,7 +45,7 @@ static cond_t wake = COND_INIT;
 static struct snapshot buffers[3];
 static int latest = -1, reading = -1;
 static volatile uint64_t published_seq;
-static struct inventory inventories[2];
+static struct inventory inventories[3];
 static int inv_latest = -1, inv_reading = -1;
 static volatile uint64_t inv_generation;
 
@@ -60,24 +64,44 @@ struct tracked {
     struct ring ring;
     uint8_t  status;                /* last sample's                         */
     bool     seen_status;
+    uint64_t seen_ms;               /* the last sample that had it           */
 };
+/* A key absent this long gives its slot to a new one when the table is
+ * full (audit 17, S5): hot-plugged sticks, interfaces and interrupt
+ * lines come and go, and a table that only grows would at last leave
+ * new sensors with no history at all. */
+#define TRACK_FORGET_MS (10ull * 60 * 1000)
 static struct tracked tracked[SENSORS_MAX];
 static uint32_t tracked_count;
 static struct event events[EVENTS_MAX];
 static uint32_t event_count;
 static uint64_t events_total;
 
-static struct tracked *track(const char *key, uint32_t hint)
+static struct tracked *track(const char *key, uint32_t hint, uint64_t now)
 {
+    struct tracked *t = NULL;
     if (hint < tracked_count && strcmp(tracked[hint].key, key) == 0)
-        return &tracked[hint];
-    for (uint32_t i = 0; i < tracked_count; i++)
+        t = &tracked[hint];
+    for (uint32_t i = 0; t == NULL && i < tracked_count; i++)
         if (strcmp(tracked[i].key, key) == 0)
-            return &tracked[i];
-    if (tracked_count == SENSORS_MAX)
-        return NULL;
-    struct tracked *t = &tracked[tracked_count++];
+            t = &tracked[i];
+    if (t != NULL) {
+        t->seen_ms = now;
+        return t;
+    }
+    if (tracked_count < SENSORS_MAX) {
+        t = &tracked[tracked_count++];
+    } else {
+        /* Full: the slot of the key gone longest, if gone long enough. */
+        for (uint32_t i = 0; i < tracked_count; i++)
+            if (now >= tracked[i].seen_ms + TRACK_FORGET_MS &&
+                (t == NULL || tracked[i].seen_ms < t->seen_ms))
+                t = &tracked[i];
+        if (t == NULL)
+            return NULL;
+    }
     memset(t, 0, sizeof *t);
+    t->seen_ms = now;
     strlcpy(t->key, key, sizeof t->key);
     stats_reset(&t->stats);
     ring_clear(&t->ring);
@@ -120,6 +144,7 @@ static struct sensor *sensor_add(struct snapshot *s, int group, const char *key,
                                  const char *name, enum unit u)
 {
     if (s->sensor_count == SENSORS_MAX) {
+        s->sensors_dropped++;           /* not shown: said, never silent (S5) */
         memset(&scratch_sensor, 0, sizeof scratch_sensor);
         return &scratch_sensor;
     }
@@ -159,11 +184,13 @@ static void finalize(struct snapshot *s, bool reset)
     }
     for (uint32_t i = 0; i < s->sensor_count; i++) {
         struct sensor *sen = &s->sensors[i];
-        struct tracked *t = track(sen->key, i);
+        struct tracked *t = track(sen->key, i, s->uptime_ms);
         sen->status = (uint8_t)classify(&sen->range, (enum unit)sen->unit, sen->valid,
                                         sen->value, margin);
-        if (t == NULL)
+        if (t == NULL) {
+            s->sensors_untracked++;     /* said on the Sensors page and in --json */
             continue;
+        }
         if (sen->valid)
             stats_add(&t->stats, sen->value);
         ring_push(&t->ring, sen->valid ? sen->value : VALUE_INVALID);
@@ -870,13 +897,16 @@ static void build_nvme(struct snapshot *s)
             sensor_set(sen, ((int64_t)n->composite_temp_k - 273) * 1000);
         else
             sensor_na(sen, "not reported");
+        /* The drive's own sensors share the composite's limits: kept here,
+         * not found again by position (audit 17, S6). */
+        const struct range composite_range = sen->range;
         for (int k = 0; k < 8; k++) {
             if (n->temp_sensor_k[k] == 0)
                 continue;
             snprintf(key, sizeof key, "nvme%u.t%d", d, k + 1);
             snprintf(name, sizeof name, "Temperature sensor %d", k + 1);
             sen = sensor_add(s, g, key, name, UNIT_CELSIUS);
-            sen->range = s->sensors[s->sensor_count >= 2 ? s->sensor_count - 2 - 0 : 0].range;
+            sen->range = composite_range;
             sensor_set(sen, ((int64_t)n->temp_sensor_k[k] - 273) * 1000);
         }
         sen = sensor_add(s, g, NKEY("spare"), "Available spare", UNIT_PERCENT);
@@ -1214,6 +1244,18 @@ static void build_tickless(struct snapshot *s, int g)
         sensor_set(avg, (int64_t)((us1 - us0) / (sleeps1 - sleeps0)));  /* us = milli-ms */
 }
 
+/* HWINFO_POWER, asked once per sample (audit 17, S3) and checked as
+ * every answer is: build_cpu_power and build_power both read this copy. */
+static struct hwinfo_power sample_power;
+static bool sample_power_ok;
+
+static void read_power(void)
+{
+    char why[96];
+    long rc = hwinfo(HWINFO_POWER, &sample_power, sizeof sample_power, 0);
+    sample_power_ok = power_answer_ok(rc, &sample_power, why, sizeof why);
+}
+
 /* The processor's power management (HWINFO_POWER version 2): the
  * profile and Speed Shift in the group's line, each idle state's share
  * of the processors' time between the last two different readings of the
@@ -1223,18 +1265,18 @@ static void build_tickless(struct snapshot *s, int g)
  * (`base`) over the copies' own interval, not this program's clock. */
 static void build_cpu_power(struct snapshot *s, uint64_t now)
 {
-    static struct hwinfo_power pw;
+    const struct hwinfo_power *pw = &sample_power;
     static struct hwinfo_cpu_power prev, base;
     static uint64_t prev_us, base_us;
     static bool prev_valid, base_valid;
-    s->cpu_power_valid = power_status(&pw) == 0 && pw.h.size >= HWINFO_POWER_V2_SIZE &&
-                         pw.h.version >= 2;
+    s->cpu_power_valid = sample_power_ok && pw->h.size >= HWINFO_POWER_V2_SIZE &&
+                         pw->h.version >= 2;
     if (!s->cpu_power_valid) {
         prev_valid = base_valid = false;
         return;
     }
-    const struct hwinfo_cpu_power *c = &pw.cpu;
-    uint64_t moment = power_idle_moment_us(pw.h.version, pw.cpu_idle_sampled_us, now);
+    const struct hwinfo_cpu_power *c = &pw->cpu;
+    uint64_t moment = power_idle_moment_us(pw->h.version, pw->cpu_idle_sampled_us, now);
     if (!(prev_valid && moment == prev_us)) {
         /* A new reading: the one before becomes the base. */
         base = prev;
@@ -1282,19 +1324,19 @@ static void build_cpu_power(struct snapshot *s, uint64_t now)
  * (HWINFO_POWER: _BST, _BIX/_BIF, _PSR through the AML interpreter). */
 static void build_power(struct snapshot *s)
 {
-    static struct hwinfo_power pw;
-    s->power_valid = power_status(&pw) == 0 && (pw.flags & HWINFO_POWER_SERVICE);
+    const struct hwinfo_power *pw = &sample_power;
+    s->power_valid = sample_power_ok && (pw->flags & HWINFO_POWER_SERVICE);
     if (s->power_valid)
-        s->power = pw;
+        s->power = *pw;
     const struct hwinfo_battery *b = NULL;
-    for (uint32_t i = 0; s->power_valid && i < pw.battery_count && i < HWINFO_BATTERIES_MAX; i++)
-        if (pw.batteries[i].flags & HWINFO_BAT_PRESENT) {
-            b = &pw.batteries[i];
+    for (uint32_t i = 0; s->power_valid && i < pw->battery_count && i < HWINFO_BATTERIES_MAX; i++)
+        if (pw->batteries[i].flags & HWINFO_BAT_PRESENT) {
+            b = &pw->batteries[i];
             break;
         }
     const char *detail = !s->power_valid ? "fans, battery, charger"
-                         : !(pw.flags & HWINFO_POWER_AC_PRESENT) ? "fans, battery"
-                         : (pw.flags & HWINFO_POWER_AC_ONLINE) ? "charger plugged in"
+                         : !(pw->flags & HWINFO_POWER_AC_PRESENT) ? "fans, battery"
+                         : (pw->flags & HWINFO_POWER_AC_ONLINE) ? "charger plugged in"
                                                                : "charger not plugged in";
     int g = group_add(s, "Cooling and power", detail);
     char fan_value[96], fan_detail[240], fan_reason[80];
@@ -1307,12 +1349,12 @@ static void build_power(struct snapshot *s)
     } else if (b == NULL) {
         sensor_na(sen, "no battery (a desktop, or a virtual machine)");
     } else {
-        if (pw.percent != HWINFO_POWER_UNKNOWN)
-            sensor_set(sen, (int64_t)pw.percent * 100);
+        if (pw->percent != HWINFO_POWER_UNKNOWN)
+            sensor_set(sen, (int64_t)pw->percent * 100);
         else
             sensor_na(sen, "the battery doesn't say");
         sen = sensor_add(s, g, "acpi.battery.rate",
-                         pw.state == HWINFO_POWER_STATE_CHARGING ? "Charging power"
+                         pw->state == HWINFO_POWER_STATE_CHARGING ? "Charging power"
                                                                  : "Battery power drawn",
                          UNIT_WATT);
         /* Only a rate that means something: while it charges or
@@ -1321,21 +1363,21 @@ static void build_power(struct snapshot *s)
          * left out of the graph's average and its time-left estimate. */
         if (b->rate_mw == HWINFO_POWER_UNKNOWN)
             sensor_na(sen, "the battery doesn't say");
-        else if (pw.state != HWINFO_POWER_STATE_CHARGING &&
-                 pw.state != HWINFO_POWER_STATE_DISCHARGING)
+        else if (pw->state != HWINFO_POWER_STATE_CHARGING &&
+                 pw->state != HWINFO_POWER_STATE_DISCHARGING)
             sensor_na(sen, "neither charging nor discharging");
         else if (b->rate_mw == 0)
             sensor_na(sen, "the battery reports no rate yet");
         else
             sensor_set(sen, (int64_t)b->rate_mw);       /* mW: thousandths of a W */
         sen = sensor_add(s, g, "acpi.battery.time",
-                         pw.state == HWINFO_POWER_STATE_CHARGING ? "Time to full" : "Time left",
+                         pw->state == HWINFO_POWER_STATE_CHARGING ? "Time to full" : "Time left",
                          UNIT_MINUTES);
-        if (pw.minutes != HWINFO_POWER_UNKNOWN)
-            sensor_set(sen, (int64_t)pw.minutes * 1000);
+        if (pw->minutes != HWINFO_POWER_UNKNOWN)
+            sensor_set(sen, (int64_t)pw->minutes * 1000);
         else
-            sensor_na(sen, pw.state == HWINFO_POWER_STATE_DISCHARGING ||
-                                   pw.state == HWINFO_POWER_STATE_CHARGING
+            sensor_na(sen, pw->state == HWINFO_POWER_STATE_DISCHARGING ||
+                                   pw->state == HWINFO_POWER_STATE_CHARGING
                                ? "the battery reports no rate yet"
                                : "not charging or discharging");
         sen = sensor_add(s, g, "acpi.battery.wear", "Battery wear", UNIT_PERCENT);
@@ -1647,6 +1689,7 @@ static void build_power_kit(struct snapshot *s, uint64_t now)
             TERMINATE(a_now.apps[i].group);
         }
         s->apps_flags = a_now.flags;
+        s->apps_truncated = (a_now.h.flags & HWINFO_FLAG_TRUNCATED) != 0;
         strlcpy(s->apps_why, a_now.why, sizeof s->apps_why);
     }
     if (a_valid && a_prev_valid && ms > 0 && (a_now.flags & HWINFO_APP_ENERGY_ON)) {
@@ -1656,10 +1699,16 @@ static void build_power_kit(struct snapshot *s, uint64_t now)
             s->apps_others_mw = (int64_t)((a_now.others_uj - a_prev.others_uj) / ms);
         for (uint32_t i = 0; i < a_now.count; i++) {
             const struct hwinfo_app_energy_entry *n = &a_now.apps[i];
-            uint64_t before = n->energy_uj;             /* new since the last: all of it */
+            /* Listed for the first time: no interval to take a rate over
+             * yet (its energy since it started is not this sample's), so
+             * it says "measuring" until the next sample (audit 17, S4). */
+            bool measuring = true;
+            uint64_t before = n->energy_uj;
             for (uint32_t k = 0; k < a_prev.count && k < HWINFO_APPS_MAX; k++)
-                if (a_prev.apps[k].pid == n->pid)
+                if (a_prev.apps[k].pid == n->pid) {
                     before = a_prev.apps[k].energy_uj;
+                    measuring = false;
+                }
             int64_t mw = n->energy_uj >= before ? (int64_t)((n->energy_uj - before) / ms) : 0;
             uint32_t at = s->app_count;
             if (at == APP_TOP) {
@@ -1676,6 +1725,7 @@ static void build_power_kit(struct snapshot *s, uint64_t now)
             s->apps[at].pid = n->pid;
             strlcpy(s->apps[at].name, n->name, sizeof s->apps[at].name);
             s->apps[at].mw = mw;
+            s->apps[at].measuring = measuring;
             s->apps[at].energy_uj = n->energy_uj;
         }
         /* Most energy since it started first. */
@@ -1795,15 +1845,23 @@ const struct snapshot *snapshot_acquire(void)
 
 void snapshot_release(const struct snapshot *s)
 {
-    (void)s;
     mutex_lock(&lock);
-    reading = -1;
+    if (s != NULL && reading >= 0 && s == &buffers[reading])
+        reading = -1;
     mutex_unlock(&lock);
 }
 
 uint64_t snapshot_latest_seq(void)
 {
     return published_seq;
+}
+
+bool sampler_track_for_test(const char *key, uint64_t now_ms)
+{
+    mutex_lock(&lock);
+    bool ok = track(key, UINT32_MAX, now_ms) != NULL;
+    mutex_unlock(&lock);
+    return ok;
 }
 
 uint32_t sensor_history(const char *key, int64_t *out, uint32_t max)
@@ -1842,6 +1900,7 @@ static void take_sample(bool reset)
      * written up to their counts. */
     s->group_count = 0;
     s->sensor_count = 0;
+    s->sensors_untracked = s->sensors_dropped = 0;
     s->finding_count = 0;
     s->uptime_ms = start;
     if (unix_time(&s->unix_time) != 0)
@@ -1874,6 +1933,7 @@ static void take_sample(bool reset)
     char storm_name[32];
     build_interrupts(s, &storm_line, &storm_rate, storm_name);
     build_watchdog(s);
+    read_power();
     build_cpu_power(s, start);
     build_unreadable(s);
     build_power_kit(s, start);
@@ -1939,14 +1999,35 @@ static void take_sample(bool reset)
 
 /* ------------------------------------------------------- the inventory -- */
 
-static void read_inventory(void)
+/* The inventory buffer to write: neither the latest nor the one read. */
+static int inventory_pick_locked(void)
+{
+    int w = 0;
+    while (w == inv_latest || w == inv_reading)
+        w++;
+    return w;
+}
+
+struct inventory *inventory_begin_write(void)
 {
     mutex_lock(&lock);
-    int w = (inv_latest == 0 || inv_reading == 0) ? 1 : 0;
-    if (w == inv_reading)
-        w = 1 - w;
+    int w = inventory_pick_locked();
     mutex_unlock(&lock);
-    struct inventory *inv = &inventories[w];
+    return &inventories[w];
+}
+
+void inventory_publish(struct inventory *inv)
+{
+    mutex_lock(&lock);
+    inv->generation = inv_generation + 1;
+    inv_generation = inv->generation;
+    inv_latest = (int)(inv - inventories);
+    mutex_unlock(&lock);
+}
+
+static void read_inventory(void)
+{
+    struct inventory *inv = inventory_begin_write();
     memset(inv, 0, sizeof *inv);
     inv->read_ms = uptime_ms();
     inv->root = am_root;
@@ -2061,19 +2142,13 @@ static void read_inventory(void)
     TERMINATE(inv->wifi.ssid); TERMINATE(inv->wifi.device); TERMINATE(inv->wifi.message);
     if (!am_root)
         memset(inv->wifi.bssid, 0, sizeof inv->wifi.bssid);
-    inv->power_valid = power_status(&inv->power) == 0 &&
-                       (inv->power.flags & HWINFO_POWER_SERVICE);
-    for (uint32_t i = 0; i < HWINFO_BATTERIES_MAX; i++) {
-        TERMINATE(inv->power.batteries[i].path); TERMINATE(inv->power.batteries[i].model);
-        TERMINATE(inv->power.batteries[i].serial);
-        TERMINATE(inv->power.batteries[i].technology);
-        TERMINATE(inv->power.batteries[i].manufacturer);
+    {
+        char why[96];
+        long prc = hwinfo(HWINFO_POWER, &inv->power, sizeof inv->power, 0);
+        inv->power_valid = power_answer_ok(prc, &inv->power, why, sizeof why) &&
+                           (inv->power.flags & HWINFO_POWER_SERVICE);
     }
-    mutex_lock(&lock);
-    inv->generation = inv_generation + 1;
-    inv_generation = inv->generation;
-    inv_latest = w;
-    mutex_unlock(&lock);
+    inventory_publish(inv);
 }
 
 const struct inventory *inventory_acquire(void)
@@ -2087,9 +2162,9 @@ const struct inventory *inventory_acquire(void)
 
 void inventory_release(const struct inventory *inv)
 {
-    (void)inv;
     mutex_lock(&lock);
-    inv_reading = -1;
+    if (inv != NULL && inv_reading >= 0 && inv == &inventories[inv_reading])
+        inv_reading = -1;
     mutex_unlock(&lock);
 }
 
