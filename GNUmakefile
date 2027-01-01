@@ -425,13 +425,15 @@ build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHE
 #     without their test doors (K1400 review F9: forged requests, grants,
 #     a program posing as the secure screen), the PS/2 driver
 #     without its key injection and test doors (review 2 N7), and the
-#     system calls without the user-space fault switch (K1448).
+#     system calls without the user-space fault switch (K1448), and the
+#     spinlock's slow path without its test hook (SYNC-01).
 # Only `make release` builds it.
 RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
 RELEASE_VARIANT_SOURCES := src/shell/shell.c src/shell/battery_cmds.c \
                            src/boot/release_without_tests.c \
                            src/session/rootprompt.c src/session/rootrun.c \
-                           src/session/secure.c src/drivers/ps2.c src/proc/syscall.c
+                           src/session/secure.c src/drivers/ps2.c src/proc/syscall.c \
+                           src/sync/spinlock.c
 RELEASE_TEST_OBJECTS := $(filter build/obj/test/% %_test.o %_bench.o,$(OBJECTS))
 RELEASE_VARIANT_OBJECTS := build/obj/boot/boot_policy_built.o \
                            $(patsubst src/%.c,build/obj/%.o,$(RELEASE_VARIANT_SOURCES))

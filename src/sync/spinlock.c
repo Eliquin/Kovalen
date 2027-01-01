@@ -94,13 +94,17 @@ static inline bool spin_turn(struct spinlock *lock, uint32_t *ticket)
     return spin_try_take(lock);
 }
 
+#ifndef KOVALEN_RELEASE
 void (*spin_test_window_hook)(struct spinlock *lock);
+#endif
 
 void spin_lock_contended(struct spinlock *lock)
 {
+#ifndef KOVALEN_RELEASE
     void (*hook)(struct spinlock *) = __atomic_load_n(&spin_test_window_hook, __ATOMIC_ACQUIRE);
     if (__builtin_expect(hook != NULL, 0))
         hook(lock);
+#endif
     /* Wait with interrupts off (spinlock.h, A WAITER IS NOT INTERRUPTED):
      * a ticket in line must not be held by an interrupt handler that
      * itself waits for a lock whose holder waits behind that ticket. The

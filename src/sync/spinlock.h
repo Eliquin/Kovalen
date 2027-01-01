@@ -13,12 +13,15 @@
  * A lock. Before touching the shared data you "acquire" the lock; if it's
  * taken, you wait ("spin") until it's yours. Taking it must be ATOMIC - one
  * indivisible step - which the CPU guarantees with special instructions
- * (here via GCC's __atomic built-ins, which become "lock xadd").
+ * (here via GCC's __atomic built-ins: "lock cmpxchg" and "lock xadd").
  *
  * A TICKET LOCK (K864), like the numbered tickets at a counter: `next` is
- * the number the next comer draws, `owner` the number being served. To
- * take the lock a CPU draws a ticket (one atomic add on `next`) and waits
- * until `owner` shows it; to let go, the holder moves `owner` on by one.
+ * the number the next comer draws, `owner` the number being served. A
+ * free lock (`owner` == `next`) is taken with one compare-exchange that
+ * moves `next` on; a busy one sends the CPU to the slow path, which turns
+ * interrupts off, draws a ticket (one atomic add on `next`) and waits
+ * until `owner` shows it (SYNC-01). To let go, the holder moves `owner` on
+ * by one.
  * So waiters are served in the order they came (first come, first served).
  * The old lock (test-and-test-and-set, until K864) let whichever CPU won
  * the race take it - usually the one that had just let go, whose cache
@@ -218,7 +221,9 @@ __attribute__((noinline)) void spin_lock_contended(struct spinlock *lock);
 
 /* Tests only (SYNC-01): called at the top of the slow path, before
  * interrupts go off - the place an interrupt can still land - so a test
- * can act as that interrupt. NULL (the default) in normal running. */
+ * can act as that interrupt. NULL (the default) in normal running; not in
+ * the release kernel at all (spinlock.c is in RELEASE_VARIANT_SOURCES: no
+ * writable function pointer called by every contended lock). */
 extern void (*spin_test_window_hook)(struct spinlock *lock);
 
 /* The mode: `value` is the text after "spinlock=" or NULL; NULL picks by

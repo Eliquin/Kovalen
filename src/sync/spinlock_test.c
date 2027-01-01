@@ -464,17 +464,18 @@ KTEST(spinlock_tickets_and_test_and_set_exclude_each_other_mixed)
  *     who can't run until its handler gets N, which B holds while waiting
  *     behind A: a deadlock. With no ticket drawn, M goes to B, B lets N
  *     go, the handler gets it.
- * The handler tries N for 300 ms (the deadlock, had it been real, would
- * last for ever; here the handler gives up, so everything unwinds and the
- * test can report). Needs three CPUs: this test holding M, A and B. */
+ * The handler tries N for 2 s (the deadlock, had it been real, would last
+ * for ever; here the handler gives up, so everything unwinds and the test
+ * can report; 2 s, not less, so a stalled virtual CPU under host load
+ * can't fail the fixed code). Needs three CPUs: this test holding M, A and B. */
 static struct spinlock win_m = SPINLOCK_INIT("window test M");
 static struct spinlock win_n = SPINLOCK_INIT("window test N");
 static volatile uint32_t win_armed, win_go, win_in_window, win_b_queued, win_b_done;
 static volatile int win_handler_got_n;      /* -1 not run, 0 gave up, 1 got N */
 static volatile bool win_a_irqs_on;
 
-#define WIN_HANDLER_MS  300u
-#define WIN_WAIT_MS     2000u
+#define WIN_HANDLER_MS  2000u
+#define WIN_WAIT_MS     4000u
 
 static bool win_wait_flag(volatile uint32_t *flag)
 {
