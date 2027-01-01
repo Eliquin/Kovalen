@@ -1239,7 +1239,7 @@ dispatcher, so a program calling it directly gets the same answers.
 | `setsockopt` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT; options one by one, others ENOPROTOOPT |
 | `settimeofday` | **2 (done)** | EPERM (Kovalen's time service sets the clock) |
 | `shutdown` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
-| `sigaltstack` | **2 (done)** | `SIGNAL_ALTSTACK` |
+| `sigaltstack` | **2 (done)** | `SIGNAL_ALTSTACK`; a stack smaller than a handler needs is refused with ENOMEM (K1244: the kernel's frame, AT_MINSIGSTKSZ, plus the trampoline's 1536 and 1024 for the handler; MINSIGSTKSZ is 6144, SIGSTKSZ 16384, sysconf(_SC_MINSIGSTKSZ) says the real minimum; patch 0013) |
 | `socket` | **2 (done)** | `SYS_SOCKET`: TCP and UDP over IPv4, `sockaddr_in` translated (socket.c); AF_INET6 and AF_UNIX EAFNOSUPPORT |
 | `socketpair` | **2 (done)** | EOPNOTSUPP for AF_UNIX, else EAFNOSUPPORT: Kovalen has no local sockets yet |
 | `splice` | **2 (done)** | ENOSYS: musl and programs fall back to read/write |

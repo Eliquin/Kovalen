@@ -323,7 +323,9 @@
 #define SIGNAL_STACK_DISABLE  2u    /* no alternate stack                     */
 #define SIGNAL_STACK_MIN      2048u /* smaller: -ENOMEM (a frame is 712 bytes,
                                      * plus 320 with AVX and 2176 with AVX-512:
-                                     * use SIGNAL_STACK_SIZE)                 */
+                                     * use SIGNAL_STACK_SIZE; the frame on
+                                     * this processor is AT_MINSIGSTKSZ,
+                                     * abi/program.h, K1244)                 */
 #define SIGNAL_STACK_SIZE     16384u    /* a good size for one                */
 struct signal_stack {
     uint64_t base;          /* lowest address                                 */

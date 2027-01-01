@@ -245,6 +245,110 @@ struct msc_disk {
  * ident_lock and state_lock, never while holding either; held across the
  * check of a device that came back, so a waiting disk it looks at is not
  * freed meanwhile (lose() takes it to leave the list). */
+/*
+ * THE NAMES (K1425). usb0, usb1, ... are the first names not in use. Two
+ * sticks present at boot probe side by side (the xHCI lock is not held
+ * across a bulk transfer, K1380), so without more the faster one took
+ * usb0, and names could swap between boots - names a person or a script
+ * typed would point at the other stick. So a stick found in a
+ * controller's first scan waits, before it takes its name, until every
+ * controller's first scan is over and every such stick with a lower
+ * boot_order (the controller's PCI address, then the root port) has its
+ * name or gave up. The wait is bounded (MSC_BOOT_NAME_WAIT_MS from the
+ * moment this stick is ready to be named): a dead or slow stick never
+ * holds up the others. A stick plugged in later takes the next free name
+ * at once. The disk and the system disk follow a disk's identity anyway
+ * (K1410); this keeps the names people use stable too.
+ */
+#define BOOT_STICKS_MAX 32
+static struct mutex boot_lock = MUTEX_INIT(boot_lock, "usb disk names");
+static uint32_t boot_scans;                     /* first scans still running */
+static uint32_t boot_pending[BOOT_STICKS_MAX];  /* boot_order, 0: a free place */
+static uint32_t boot_wait_ms = MSC_BOOT_NAME_WAIT_MS;
+
+void msc_boot_scan_begin(void)
+{
+    mutex_lock(&boot_lock);
+    boot_scans++;
+    mutex_unlock(&boot_lock);
+}
+
+void msc_boot_scan_end(void)
+{
+    mutex_lock(&boot_lock);
+    KASSERT(boot_scans > 0);
+    boot_scans--;
+    mutex_unlock(&boot_lock);
+}
+
+bool msc_boot_expect(uint32_t boot_order)
+{
+    if (boot_order == 0)
+        return false;
+    mutex_lock(&boot_lock);
+    bool kept = false;
+    for (int i = 0; i < BOOT_STICKS_MAX && !kept; i++)
+        if (boot_pending[i] == 0) {
+            boot_pending[i] = boot_order;
+            kept = true;
+        }
+    mutex_unlock(&boot_lock);
+    return kept;
+}
+
+uint32_t msc_test_set_boot_wait_ms(uint32_t ms)
+{
+    return __atomic_exchange_n(&boot_wait_ms, ms != 0 ? ms : MSC_BOOT_NAME_WAIT_MS,
+                               __ATOMIC_RELAXED);
+}
+
+/* Is `order` tracked (announced and not yet done)? Called with boot_lock. */
+static int boot_slot_locked(uint32_t order)
+{
+    for (int i = 0; i < BOOT_STICKS_MAX; i++)
+        if (boot_pending[i] == order)
+            return i;
+    return -1;
+}
+
+/* Wait for the turn of boot stick `order` to take a name (above). */
+static void boot_wait_turn(uint32_t order, const char *what)
+{
+    if (order == 0)
+        return;
+    uint64_t deadline = timer_deadline_ms(__atomic_load_n(&boot_wait_ms, __ATOMIC_RELAXED));
+    for (;;) {
+        mutex_lock(&boot_lock);
+        bool earlier = false;
+        if (boot_slot_locked(order) >= 0) {             /* (untracked: no wait) */
+            earlier = boot_scans > 0;
+            for (int i = 0; i < BOOT_STICKS_MAX && !earlier; i++)
+                earlier = boot_pending[i] != 0 && boot_pending[i] < order;
+        }
+        mutex_unlock(&boot_lock);
+        if (!earlier)
+            return;
+        if (timer_ticks() >= deadline || block_shutting_down()) {
+            klog_detail("USB disk %s: named without waiting longer for the disks before it "
+                        "(one of them is slow or doesn't answer)", what);
+            return;
+        }
+        thread_sleep_ms(10);
+    }
+}
+
+/* Boot stick `order` has its name, or won't get one: the others go on. */
+void msc_boot_done(uint32_t order)
+{
+    if (order == 0)
+        return;
+    mutex_lock(&boot_lock);
+    int i = boot_slot_locked(order);
+    if (i >= 0)
+        boot_pending[i] = 0;
+    mutex_unlock(&boot_lock);
+}
+
 static struct mutex msc_lock = MUTEX_INIT(msc_lock, "usb disks");
 static struct list_node msc_disks = LIST_INIT(msc_disks);
 /* TWINS: disks lost lately (msc_lock), oldest first; past GONE_KEPT the
@@ -997,14 +1101,17 @@ static bool register_new(struct msc_disk *d, const char *what)
     d->dev.ops = &msc_ops;
     d->dev.driver_data = d;
     d->dev.ejected = d->t->no_automount;    /* the tests mount by hand */
-    /* usb0, usb1, ...: the first name not in use. */
-    for (int n = 0; n < 100; n++) {
+    /* usb0, usb1, ...: the first name not in use - for a stick found at
+     * boot, in root-port order (THE NAMES). */
+    boot_wait_turn(d->t->boot_order, what);
+    bool named = false;
+    for (int n = 0; n < 100 && !named; n++) {
         ksnprintf(d->dev.name, sizeof d->dev.name, "usb%d", n);
-        if (!block_exists(d->dev.name) && block_register(&d->dev) == 0)
-            break;
-        if (n == 99)
-            return false;
+        named = !block_exists(d->dev.name) && block_register(&d->dev) == 0;
     }
+    msc_boot_done(d->t->boot_order);        /* named (or none free): the next one's turn */
+    if (!named)
+        return false;
     mutex_lock(&msc_lock);
     list_push_back(&msc_disks, &d->node);
     mutex_unlock(&msc_lock);
@@ -1459,17 +1566,21 @@ void msc_run(const struct msc_transport *t)
     char what[16];
     ksnprintf(what, sizeof what, "%04x:%04x", t->vendor, t->product);
     struct msc_disk *d = disk_new();
-    if (d == NULL)
+    if (d == NULL) {
+        msc_boot_done(t->boot_order);
         return;
+    }
     d->t = t;
     __atomic_store_n(&d->runner, thread_current(), __ATOMIC_RELAXED);
     if (!probe_identity(d, what)) {
+        msc_boot_done(t->boot_order);
         disk_free(d);
         driver_fail(DRIVER_USB_STORAGE, what, "did not answer as a disk (the kernel log says why)");
         return;
     }
     struct msc_disk *back = d->ident != NULL ? reattach(d, what) : NULL;
     if (back != NULL) {
+        msc_boot_done(t->boot_order);       /* (its old name: nothing to wait for) */
         disk_free(d);
         d = back;
         /* (the thread that ran it before has returned: this one runs it) */

@@ -873,6 +873,17 @@ static bool on_alt_stack(const struct thread *t, uint64_t sp)
     return t->signals.alt_size != 0 && sp - t->signals.alt_base < t->signals.alt_size;
 }
 
+/* The FPU image (fpu.h: fpu_state_size() bytes) starts at context.fpu
+ * and may go on past the frame (abi/signal.h, THE FPU IMAGE). */
+#define SIGNAL_FPU_AT (offsetof(struct signal_frame, context) + \
+                       offsetof(struct signal_context, fpu))
+_Static_assert(SIGNAL_FPU_AT == 200, "fpu_at");
+
+size_t signal_frame_size(void)
+{
+    return SIGNAL_FPU_AT + fpu_state_size() + 64;   /* (64: the alignment below) */
+}
+
 /* Build the handler's frame on the program's stack - or at the top of the
  * thread's alternate stack (SIGNAL_ONSTACK, K96) - and point `frame` at
  * the handler. False if the stack can't take it. */
@@ -892,18 +903,14 @@ static bool push_frame(struct interrupt_frame *frame, int sig, const struct sign
         sp = t->signals.alt_base + t->signals.alt_size;
         skip = 0;                       /* nobody's red zone up there */
     }
-    /* The FPU image (fpu.h: fpu_state_size() bytes) starts at context.fpu
-     * and may go on past the frame (abi/signal.h, THE FPU IMAGE); it is
-     * put on a 64-byte boundary, which leaves rsp 8 past a 16-byte one,
-     * as after a call. */
-    const uint64_t fpu_at = offsetof(struct signal_frame, context) +
-                            offsetof(struct signal_context, fpu);
-    _Static_assert(offsetof(struct signal_frame, context) +
-                   offsetof(struct signal_context, fpu) == 200, "fpu_at");
+    /* The FPU image is put on a 64-byte boundary, which leaves rsp 8
+     * past a 16-byte one, as after a call. signal_frame_size() is what
+     * this takes, at most (AT_MINSIGSTKSZ). */
+    const uint64_t fpu_at = SIGNAL_FPU_AT;
     _Static_assert((0u - 200u) % 16u == 8u, "rsp + 8 stays 16-byte aligned");
     const uint64_t image = fpu_state_size();
-    if (sp > USER_SPACE_END || sp < floor + skip + fpu_at + image + 64)
-        return false;                   /* (64: room for the alignment below) */
+    if (sp > USER_SPACE_END || sp < floor + skip + signal_frame_size())
+        return false;
     sp = ((sp - skip - image) & ~63ull) - fpu_at;
 
     struct signal_frame f;
