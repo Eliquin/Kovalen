@@ -1530,6 +1530,401 @@ KTEST(xhci_dma_window_never_crosses_64_kib)
 }
 
 /* ===================================================================== *
+ * K1712 (the outside review of src/abi, ABI-03): a permission taken back
+ * while the stream runs, and a revoke racing the program's exit - the
+ * microphone's revoke tests (capture_test.c) for the camera. camera.c
+ * A RACE WITH A REVOKE and THE LAST HANDLE AND `current` say the order.
+ * ===================================================================== */
+#include "proc/process.h"
+#include "abi/syscall.h"
+
+static uint32_t camera_question_id(uint32_t uid, const char *subject)
+{
+    struct camera_question q[CAMERA_QUESTIONS_MAX];
+    size_t n = cam_questions(0, q, CAMERA_QUESTIONS_MAX);
+    for (size_t i = 0; i < n && i < CAMERA_QUESTIONS_MAX; i++)
+        if (q[i].uid == uid && strcmp(q[i].subject, subject) == 0)
+            return q[i].id;
+    return 0;
+}
+
+/* The person allows `subject` of account `uid` (asked, then answered). */
+static bool camera_allow(uint32_t uid, const char *subject, int64_t pid)
+{
+    if (cam_ask(uid, subject, pid, "camtest") != 0)
+        return false;
+    uint32_t id = camera_question_id(uid, subject);
+    return id != 0 && cam_answer(id, CAMERA_ALLOW, uid, NULL) == 0 &&
+           cam_allowed_now(uid, subject);
+}
+
+/* A hash of every byte of the stream's shared memory (all its slots):
+ * whether anything at all was written into it. */
+static uint64_t camera_buffer_hash(struct kobject *stream)
+{
+    struct kobject *object;
+    if (camera_buffer(stream, &object) != 0)
+        return 0;
+    struct shm *shm = shm_from_object(object);
+    uint64_t h = 1469598103934665603ull;
+    for (size_t page = 0; page < shm->pages; page++) {
+        const uint64_t *words = phys_to_virt(shm_page_if_present(shm, page));
+        for (size_t k = 0; k < PAGE_SIZE / sizeof *words; k++)
+            h = (h ^ words[k]) * 1099511628211ull;
+    }
+    kobject_put(object);
+    return h;
+}
+
+/* Was program `pid` listed for the indicator, and with how many streams? */
+static bool camera_listed(int64_t pid, uint32_t *streams)
+{
+    struct camera_entry list[CAMERA_LIST_MAX];
+    size_t n = camera_list(list, CAMERA_LIST_MAX);
+    for (size_t i = 0; i < n && i < CAMERA_LIST_MAX; i++)
+        if (list[i].pid == pid) {
+            *streams = list[i].streams;
+            return true;
+        }
+    return false;
+}
+
+/* Pictures fed all the time from another thread, as the controller's
+ * thread delivers them, while the test takes the permission back. */
+static struct xhci *feeder_x;
+static volatile bool feeder_done;
+static volatile uint32_t feeder_whole, feeder_tries;
+
+static int camera_feeder(void *argument)
+{
+    (void)argument;
+    uint8_t fid = 0, pattern = 100;
+    while (!__atomic_load_n(&feeder_done, __ATOMIC_ACQUIRE)) {
+        if (feed_picture(feeder_x, fid, pattern, UINT32_MAX))
+            __atomic_fetch_add(&feeder_whole, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&feeder_tries, 1, __ATOMIC_RELAXED);
+        fid ^= 1;
+        pattern++;
+        thread_yield();
+    }
+    return 0;
+}
+
+KTEST(a_camera_permission_taken_back_mid_stream_stops_every_picture_and_only_that_apps)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    cam_test_reset(false);
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_config want = { 0 };
+    /* Three allowed: the app whose permission is taken back, another app
+     * of the same account, and the same app in another account. */
+    struct camera_who revoked = { .pid = 7101, .uid = 1000, .subject = "app:camrevoke",
+                                  .name = "camrevoke" };
+    struct camera_who other = { .pid = 7102, .uid = 1000, .subject = "app:camother",
+                                .name = "camother" };
+    struct camera_who elsewhere = { .pid = 7103, .uid = 1001, .subject = "app:camrevoke",
+                                    .name = "camrevoke" };
+    KCHECK(camera_allow(revoked.uid, revoked.subject, revoked.pid));
+    KCHECK(camera_allow(other.uid, other.subject, other.pid));
+    KCHECK(camera_allow(elsewhere.uid, elsewhere.subject, elsewhere.pid));
+
+    /* Streaming: a picture given, a second one ready and not yet taken. */
+    struct kobject *s = NULL;
+    KCHECK_EQ(camera_open(&revoked, &want, &s), 0);
+    KCHECK_EQ(cam.alt, 3);
+    KCHECK(camera_in_use(revoked.uid, revoked.subject));
+    struct camera_frame fr;
+    KCHECK(feed_picture(x, 0, 11, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 11));
+    KCHECK(feed_picture(x, 1, 22, UINT32_MAX));
+    struct camera_status st;
+    KCHECK_EQ(camera_status(s, &st), 0);
+    KCHECK_EQ(st.frames, 2u);
+
+    /* Pictures keep coming from the controller's side while Settings
+     * takes the permission back, as CAMERA_SET does: the table, then the
+     * stream. */
+    feeder_x = x;
+    __atomic_store_n(&feeder_done, false, __ATOMIC_RELEASE);
+    feeder_whole = feeder_tries = 0;
+    struct thread *t = thread_create("camera feeder", camera_feeder, NULL);
+    KCHECK(t != NULL);
+    for (int i = 0; i < 2000 && __atomic_load_n(&feeder_whole, __ATOMIC_RELAXED) < 2; i++)
+        thread_sleep_ms(1);
+    int set = cam_set(revoked.uid, revoked.subject, true, true);
+    int stopped = camera_stop_subject(revoked.uid, revoked.subject);
+    /* The light is off once the revoke returns (the stop is synchronous). */
+    uint8_t alt_after = __atomic_load_n(&cam.alt, __ATOMIC_ACQUIRE);
+    struct xhci_fake_video v;
+    xhci_test_fake_video(x, &v);
+    struct camera_status at_revoke;
+    int status_err = camera_status(s, &at_revoke);
+    uint64_t hash_at_revoke = camera_buffer_hash(s);
+    /* The feeder goes on trying: the camera's stream is gone. */
+    uint32_t tries = __atomic_load_n(&feeder_tries, __ATOMIC_RELAXED);
+    for (int i = 0; i < 2000 && __atomic_load_n(&feeder_tries, __ATOMIC_RELAXED) < tries + 20; i++)
+        thread_sleep_ms(1);
+    thread_sleep_ms(20);
+    __atomic_store_n(&feeder_done, true, __ATOMIC_RELEASE);
+    KCHECK_EQ(thread_join(t), 0);
+    KCHECK_EQ(set, 0);
+    KCHECK_EQ(stopped, 1);
+    KCHECK_EQ(status_err, 0);
+    KCHECK_EQ(alt_after, 0);
+    KCHECK(!v.active && !v.configured);
+    KCHECK(at_revoke.frames >= 4);                  /* the feeder's did arrive */
+    KCHECK(at_revoke.flags & CAMERA_STREAM_STOPPED);
+    KCHECK_EQ(at_revoke.flags & CAMERA_STREAM_RUNNING, 0);
+    KCHECK_EQ(at_revoke.fps_x100, 0u);
+
+    /* No further picture reaches it: the ready one is not given, nothing
+     * more is counted or written, the slot it held is as it was. */
+    KCHECK_EQ(camera_frame(s, 0, &fr), -ECANCELED);
+    KCHECK_EQ(camera_frame(s, 50, &fr), -ECANCELED);
+    KCHECK_EQ(camera_status(s, &st), 0);
+    KCHECK_EQ(st.frames, at_revoke.frames);
+    KCHECK_EQ(st.given, at_revoke.given);
+    KCHECK_EQ(st.damaged, at_revoke.damaged);
+    KCHECK_EQ(camera_buffer_hash(s), hash_at_revoke);
+    KCHECK(!feed_picture(x, 0, 99, UINT32_MAX));    /* no stream to feed */
+    KCHECK_EQ(camera_buffer_hash(s), hash_at_revoke);
+
+    /* The indicator: not in use, the program listed as having just used
+     * it (no stream any more); the stream stays stopped. */
+    KCHECK(!camera_in_use(revoked.uid, revoked.subject));
+    struct camera_info info;
+    memset(&info, 0, sizeof info);
+    camera_state(&info);
+    KCHECK(!(info.flags & CAMERA_IN_USE));
+    uint32_t streams = 99;
+    KCHECK(camera_listed(revoked.pid, &streams));
+    KCHECK_EQ(streams, 0u);
+    KCHECK_EQ(camera_stop_subject(revoked.uid, revoked.subject), 0);    /* nothing left */
+
+    /* Only that app's right went: it is refused, the others open. */
+    struct kobject *again = NULL;
+    KCHECK_EQ(camera_open(&revoked, &want, &again), -EACCES);
+    KCHECK(!cam_allowed_now(revoked.uid, revoked.subject));
+    KCHECK(cam_allowed_now(other.uid, other.subject));
+    KCHECK(cam_allowed_now(elsewhere.uid, elsewhere.subject));
+    kobject_put(s);                                 /* the handle's end: no double stop */
+    KCHECK_EQ(cam.alt, 0);
+
+    /* The other app streams, and a second revoke of the first app's
+     * subject leaves its stream alone. */
+    KCHECK_EQ(camera_open(&other, &want, &s), 0);
+    KCHECK_EQ(cam.alt, 3);
+    KCHECK_EQ(cam_set(revoked.uid, revoked.subject, true, true), 0);
+    KCHECK_EQ(camera_stop_subject(revoked.uid, revoked.subject), 0);
+    KCHECK(feed_picture(x, 0, 33, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 33));
+    KCHECK(camera_in_use(other.uid, other.subject));
+    kobject_put(s);
+    /* The same app in another account: its own answer, untouched. */
+    KCHECK_EQ(camera_open(&elsewhere, &want, &s), 0);
+    KCHECK(feed_picture(x, 1, 44, UINT32_MAX));
+    KCHECK_EQ(camera_frame(s, 100, &fr), 0);
+    KCHECK(picture_is(s, &fr, 44));
+    kobject_put(s);
+    KCHECK_EQ(cam.alt, 0);
+
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    KCHECK_EQ(after.buffers, before.buffers);
+    cam_test_reset(false);
+    camera_test_switch_persist(true);
+}
+
+/* A revoke racing the program's exit. The stream's handle and its
+ * buffer's (mapped read-only, as CAMERA_BUFFER and SYS_SHM_MAP leave
+ * them) are in a real program's table; the program is killed while the
+ * permission is taken back. Three ways, in turn: the revoke on another
+ * thread, let go by the kill and 0-7 turns later (it meets the program
+ * alive, exiting or gone); the revoke run inside the window where the
+ * last handle is gone and the stream is still current (the destroy
+ * hook, met on purpose); the revoke just before the exit. Every stream is destroyed exactly once, its buffer freed
+ * (only the test's own reference left), the camera's slot free for the
+ * next program, its light off. */
+static volatile uint32_t exit_destroys;
+static volatile bool revoke_in_window;
+static volatile int window_revoked;
+
+static void camera_count_destroy(void)
+{
+    __atomic_fetch_add(&exit_destroys, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&revoke_in_window, __ATOMIC_ACQUIRE)) {
+        /* Still current, no reference left: the revoke must leave it to
+         * the destroy (kobject_try_get at 0), never take it. */
+        int set = cam_set(1000, "app:camexit", true, true);
+        int stopped = camera_stop_subject(1000, "app:camexit");
+        __atomic_store_n(&window_revoked, set == 0 ? stopped : -100, __ATOMIC_RELEASE);
+    }
+}
+
+static volatile int revoker_go;
+static volatile int revoker_result;
+
+static int camera_revoker(void *argument)
+{
+    /* Started by the kill, then `yields` turns later: early rounds meet
+     * the program still alive, later ones its exit under way or done. */
+    uint32_t yields = (uint32_t)(uintptr_t)argument;
+    while (__atomic_load_n(&revoker_go, __ATOMIC_ACQUIRE) == 0)
+        thread_yield();
+    for (uint32_t i = 0; i < yields; i++)
+        thread_yield();
+    int set = cam_set(1000, "app:camexit", true, true);
+    int stopped = camera_stop_subject(1000, "app:camexit");
+    __atomic_store_n(&revoker_result, set == 0 ? stopped : -100, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(a_camera_revoke_racing_its_programs_exit_frees_the_stream_once)
+{
+    struct dma_stats before, after;
+    dma_get_stats(&before);
+    camera_test_switch_persist(false);
+    static struct fake_xhci f;
+    struct xhci *x = fake_xhci_start(&f);
+    KCHECK(x != NULL);
+    static uint8_t cfg[1024];
+    size_t n = tcfg_build(cfg, sizeof cfg);
+    static struct fake_camera cam;
+    memset(&cam, 0, sizeof cam);
+    KCHECK_EQ(xhci_test_fake_camera(x, cfg, n, 3, camera_answer, &cam), 0);
+    struct camera_config want = { 0 };
+    exit_destroys = 0;
+    camera_test_set_destroy_hook(camera_count_destroy);
+    uint64_t raced = camera_test_raced_destroys();
+    const uint32_t rounds = 24;
+    uint32_t opened = 0, freed = 0, lights_off = 0, idle = 0, window_met = 0;
+    uint32_t thread_rounds = 0, thread_found = 0;
+    int bad = 0;
+    for (uint32_t round = 0; round < rounds && bad == 0; round++) {
+        unsigned mode = round % 3;
+        cam_test_reset(false);
+        const char *argv[] = { "spin", "sleep" };
+        struct process *p;
+        if (process_spawn("spin", argv, 2, NULL, &p) != 0) {
+            bad = 1;
+            break;
+        }
+        struct camera_who who = { .pid = process_pid(p), .uid = 1000,
+                                  .subject = "app:camexit", .name = "spin" };
+        struct kobject *s = NULL, *shm = NULL;
+        uintptr_t at = 0;
+        if (!camera_allow(who.uid, who.subject, who.pid) || camera_open(&who, &want, &s) != 0) {
+            bad = 2;
+        } else {
+            opened++;
+            /* As the program would hold them: the stream's handle, the
+             * buffer's handle and its read-only mapping. */
+            if (camera_buffer(s, &shm) != 0 ||
+                handle_install(&p->handles, s, RIGHT_READ) < 0 ||
+                handle_install(&p->handles, shm, RIGHT_READ) < 0 ||
+                process_map_shared(p, shm_from_object(shm), false, &at) != 0)
+                bad = 3;
+            kobject_put(s);                         /* the program's handle only */
+            s = NULL;
+            if (bad == 0 && !feed_picture(x, round & 1, (uint8_t)round, UINT32_MAX))
+                bad = 4;                            /* it streams */
+        }
+        struct thread *t = NULL;
+        __atomic_store_n(&revoker_go, 0, __ATOMIC_RELEASE);
+        revoker_result = -200;
+        window_revoked = -200;
+        if (bad == 0 && mode == 0) {
+            t = thread_create("camera revoker", camera_revoker,
+                              (void *)(uintptr_t)(round / 3));
+            if (t == NULL)
+                bad = 5;
+        } else if (bad == 0 && mode == 1) {
+            __atomic_store_n(&revoke_in_window, true, __ATOMIC_RELEASE);
+        } else if (bad == 0 && mode == 2) {
+            if (cam_set(who.uid, who.subject, true, true) != 0 ||
+                camera_stop_subject(who.uid, who.subject) != 1)
+                bad = 6;
+        }
+        int killed = process_kill(p);
+        __atomic_store_n(&revoker_go, 1, __ATOMIC_RELEASE);
+        int code = 0;
+        int waited = process_wait(p, &code, false, timer_deadline_ms(5000));
+        process_release(p);
+        if (t != NULL) {
+            (void)thread_join(t);
+            thread_rounds++;
+            if (revoker_result == 1)
+                thread_found++;                     /* before the exit ended it */
+            else if (revoker_result != 0)
+                bad = 7;
+        }
+        __atomic_store_n(&revoke_in_window, false, __ATOMIC_RELEASE);
+        if (killed != 0 || waited != 0 || code != EXIT_KILLED)
+            bad = bad != 0 ? bad : 8;
+        if (mode == 1 && bad == 0) {
+            if (window_revoked == 1)
+                window_met++;
+            else
+                bad = 9;
+        }
+        /* Its buffer freed by the stream and the program: only ours left. */
+        if (shm != NULL) {
+            for (int i = 0; i < 2000 && __atomic_load_n(&shm->references, __ATOMIC_ACQUIRE) != 1;
+                 i++)
+                thread_sleep_ms(1);
+            if (__atomic_load_n(&shm->references, __ATOMIC_ACQUIRE) == 1)
+                freed++;
+            kobject_put(shm);
+        }
+        if (alt_becomes_zero(&cam, 1000))
+            lights_off++;
+        struct camera_info info;
+        memset(&info, 0, sizeof info);
+        camera_state(&info);
+        if (!(info.flags & CAMERA_IN_USE) && !camera_in_use(who.uid, who.subject))
+            idle++;
+    }
+    camera_test_set_destroy_hook(NULL);
+    raced = camera_test_raced_destroys() - raced;
+    uint32_t destroys = __atomic_load_n(&exit_destroys, __ATOMIC_ACQUIRE);
+    /* The slot is free: the next program opens at once. */
+    struct camera_who kernel;
+    camera_who_of(NULL, &kernel);
+    struct kobject *next = NULL;
+    int next_open = camera_open(&kernel, &want, &next);
+    if (next_open == 0)
+        kobject_put(next);
+    cam_test_reset(false);
+    fake_xhci_stop(&f, x);
+    dma_get_stats(&after);
+    camera_test_switch_persist(true);
+    kprintf("  camera revoke vs exit: %u rounds, revoke before the exit ended it %u of %u, "
+            "in the window %u, met at 0 %lu\n", opened, thread_found, thread_rounds, window_met,
+            (unsigned long)raced);
+    KCHECK_EQ(bad, 0);
+    KCHECK_EQ(opened, rounds);
+    KCHECK_EQ(destroys, opened);                    /* each exactly once */
+    KCHECK_EQ(freed, opened);
+    KCHECK_EQ(lights_off, opened);
+    KCHECK_EQ(idle, opened);
+    KCHECK_EQ(window_met, rounds / 3);
+    KCHECK(raced >= window_met);                    /* the window's revoke saw it at 0 */
+    KCHECK_EQ(next_open, 0);
+    KCHECK_EQ(after.buffers, before.buffers);
+}
+
+/* ===================================================================== *
  * The owner's Legion (24 December 2026): the stream ended on a TRB Error
  * (code 5); the stop after it ignored a Stop Endpoint that left the
  * endpoint running, the camera didn't answer SET_INTERFACE 0, and the
