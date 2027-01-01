@@ -1458,7 +1458,9 @@ static void hotplug_port(struct ahci_controller *h, int index)
      * every refusal would start the next try at once). */
     (void)take_link_event(h, index);
     if (found == PORT_DISK) {
-        h->attached++;
+        /* Atomic: the test reads it from another thread (it is counted after
+         * setup_port has listed the disk, so a reader may see the disk first). */
+        __atomic_add_fetch(&h->attached, 1u, __ATOMIC_RELEASE);
         h->not_ready_tries[index] = 0;
         return;
     }

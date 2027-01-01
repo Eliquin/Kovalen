@@ -660,6 +660,20 @@ static bool wait_disk(struct ahci_controller *h, bool want, uint64_t ms, char *n
     }
 }
 
+/* The hot-plug thread counts a disk after setup_port has listed it, so
+ * the disk can be seen a moment before the count moves (seen once on 4
+ * CPUs, 1 January 2027): wait for the count, as for the disk. */
+static bool wait_attached(struct ahci_controller *h, uint32_t want, uint64_t ms)
+{
+    uint64_t deadline = timer_uptime_ms() + ms;
+    while (ahci_test_controller_attached(h) != want) {
+        if (timer_uptime_ms() >= deadline)
+            return false;
+        thread_sleep_ms(10);
+    }
+    return true;
+}
+
 static bool wait_unlisted(const char *name, uint64_t ms)
 {
     uint64_t deadline = timer_uptime_ms() + ms;
@@ -715,7 +729,7 @@ KTEST(ahci_hotplug_finds_new_disks_and_retires_gone_ones)
         KCHECK_EQ(dev->ops->read(dev, 0, 1, sector), 0);
         block_put(dev);
     }
-    KCHECK_EQ(ahci_test_controller_attached(h), 1u);
+    KCHECK(wait_attached(h, 1u, 3000));
 
     /* 2. Pulled: gone and off the list, no command needed. */
     f->present = false;
@@ -1007,8 +1021,10 @@ KTEST(ahci_a_gone_port_whose_lock_shutdown_kept_is_never_freed)
         KCHECK_EQ(dev->ops->shutdown(dev), -EIO);   /* keeps the lock */
         block_put(dev);
     }
-    /* Off the list once unused (retried every 5 s), and kept. */
-    KCHECK(wait_unlisted(a, 8000));
+    /* Off the list once unused (retried every 5 s), and kept. The failed
+     * read's port reset can take its full 3 s first, so allow two retries
+     * (8 s was at the edge: missed once on 4 CPUs, 1 January 2027). */
+    KCHECK(wait_unlisted(a, 13000));
     /* The hot-plug thread counts the kept port just after the disk left
      * the list (the full make test's no-AML run read it in between). */
     uint64_t counted_by = timer_uptime_ms() + 2000;
