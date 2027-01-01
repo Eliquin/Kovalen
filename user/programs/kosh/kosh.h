@@ -78,8 +78,9 @@ void jobs_stop_all(void);
 /* "finished", "failed with code 3", "crashed (exception 14)", ... */
 void describe_exit(int code, char *out, size_t size);
 
-/* The installed apps (SECURITY_APP_LIST: names anyone may read), asked
- * for again on every call: `count` of them, valid until the next call.
+/* The installed apps (SECURITY_APP_LIST: names anyone may read), kept
+ * for 2 s after each fetch (K1446): `count` of them, valid until the
+ * next call.
  * None when there is no place for apps or the list can't be read (then
  * no name is an app's to kosh, and the kernel would refuse to start one
  * anyway if its list could not be read). */

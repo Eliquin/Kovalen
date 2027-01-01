@@ -999,7 +999,7 @@ static int make_folder(struct job *j, const char *rel)
         j->fatal = err;
         return err;
     }
-    err = vfs_mkdir_beneath(base, rel);
+    err = vfs_mkdir_beneath(base, rel, 0);
     if (err == -EEXIST) {
         struct file_info there;
         err = vfs_stat_beneath(base, rel, false, &there);
@@ -1248,7 +1248,7 @@ static int staging_ready(struct job *j, const char *device)
     struct file_info info;
     err = vfs_stat_beneath(base, STAGING, false, &info);
     if (err == -ENOENT) {
-        err = vfs_mkdir_beneath(base, STAGING);
+        err = vfs_mkdir_beneath(base, STAGING, 0);
         if (err < 0)
             kprintf("recover: can't make %s: %s\n", where, error_name(err));
         goto out;

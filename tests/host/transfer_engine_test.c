@@ -116,6 +116,8 @@ static const char *gone_prefix;     /* audit 16: a disk pulled out: every path
                                      * below it fails -ENODEV (disk_gone)   */
 static const char *mode_watch;      /* audit 16: a folder whose mode is noted */
 static uint32_t mode_seen;          /* ... as a file is created inside it    */
+static bool made_open;              /* K1459: it, or a folder in it, was made
+                                     * at the default mode (a plain mkdir)  */
 static bool swap_before_verify;     /* K811: the copy's temporary name gets an
                                      * identical file of someone else's just
                                      * before the verify reads it back */
@@ -126,6 +128,10 @@ static const char *edit_before_act; /* K820: this file is written (the same
                                      * size, a new time) just before the
                                      * next unlink or rename of it */
 static int known_calls;             /* unlink_known/rename_known made */
+static const char *swap_link_before_act;    /* K1453: this link becomes a
+                                     * file (someone who writes the folder
+                                     * swaps it) just before the next
+                                     * unlink of it                         */
 static const char *edit_on_open;    /* K820: ... or just before it is opened
                                      * to be read (not from the disk) */
 
@@ -152,6 +158,8 @@ static void fs_reset(void)
     edit_on_open = NULL;
     mode_watch = NULL;
     mode_seen = 0;
+    swap_link_before_act = NULL;
+    made_open = false;
     gone_prefix = NULL;
     known_calls = 0;
 }
@@ -718,7 +726,9 @@ static int m_close(void *ctx, int handle)
     return err;
 }
 
-static int m_mkdir_(int base, const char *rel)
+/* private: 0700 in the same step (the kernel's FILE_PRIVATE, K1459),
+ * else the default 0755, as ext4. */
+static int m_mkdir_(int base, const char *rel, bool private)
 {
     char p[TJ_PATH_MAX];
     int err = full(base, rel, p);
@@ -731,10 +741,18 @@ static int m_mkdir_(int base, const char *rel)
     struct node *n = make(p, TJ_DIR);
     if (n == NULL)
         return -ENOENT;
-    n->mode = 0755;                     /* a new folder's default, as ext4 */
+    n->mode = private ? 0700 : 0755;
+    size_t w = mode_watch != NULL ? strlen(mode_watch) : 0;
+    if (!private && w > 0 && strncmp(p, mode_watch, w) == 0 && (p[w] == '\0' || p[w] == '/'))
+        made_open = true;
     return 0;
 }
-static int m_mkdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_mkdir_(b, r)); }
+static int m_mkdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_mkdir_(b, r, false)); }
+static int m_mkdir_private(void *c, int b, const char *r)
+{
+    (void)c;
+    return LOCKED(m_mkdir_(b, r, true));
+}
 
 /* Rename a node and everything below it. */
 static void move_tree(const char *from_path, const char *to)
@@ -840,6 +858,18 @@ static int m_replace(void *c, int b, const char *f, const char *t, const struct 
 static struct te_engine *stop_on_unlink;
 static const char *stop_on_unlink_path;
 
+/* K1453: the link at `path`, asked for, swapped for a file "swapped". */
+static void swap_if_asked(const char *path)
+{
+    struct node *n;
+    if (swap_link_before_act == NULL || strcmp(path, swap_link_before_act) != 0 ||
+        (n = find(path)) == NULL || n->kind != TJ_LINK)
+        return;
+    swap_link_before_act = NULL;
+    drop(n);
+    put_file(path, "swapped", 1650000000);
+}
+
 static int m_unlink_(int base, const char *rel)
 {
     char p[TJ_PATH_MAX];
@@ -855,6 +885,7 @@ static int m_unlink_(int base, const char *rel)
     if (err < 0)
         return err;
     edit_if_asked(p);
+    swap_if_asked(p);
     struct node *n = find(p);
     if (n == NULL)
         return -ENOENT;
@@ -874,9 +905,13 @@ static int m_unlink_known_(int base, const char *rel, const struct te_stat *x)
         return err;
     known_calls++;
     edit_if_asked(p);
+    swap_if_asked(p);
     struct node *n = find(p);
     if (n == NULL)
         return -ESTALE;
+    /* K1453: a link expected - only a link with that target's size. */
+    if (x->kind == TJ_LINK)
+        return n->kind == TJ_LINK && n->size == x->size ? m_unlink_(base, rel) : -ESTALE;
     if (n->kind == TJ_LINK)
         return -ELOOP;
     if (n->kind == TJ_DIR)
@@ -1187,7 +1222,7 @@ static struct te_fs memfs = {
     .open_read_same = m_open_read_same,
     .open_dir = m_open_dir, .read_dir = m_read_dir, .read = m_read, .write = m_write,
     .sync = m_sync, .fstat = m_fstat, .set_mtime = m_set_mtime, .close = m_close,
-    .mkdir = m_mkdir, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
+    .mkdir = m_mkdir, .mkdir_private = m_mkdir_private, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
     .unlink_known = m_unlink_known, .rename_known = m_rename_known,
     .rmdir = m_rmdir, .symlink = m_symlink, .readlink = m_readlink, .chmod = m_chmod,
     .volume = m_volume, .trash = m_trash, .trash_note = m_trash_note,
@@ -1354,6 +1389,33 @@ static void test_conflicts(void)
     CHECK(te_run(&r.e) == TE_FINISHED);
     CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0 && trashed == 0);
     finish(&r);
+
+    /* A link where the file goes (K1453; audit 16, r3 L2): replaced, never
+     * through - removed while it is still the link looked at, then the
+     * file renamed into its place. A file swapped in for the link between
+     * the look and the removal is never removed: the item waits, the file
+     * is left as it is. */
+    for (int swap = 0; swap < 2; swap++) {
+        world(true);
+        put_link("/dst/x.txt", "elsewhere");
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, &memfs) == 0);
+        CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);      /* a link: the person decides */
+        CHECK(tj_set_decision(&r.job, 0, TJ_DECIDE_REPLACE) == 0);
+        if (!swap) {
+            CHECK(te_run(&r.e) == TE_FINISHED);
+            CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->kind == TJ_FILE &&
+                  strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+            finish(&r);
+            continue;
+        }
+        swap_link_before_act = "/dst/x.txt";
+        CHECK(te_run(&r.e) != TE_FINISHED || r.job.items[0].done != TJ_DONE_REPLACED);
+        CHECK(swap_link_before_act == NULL);            /* the swap was made */
+        const char *now = find("/dst/x.txt") != NULL ? text_of("/dst/x.txt") : NULL;
+        CHECK(now != NULL && strcmp(now, "swapped") == 0);
+        CHECK(count_temp() == 0);
+        finish(&r);
+    }
 
     /* Rules: keep both, replace older (newer kept), skip. */
     world(true);
@@ -2272,7 +2334,8 @@ static void test_delete_folder_retried(void)
 /* Audit 16, r3 L3 (and M1's rule for folders): a folder the job makes is
  * private (0700) while its contents go in, then gets its source folder's
  * mode; a move settles it before the source folder goes. A folder that
- * was there already (merged) keeps its own mode. */
+ * was there already (merged) keeps its own mode. K1459: private from the
+ * create on (mkdir_private), never made at the default and narrowed. */
 static void test_folder_modes(const struct te_fs *fs)
 {
     for (int move = 0; move < 2; move++) {
@@ -2284,6 +2347,7 @@ static void test_folder_modes(const struct te_fs *fs)
         CHECK(start(&r, move ? TJ_MOVE : TJ_COPY, TJ_ASK, 0, both, fs) == 0);
         CHECK(te_run(&r.e) == TE_FINISHED);
         CHECK(mode_seen == 0700);       /* private while a file went in */
+        CHECK(!made_open);              /* ... and from its create on (K1459) */
         CHECK(find("/dst/photos") != NULL && find("/dst/photos")->mode == 0750);
         CHECK(find("/dst/photos/sub") != NULL && find("/dst/photos/sub")->mode == 0700);
         CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->mode == 0600);

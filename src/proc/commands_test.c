@@ -21,6 +21,7 @@
 #include "lib/kprintf.h"
 #include "abi/syscall.h"
 #include "abi/disk.h"
+#include "abi/security.h"            /* SECURITY_APP_LIST (K1446) */
 #include "block/block.h"
 #include "fs/diskman.h"
 #include "test/ktest.h"
@@ -260,6 +261,28 @@ KTEST(disk_name_refusals_end_with_exit_1)
     KCHECK_EQ(RUN_TO_FILE("disk", "--preview", "name", "ktnmgptp1", "fits"), 0);
     scratch_drop(gpt);
     scratch_drop(mbr);
+    kfree(fault_output);
+    fault_output = NULL;
+}
+
+/*
+ * K1446 (audit 16, L4): kosh keeps the installed-apps list it fetched
+ * (up to 57 KB through SECURITY_APP_LIST) for 2 s instead of asking for
+ * it at every bare command and every Tab. The fault switch counts kosh's
+ * calls (failing them changes nothing here: /bin's programs run either
+ * way, and a failed answer is kept as a good one is): four commands in a
+ * row ask once; a command more than 2 s later asks again, so a list kept
+ * for ever would fail too.
+ */
+KTEST(kosh_keeps_the_installed_apps_list_it_fetched)
+{
+    syscall_test_fault_arm("kosh", SYS_SECURITY, SECURITY_APP_LIST, -EIO, 100, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "pwd; pwd; pwd; pwd"), 0);
+    KCHECK_EQ(syscall_test_fault_hits(), 1u);
+    syscall_test_fault_arm("kosh", SYS_SECURITY, SECURITY_APP_LIST, -EIO, 100, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "pwd; sleep 2.2; pwd"), 0);
+    KCHECK_EQ(syscall_test_fault_hits(), 2u);
+    syscall_test_fault_disarm();
     kfree(fault_output);
     fault_output = NULL;
 }

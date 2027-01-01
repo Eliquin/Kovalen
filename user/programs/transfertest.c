@@ -11,6 +11,13 @@
  *                           given (the test disk, FAT32) between the two:
  *                           a copy with verify, a move across volumes,
  *                           FAT's rules.
+ *   transfertest fileops-private-folder   a folder copied by fileops
+ *                           is private from its create (K1459; run by a
+ *                           kernel test with the fault switch).
+ *   transfertest sums-left-out   `transfer sums` against a stand-in
+ *                           transfer service that sends a checksum with
+ *                           an empty path (K1540; `sums-standin NAME` is
+ *                           the stand-in itself).
  *   transfertest bench      the engine's speed in /tmp, next to a plain
  *                           copy loop doing the same work (the same
  *                           buffer size, a sync per file): one big file
@@ -1060,6 +1067,237 @@ static void test_long_names_get_a_copy_name(void)
     wipe(dir);
 }
 
+/*
+ * K1459: folders made private in one step. SYS_DIR_CREATE and
+ * FILE_BENEATH_MKDIR with FILE_PRIVATE make a 0700 folder (where the
+ * volume keeps modes; on FAT and exFAT a folder as always, no error);
+ * any other flag is refused.
+ */
+static void test_private_folders(const char *where)
+{
+    struct fs_info info;
+    bool modes = fs_info(where, &info) != 0 ||
+                 (strncmp(info.type, "fat", 3) != 0 && strncmp(info.type, "exfat", 5) != 0);
+    char d[FILE_PATH_MAX], e[FILE_PATH_MAX];
+    p(d, where, "private-folders");
+    wipe(d);
+    CHECK(dir_create_private(d) == 0);
+    CHECK(!modes || mode_of(d) == 0700);
+    int base = file_open(d, FILE_READ | FILE_DIRECTORY);
+    CHECK(base >= 0);
+    if (base >= 0) {
+        CHECK(dir_create_beneath_private(base, "in") == 0);
+        p(e, d, "in");
+        CHECK(!modes || mode_of(e) == 0700);
+        CHECK(dir_create_beneath(base, "plain") == 0);
+        p(e, d, "plain");
+        CHECK(!modes || (mode_of(e) & 0077) != 0);          /* the default: wider */
+        CHECK(KV_BENEATH(FILE_BENEATH_MKDIR, base, "bad", FILE_CREATE, 0) == -EINVAL);
+        handle_close(base);
+    }
+    p(e, d, "bad2");
+    CHECK(syscall2(SYS_DIR_CREATE, e, FILE_PRIVATE | FILE_WRITE) == -EINVAL);
+    struct file_info st;
+    CHECK(file_lstat(e, &st) == -ENOENT);
+    p(e, d, "bad");
+    CHECK(file_lstat(e, &st) == -ENOENT);
+    wipe(d);
+}
+
+/* K1453: FILE_BENEATH_UNLINK with FILE_UNLINK_LINK removes only a link of
+ * the expected target length; a file of that size, another length, or a
+ * malformed call is refused and nothing changes. */
+static void test_unlink_only_a_link(const char *where)
+{
+    char d[FILE_PATH_MAX], e[FILE_PATH_MAX];
+    p(d, where, "unlink-link");
+    wipe(d);
+    CHECK(dir_create(d) == 0);
+    p(e, d, "l");
+    CHECK(file_symlink("elsewhere", e) == 0);               /* 9 bytes */
+    p(e, d, "f");
+    put(e, "ninebytes");
+    int base = file_open(d, FILE_READ | FILE_DIRECTORY);
+    CHECK(base >= 0);
+    if (base >= 0) {
+        struct file_replace_expect nine = { 9, 0, 0, 0 }, eight = { 8, 0, 0, 0 };
+        CHECK(file_delete_beneath_link(base, "f", &nine) == -ESTALE);
+        CHECK(file_delete_beneath_link(base, "l", &eight) == -ESTALE);
+        CHECK(KV_BENEATH(FILE_BENEATH_UNLINK, base, "l", FILE_UNLINK_LINK, 0) == -EINVAL);
+        CHECK(KV_BENEATH(FILE_BENEATH_UNLINK, base, "l", 2, (uintptr_t)&nine) == -EINVAL);
+        CHECK(file_delete_beneath_known(base, "l", &nine) == -ELOOP);
+        struct file_info st;
+        CHECK(file_lstat(e, &st) == 0);
+        p(e, d, "l");
+        CHECK(file_lstat(e, &st) == 0 && st.type == FILE_TYPE_LINK);
+        CHECK(file_delete_beneath_link(base, "l", &nine) == 0);
+        CHECK(file_lstat(e, &st) == -ENOENT);
+        handle_close(base);
+    }
+    wipe(d);
+}
+
+/* K1459: fileops' copy of a folder makes it private in the create itself,
+ * never by a chmod after it. The kernel test runs this with the fault
+ * switch failing this program's first FILE_BENEATH_CHMOD: a copy that
+ * narrowed the folder after creating it failed there, before anything
+ * went in; now that first chmod is the folder's own mode at the end, so
+ * the file is in and the folder stays 0700 (never wider). */
+static int fileops_private_folder(void)
+{
+    char src[FILE_PATH_MAX], dst[FILE_PATH_MAX], f[FILE_PATH_MAX];
+    p(src, root, "pf-src");
+    p(dst, root, "pf-dst");
+    CHECK(dir_create(src) == 0);
+    p(f, src, "inner");
+    put(f, "inner");
+    CHECK(file_chmod(src, 0750) == 0);
+    struct op_report r;
+    report_init(&r);
+    (void)copy_tree(src, dst, &r, NULL);
+    p(f, dst, "inner");
+    CHECK(holds(f, "inner"));
+    CHECK(mode_of(dst) == 0700);
+    return failures;
+}
+
+/*
+ * K1540: `transfer sums` with a checksum it can't list (K1440's L14).
+ * transferk never sends a record with an empty path, so a stand-in
+ * transfer service answers here instead: published under a test name,
+ * it greets (TX_HELLO) and answers TX_SUMS with two records - "good.txt"
+ * and one with an empty path - then ends at the client's TX_GOODBYE, or
+ * after 30 s. Only for this test: it checks nothing else of a request.
+ */
+static void standin_reply(int client, const struct tx_header *h, int32_t status,
+                          uint32_t count, int shm)
+{
+    struct tx_reply r;
+    memset(&r, 0, sizeof r);
+    r.header.type = TX_EV_REPLY;
+    r.header.version = TX_VERSION;
+    r.header.request = h->request;
+    r.header.conn = h->conn;
+    r.status = status;
+    r.count = count;
+    r.job = 7;
+    (void)port_send(client, &r, sizeof r, shm >= 0 ? shm : NO_HANDLE, shm >= 0 ? RIGHT_READ : 0);
+}
+
+static int sums_standin(const char *name)
+{
+    int port = port_create();
+    if (port < 0 || port_publish(port, name) < 0) {
+        printf("transfertest sums-standin: can't publish %s\n", name);
+        return 1;
+    }
+    int client = -1;
+    uint64_t until = uptime_ms() + 30000;
+    for (;;) {
+        uint64_t now = uptime_ms();
+        if (now >= until)
+            break;
+        uint8_t buf[PORT_MESSAGE_MAX];
+        struct port_message_info info;
+        long n = port_receive(port, buf, sizeof buf, &info, until - now);
+        if (n == -EINTR)
+            continue;
+        if (n < 0)
+            break;
+        struct tx_header h;
+        if ((size_t)n < sizeof h) {
+            if (info.handle >= 0)
+                handle_close(info.handle);
+            continue;
+        }
+        memcpy(&h, buf, sizeof h);
+        if (h.type == TX_HELLO && info.handle >= 0) {
+            if (client >= 0)
+                handle_close(client);
+            client = info.handle;
+            standin_reply(client, &h, 0, TX_VERSION, -1);
+            continue;
+        }
+        if (info.handle >= 0)
+            handle_close(info.handle);
+        if (h.type == TX_GOODBYE)
+            break;
+        if (client < 0)
+            continue;
+        if (h.type != TX_SUMS) {
+            standin_reply(client, &h, -EINVAL, 0, -1);
+            continue;
+        }
+        struct tx_sum_record recs[2];
+        memset(recs, 0, sizeof recs);
+        recs[0].item = 0;
+        memset(recs[0].sum, 0x11, sizeof recs[0].sum);
+        memcpy(recs[0].path, "good.txt", sizeof "good.txt");
+        recs[1].item = 1;
+        memset(recs[1].sum, 0x22, sizeof recs[1].sum);      /* path "": no b2sum line */
+        int shm = shm_create(sizeof recs);
+        int err = shm;
+        void *map = shm >= 0 ? shm_map(shm, MAP_READ | MAP_WRITE, &err) : NULL;
+        if (map == NULL) {
+            if (shm >= 0)
+                handle_close(shm);
+            standin_reply(client, &h, err < 0 ? err : -ENOMEM, 0, -1);
+            continue;
+        }
+        memcpy(map, recs, sizeof recs);
+        memory_unmap(map);
+        standin_reply(client, &h, 0, 2, shm);
+        handle_close(shm);
+    }
+    if (client >= 0)
+        handle_close(client);
+    handle_close(port);
+    return 0;
+}
+
+/* The command against the stand-in: the listable line printed, the one
+ * left out said, exit 1 - as text and as JSON. */
+static void test_sums_left_out(void)
+{
+    char name[48], service[64], out[4096];
+    snprintf(name, sizeof name, "transfertest-sums-%d", (int)getpid());
+    snprintf(service, sizeof service, "--service=%s", name);
+    const char *argv[] = { "/bin/transfertest", "sums-standin", name };
+    const char *modes[] = { NULL, "--json" };
+    for (int m = 0; m < 2; m++) {
+        int64_t pid = spawn("/bin/transfertest", argv, 3);
+        CHECK(pid > 0);
+        if (pid <= 0)
+            return;
+        int look = -1;
+        for (uint64_t until = uptime_ms() + 5000; look < 0 && uptime_ms() < until;) {
+            look = port_lookup(name);
+            if (look < 0)
+                sleep_ms(10);
+        }
+        CHECK(look >= 0);
+        if (look >= 0)
+            handle_close(look);
+        int code;
+        if (modes[m] == NULL) {
+            const char *cmd[] = { "transfer", service, "sums", "7" };
+            code = command_run_capture(cmd, 4, out, sizeof out);
+            CHECK(strstr(out, "  good.txt") != NULL);
+        } else {
+            const char *cmd[] = { "transfer", service, "--json", "sums", "7" };
+            code = command_run_capture(cmd, 5, out, sizeof out);
+            CHECK(strstr(out, "\"path\":\"good.txt\"") != NULL);
+        }
+        CHECK(code == 1);
+        CHECK(strstr(out, "1 checksum of job 7 left out") != NULL);
+        if (code != 1)
+            printf("transfertest: sums said:\n%s\n", out);
+        (void)kill(pid);
+        int ended;
+        (void)wait_child(pid, &ended);
+    }
+}
+
 int main(int argc, char **argv)
 {
     snprintf(root, sizeof root, "/tmp/transfertest-%d", (int)getpid());
@@ -1070,6 +1308,22 @@ int main(int argc, char **argv)
         wipe(root);
         printf("transfertest service %s: %s\n", argv[3], failed ? "FAILED" : "passed");
         return failed;
+    }
+    if (argc == 3 && strcmp(argv[1], "sums-standin") == 0) {
+        wipe(root);
+        return sums_standin(argv[2]);
+    }
+    if (argc == 2 && strcmp(argv[1], "fileops-private-folder") == 0) {
+        int failed = fileops_private_folder();
+        wipe(root);
+        printf("transfertest fileops-private-folder: %s\n", failed ? "FAILED" : "passed");
+        return failed;
+    }
+    if (argc == 2 && strcmp(argv[1], "sums-left-out") == 0) {
+        test_sums_left_out();
+        wipe(root);
+        printf("transfertest sums-left-out: %s\n", failures ? "FAILED" : "passed");
+        return failures;
     }
     if (argc == 2 && strcmp(argv[1], "bench") == 0) {
         int failed = bench();
@@ -1089,6 +1343,8 @@ int main(int argc, char **argv)
     test_refusals();
     test_engine_copy_is_private_while_written();
     test_fileops_keep_modes();
+    test_private_folders(root);
+    test_unlink_only_a_link(root);
     test_volume_same_rule();
     test_long_names_get_a_copy_name();
     for (int i = 1; i < argc; i++) {
@@ -1102,6 +1358,7 @@ int main(int argc, char **argv)
         test_trash(argv[i]);
         test_big(argv[i]);
         test_volume_serial(argv[i]);
+        test_private_folders(argv[i]);
         if (fat) {
             test_incomplete_move_leaves_no_part_copy(argv[i]);
             test_from_fat_gets_ordinary_modes(argv[i]);

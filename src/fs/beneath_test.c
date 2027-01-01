@@ -564,13 +564,28 @@ KTEST(beneath_makes_folders_and_renames_only_inside)
     }
     struct file_info info;
     /* Folders: inside yes; out, through a link out, on a link: no. */
-    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), 0);
-    KCHECK_EQ(vfs_mkdir_beneath(base, "made/deeper"), 0);
-    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), -EEXIST);
-    KCHECK_EQ(vfs_mkdir_beneath(base, "../made"), -EXDEV);
-    KCHECK_EQ(vfs_mkdir_beneath(base, "up/made"), -EXDEV);
-    KCHECK_EQ(vfs_mkdir_beneath(base, V "/made"), -EXDEV);
-    KCHECK_EQ(vfs_mkdir_beneath(base, "dangling"), -EEXIST);    /* a link: not followed */
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made", 0), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made/deeper", 0), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made", 0), -EEXIST);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "../made", 0), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "up/made", 0), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, V "/made", 0), -EXDEV);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "dangling", 0), -EEXIST);    /* a link: not followed */
+    /* K1459: FILE_PRIVATE makes it 0700 in the same step (under the
+     * volume's lock: no moment at the default); other flags: -EINVAL. */
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made/private", FILE_PRIVATE), 0);
+    KCHECK_EQ(vfs_stat(BOX "/made/private", &info), 0);
+    KCHECK_EQ(info.mode & 0777u, 0700u);
+    KCHECK_EQ(vfs_stat(BOX "/made/deeper", &info), 0);
+    KCHECK((info.mode & 0077u) != 0);                           /* the default: wider */
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made/odd", FILE_CREATE), -EINVAL);
+    KCHECK_EQ(vfs_mkdir_flags(BOX "/made/private2", FILE_PRIVATE), 0);
+    KCHECK_EQ(vfs_stat(BOX "/made/private2", &info), 0);
+    KCHECK_EQ(info.mode & 0777u, 0700u);
+    KCHECK_EQ(vfs_mkdir_flags(BOX "/made/odd", FILE_PRIVATE | FILE_WRITE), -EINVAL);
+    KCHECK_EQ(vfs_stat(BOX "/made/odd", &info), -ENOENT);
+    KCHECK_EQ(vfs_rmdir(BOX "/made/private"), 0);
+    KCHECK_EQ(vfs_rmdir(BOX "/made/private2"), 0);
     KCHECK_EQ(vfs_stat(BOX "/newfile", &info), -ENOENT);
     KCHECK_EQ(vfs_stat(V "/made", &info), -ENOENT);
 
@@ -661,6 +676,64 @@ static void rewrite_hook(void *arg)
         state[1] = set_modified(BOX "/made/k", 1500000000 + ++rewrites * 1000, 0);
 }
 
+/* K1453: made/l (a link) swapped for a file between the walk and the act,
+ * as someone who writes the folder could between a copy's look and its
+ * removal of a link it replaces. */
+static void swap_link_hook(void *arg)
+{
+    int *state = arg;
+    if (state[0]++ != 0)
+        return;
+    state[1] = vfs_unlink(BOX "/made/l");
+    if (state[1] == 0)
+        state[1] = put(BOX "/made/l", "swap!!!!!");     /* 9: as the link's size */
+}
+
+KTEST(beneath_removes_a_link_only_while_it_is_the_link)
+{
+    struct vfs_file *base = NULL;
+    KCHECK_EQ(setup(&base), 0);
+    if (base == NULL) {
+        teardown(base);
+        return;
+    }
+    struct file_info info;
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made", 0), 0);
+    KCHECK_EQ(vfs_symlink("elsewhere", BOX "/made/l"), 0);       /* target: 9 bytes */
+    KCHECK_EQ(put(BOX "/made/f", "ninebytes"), 0);
+    struct file_replace_expect link = { 9, 0, 0, 0 };
+    struct file_replace_expect other = { 8, 0, 0, 0 };
+    struct file_replace_expect bad = { 9, 0, 0, 1 };
+    /* Not a link (a file of that size), another size, gone, malformed:
+     * refused, nothing changes. */
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "made/f", &link), -ESTALE);
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "made/l", &other), -ESTALE);
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "made/none", &link), -ESTALE);
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "made/l", &bad), -EINVAL);
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "made/l", NULL), -EINVAL);
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "../outside", &link), -EXDEV);
+    KCHECK_EQ(vfs_lstat(BOX "/made/l", &info), 0);
+    KCHECK_EQ(info.type, (uint32_t)FILE_TYPE_LINK);
+    KCHECK_EQ(vfs_stat(BOX "/made/f", &info), 0);
+    /* Swapped for a file between the walk and the act: the file stays. */
+    static int state[2];
+    state[0] = state[1] = 0;
+    vfs_beneath_set_test_hook(swap_link_hook, state);
+    int err = vfs_unlink_beneath_link(base, "made/l", &link);
+    vfs_beneath_set_test_hook(NULL, NULL);
+    KCHECK_EQ(state[1], 0);
+    KCHECK_EQ(err, -ESTALE);
+    READS("made/l", "swap!!!!!");
+    /* The link as looked at: removed. */
+    KCHECK_EQ(vfs_unlink(BOX "/made/l"), 0);
+    KCHECK_EQ(vfs_symlink("elsewhere", BOX "/made/l"), 0);
+    KCHECK_EQ(vfs_unlink_beneath_link(base, "made/l", &link), 0);
+    KCHECK_EQ(vfs_lstat(BOX "/made/l", &info), -ENOENT);
+    KCHECK_EQ(vfs_unlink(BOX "/made/f"), 0);
+    KCHECK_EQ(vfs_rmdir_beneath(base, "made"), 0);
+    teardown(base);
+}
+
 KTEST(beneath_known_removes_and_renames_only_the_file_checked)
 {
     struct vfs_file *base = NULL;
@@ -671,7 +744,7 @@ KTEST(beneath_known_removes_and_renames_only_the_file_checked)
     }
     struct file_info info;
     struct file_times t;
-    KCHECK_EQ(vfs_mkdir_beneath(base, "made"), 0);
+    KCHECK_EQ(vfs_mkdir_beneath(base, "made", 0), 0);
     KCHECK_EQ(put(BOX "/made/k", "copied"), 0);
     KCHECK_EQ(vfs_get_times(BOX "/made/k", false, &t), 0);
     struct file_replace_expect right = { 6, t.modified, t.modified_ns, 0 };

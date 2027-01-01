@@ -283,6 +283,11 @@ static inline int file_stat(const char *path, struct file_info *out)
 { return (int)syscall2(SYS_FILE_STAT, path, out); }
 static inline int dir_create(const char *path)
 { return (int)syscall1(SYS_DIR_CREATE, path); }
+/* A folder that is 0700 from the first moment (FILE_PRIVATE, K1459): no
+ * one else can list it before its owner widens it. A volume that keeps
+ * no modes (FAT, exFAT) makes it as dir_create does. */
+static inline int dir_create_private(const char *path)
+{ return (int)syscall2(SYS_DIR_CREATE, path, FILE_PRIVATE); }
 static inline int file_delete(const char *path)
 { return (int)syscall1(SYS_FILE_DELETE, path); }
 static inline int dir_delete(const char *path)
@@ -317,6 +322,8 @@ static inline int file_details_beneath(int base, const char *path, bool follow,
 { return KV_BENEATH(FILE_BENEATH_DETAILS, base, path, (uintptr_t)out, follow ? 1 : 0); }
 static inline int dir_create_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, 0, 0); }
+static inline int dir_create_beneath_private(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, FILE_PRIVATE, 0); }
 static inline int file_delete_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, 0); }
 static inline int dir_delete_beneath(int base, const char *path)
@@ -328,6 +335,11 @@ static inline int file_rename_beneath(int base, const char *from, const char *to
 static inline int file_delete_beneath_known(int base, const char *path,
                                             const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, (uintptr_t)expect); }
+/* K1453: remove `path` only while it is still a link whose target is
+ * expect->size bytes long (-ESTALE for anything else, or gone). */
+static inline int file_delete_beneath_link(int base, const char *path,
+                                           const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, FILE_UNLINK_LINK, (uintptr_t)expect); }
 static inline int file_rename_beneath_known(int base, const char *from, const char *to,
                                             const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, (uintptr_t)expect); }

@@ -244,6 +244,12 @@ static int kv_mkdir(void *ctx, int base, const char *rel)
     return dir_create_beneath(base, rel);
 }
 
+static int kv_mkdir_private(void *ctx, int base, const char *rel)
+{
+    (void)ctx;
+    return dir_create_beneath_private(base, rel);
+}
+
 static int kv_rename(void *ctx, int base, const char *from, const char *to)
 {
     (void)ctx;
@@ -275,6 +281,12 @@ static int kv_unlink_known(void *ctx, int base, const char *rel, const struct te
 {
     (void)ctx;
     struct file_replace_expect x = expect_of(expect);
+    /* A link expected (K1453): removed only while it is still a link. */
+    if (expect->kind == TJ_LINK) {
+        x.modified = 0;
+        x.modified_ns = 0;
+        return file_delete_beneath_link(base, rel, &x);
+    }
     return file_delete_beneath_known(base, rel, &x);
 }
 
@@ -876,6 +888,7 @@ int te_kovalen_init(struct te_kovalen *k, const char *journal_path, const char *
         .create = kv_create, .open_dir = kv_open_dir, .read_dir = kv_read_dir,
         .read = kv_read, .write = kv_write, .sync = kv_sync, .fstat = kv_fstat,
         .set_mtime = kv_set_mtime, .close = kv_close, .mkdir = kv_mkdir,
+        .mkdir_private = kv_mkdir_private,
         .rename = kv_rename, .replace = kv_replace, .unlink = kv_unlink, .rmdir = kv_rmdir,
         .unlink_known = kv_unlink_known, .rename_known = kv_rename_known,
         .symlink = kv_symlink, .readlink = kv_readlink, .chmod = kv_chmod,

@@ -433,10 +433,16 @@ static int64_t path_call(uint64_t user_pointer, int (*fn)(const char *path))
     return err < 0 ? err : fn(path);
 }
 
+/* SYS_DIR_CREATE (path, flags): flags 0 or FILE_PRIVATE (K1459: made
+ * 0700 from the first moment). Every caller passed 0 there before. */
 FILE_SYSCALL(sys_dir_create)
 {
-    UNUSED3(a2, a3, a4); (void)a5;
-    return path_call(a1, vfs_mkdir);
+    UNUSED3(a3, a4, a5);
+    if (a2 & ~(uint64_t)FILE_PRIVATE)
+        return -EINVAL;
+    char path[FILE_PATH_MAX];
+    int err = user_path(a1, path);
+    return err < 0 ? err : vfs_mkdir_flags(path, (unsigned)a2);
 }
 
 FILE_SYSCALL(sys_file_delete)
@@ -492,7 +498,8 @@ FILE_SYSCALL(sys_file_beneath)
                    op == FILE_BENEATH_RENAME || op == FILE_BENEATH_REPLACE ||
                    op == FILE_BENEATH_SYMLINK || op == FILE_BENEATH_READLINK ||
                    op == FILE_BENEATH_CHMOD || op == FILE_BENEATH_CHOWN ||
-                   op == FILE_BENEATH_RIGHTS;
+                   op == FILE_BENEATH_RIGHTS || op == FILE_BENEATH_MKDIR ||
+                   op == FILE_BENEATH_UNLINK;
     bool same_as = op == FILE_BENEATH_OPEN && (a4 & FILE_SAME_AS) != 0;
     bool takes_b = op == FILE_BENEATH_STAT || op == FILE_BENEATH_DETAILS ||
                    op == FILE_BENEATH_REPLACE || op == FILE_BENEATH_UNLINK ||
@@ -514,6 +521,8 @@ FILE_SYSCALL(sys_file_beneath)
         return -EINVAL;
     if ((op == FILE_BENEATH_SYMLINK && a4 == 0) || (op == FILE_BENEATH_READLINK && (a4 == 0 || a5 == 0)) ||
         (op == FILE_BENEATH_CHMOD && (a4 & ~(uint64_t)FILE_MODE_BITS)) ||
+        (op == FILE_BENEATH_MKDIR && (a4 & ~(uint64_t)FILE_PRIVATE)) ||
+        (op == FILE_BENEATH_UNLINK && a4 != 0 && (a4 != FILE_UNLINK_LINK || a5 == 0)) ||
         (op == FILE_BENEATH_CHOWN && (a4 > UINT32_MAX || a5 > UINT32_MAX)) ||
         (op == FILE_BENEATH_RIGHTS && a4 == 0))
         return -EINVAL;
@@ -596,10 +605,11 @@ FILE_SYSCALL(sys_file_beneath)
                 result = -EFAULT;
             break;
         }
-        case FILE_BENEATH_MKDIR:   result = vfs_mkdir_beneath(base, path); break;
+        case FILE_BENEATH_MKDIR:   result = vfs_mkdir_beneath(base, path, (unsigned)a4); break;
         case FILE_BENEATH_UNLINK:
-            result = a5 != 0 ? vfs_unlink_beneath_known(base, path, &expect)
-                             : vfs_unlink_beneath(base, path);
+            result = a4 == FILE_UNLINK_LINK ? vfs_unlink_beneath_link(base, path, &expect)
+                     : a5 != 0              ? vfs_unlink_beneath_known(base, path, &expect)
+                                            : vfs_unlink_beneath(base, path);
             break;
         case FILE_BENEATH_RMDIR:   result = vfs_rmdir_beneath(base, path); break;
         case FILE_BENEATH_RENAME:

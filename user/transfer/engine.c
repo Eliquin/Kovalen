@@ -1516,8 +1516,12 @@ static int place(struct te_engine *e, uint32_t id, int base, const char *trel, c
             return replace_to_trash(e, id, base, trel, brel, drel, &now_there);
         if (now_there.kind == TJ_LINK) {
             /* A link is never replaced through (I5): removed, then the
-             * new file renamed into its place. */
-            err = fs->unlink(fs->ctx, e->dest_base, drel);
+             * new file renamed into its place (never replacing: a name
+             * taken in between is -EEXIST). Removed only while it is
+             * still the link looked at, judged with the removal (K1453;
+             * audit 16, r3 L2): a file someone who writes the folder
+             * swapped in after the look is never removed (-ESTALE). */
+            err = fs->unlink_known(fs->ctx, e->dest_base, drel, &now_there);
             return err < 0 ? err : fs->rename(fs->ctx, base, trel, brel);
         }
         return fs->replace(fs->ctx, base, trel, brel, &now_there);
@@ -2279,17 +2283,17 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
             return s;
     }
     if (it->kind == TJ_DIR) {
-        err = e->fs->mkdir(e->fs->ctx, e->dest_base, drel);
+        /* Private while it fills (audit 16, r3 L3): its contents' names
+         * are no one else's to list before the source folder's own mode
+         * is given to it, after them (settle_folder). 0700 from the create
+         * on, in the same call (K1459: a chmod after it left a moment at
+         * the default mode, in which a program could open the folder and
+         * list the names put in it later). */
+        err = e->fs->mkdir_private(e->fs->ctx, e->dest_base, drel);
         if (err == -EEXIST)
             return set_aside_conflict(e, id, drel);
         if (err < 0)
             return item_failed(e, id, err, true);
-        /* Private while it fills (audit 16, r3 L3): its contents' names
-         * are no one else's to list before the source folder's own mode
-         * is given to it, after them (settle_folder). Still empty here. A
-         * chmod that fails leaves the default: counted as a warning. */
-        if (e->dest_vol.modes && e->fs->chmod(e->fs->ctx, e->dest_base, drel, 0700) < 0)
-            e->warnings++;
         dest_ok(e);
         return journal_ok(e, tj_set_done(j, id, TJ_DONE_CREATED));
     }
