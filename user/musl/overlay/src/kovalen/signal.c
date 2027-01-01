@@ -143,9 +143,12 @@ static void fill_kinds(int sig, const struct signal_info *ki, struct kv_siginfo 
 		si->kill.uid = ki->sender_uid;
 		break;
 	case SIGNAL_FROM_FAULT:
-		/* Always SEGV_MAPERR: signal_info has no page-fault error code
-		 * to tell SEGV_ACCERR by (debt K1243). */
-		si->code = sig == SIGSEGV ? 1 /* SEGV_MAPERR */ : sig == SIGILL ? 2 /* ILL_ILLOPN */
+		/* SEGV_ACCERR when a mapping is there that refuses the access
+		 * (the kernel's SIGNAL_FAULT_PROTECTION, K1243), else
+		 * SEGV_MAPERR: nothing is mapped there. */
+		si->code = sig == SIGSEGV ? ((ki->fault_flags & SIGNAL_FAULT_PROTECTION)
+		                             ? 2 /* SEGV_ACCERR */ : 1 /* SEGV_MAPERR */)
+		         : sig == SIGILL ? 2 /* ILL_ILLOPN */
 		         : sig == SIGFPE ? 1 /* FPE_INTDIV */ : sig == SIGBUS ? 1 : L_SI_KERNEL;
 		si->fault.addr = (void *)ki->fault_address;
 		break;

@@ -1095,6 +1095,7 @@ static int helper(int argc, char **argv)
 
 static volatile int fault_skip;         /* bytes the handler moves rip on  */
 static volatile int fault_sig, fault_code, fault_vector;
+static volatile uint32_t fault_flags;
 static volatile uint64_t fault_address, fault_rip;
 
 static void fault_handler(int sig, struct signal_info *info, struct signal_context *context)
@@ -1103,6 +1104,7 @@ static void fault_handler(int sig, struct signal_info *info, struct signal_conte
     fault_code = info->code;
     fault_vector = info->status;
     fault_address = info->fault_address;
+    fault_flags = info->fault_flags;
     fault_rip = context->rip;
     if (sig != SIGTRAP)                 /* a trap: rip is already past it */
         context->rip += (uint64_t)fault_skip;
@@ -1126,6 +1128,41 @@ static void test_faults(void)
     CHECK(fault_vector == 14, "vector %d", fault_vector);
     CHECK(fault_address == 0x10, "address %lx", (unsigned long)fault_address);
     CHECK(rax == 42, "rax after the handler %lx", (unsigned long)rax);
+    /* K1243: nothing is mapped there - no SIGNAL_FAULT_PROTECTION - and it
+     * was a read of a page that isn't there. */
+    CHECK(fault_flags == 0, "NULL read's flags %x", (unsigned)fault_flags);
+
+    /* K1243: a write to a read-only page (present: it was read first) and
+     * a read of a MEMORY_NONE one: a mapping is there that refuses the
+     * access (SEGV_ACCERR); mov %rax, (%rdx) is 3 bytes (48 89 02). */
+    int map_err = 0;
+    volatile uint64_t *ro = memory_map_ex(NULL, 2 * 4096, MEMORY_READ | MEMORY_WRITE,
+                                          MEMORY_PRIVATE | MEMORY_ANONYMOUS, -1, 0, &map_err);
+    CHECK(ro != NULL, "map: %d", map_err);
+    if (ro != NULL) {
+        ro[0] = 1;
+        ro[512] = 2;
+        CHECK(memory_protect((void *)ro, 4096, MEMORY_READ) == 0, "protect read-only");
+        CHECK(memory_protect((void *)(ro + 512), 4096, MEMORY_NONE) == 0, "protect none");
+        CHECK(ro[0] == 1, "read-only page reads");
+        rax = 7;
+        fault_skip = 3;
+        fault_sig = 0;
+        __asm__ volatile (".byte 0x48, 0x89, 0x02" : "+a"(rax) : "d"(ro) : "memory");
+        CHECK(fault_sig == SIGSEGV && fault_address == (uint64_t)(uintptr_t)ro,
+              "read-only write: %d at %lx", fault_sig, (unsigned long)fault_address);
+        CHECK(fault_flags == (SIGNAL_FAULT_PROTECTION | SIGNAL_FAULT_WRITE |
+                              SIGNAL_FAULT_PRESENT),
+              "read-only write's flags %x", (unsigned)fault_flags);
+        rax = 0x10;
+        fault_sig = 0;
+        __asm__ volatile ("mov %%rdx, %%rax\n\t.byte 0x48, 0x8b, 0x00"
+                          : "+a"(rax) : "d"(ro + 512) : "memory");
+        CHECK(fault_sig == SIGSEGV && (fault_flags & SIGNAL_FAULT_PROTECTION) &&
+              !(fault_flags & SIGNAL_FAULT_WRITE),
+              "MEMORY_NONE read: %d flags %x", fault_sig, (unsigned)fault_flags);
+        memory_unmap_range((void *)ro, 2 * 4096);
+    }
 
     /* Divide by zero: div %rcx is 3 bytes (48 f7 f1). */
     rax = 1;

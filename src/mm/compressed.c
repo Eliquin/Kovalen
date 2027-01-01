@@ -155,6 +155,29 @@ static struct pool_desc *desc_at(uint64_t i)
     return page != NULL ? &page[i % DESC_PER_PAGE] : NULL;
 }
 
+/* The table pages that descriptor i lives in, made if they aren't yet:
+ * false if RAM ran out. pool_lock held (or the boot, alone). */
+static bool desc_pages_locked(uint64_t i)
+{
+    struct pool_desc ***slot_top = &top[i / (DIR_ENTRIES * DESC_PER_PAGE)];
+    if (*slot_top == NULL) {
+        phys_addr_t f = pmm_alloc_page_zeroed();
+        if (f == PHYS_NULL)
+            return false;
+        __atomic_add_fetch(&stat_meta, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(slot_top, (struct pool_desc **)phys_to_virt(f), __ATOMIC_RELEASE);
+    }
+    struct pool_desc **slot_dir = &(*slot_top)[(i / DESC_PER_PAGE) % DIR_ENTRIES];
+    if (*slot_dir == NULL) {
+        phys_addr_t f = pmm_alloc_page_zeroed();
+        if (f == PHYS_NULL)
+            return false;
+        __atomic_add_fetch(&stat_meta, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(slot_dir, (struct pool_desc *)phys_to_virt(f), __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
 /* A descriptor for a new pool page: a freed one, or the next, making its
  * pages as needed. 0 if none can be had (no RAM, or the table is full).
  * pool_lock held. */
@@ -166,26 +189,42 @@ static uint32_t desc_new_locked(void)
         return i;
     }
     uint64_t i = desc_next;
-    if (i >= DESC_MAX)
+    if (i >= DESC_MAX || !desc_pages_locked(i))
         return 0;
-    struct pool_desc ***slot_top = &top[i / (DIR_ENTRIES * DESC_PER_PAGE)];
-    if (*slot_top == NULL) {
-        phys_addr_t f = pmm_alloc_page_zeroed();
-        if (f == PHYS_NULL)
-            return 0;
-        __atomic_add_fetch(&stat_meta, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(slot_top, (struct pool_desc **)phys_to_virt(f), __ATOMIC_RELEASE);
-    }
-    struct pool_desc **slot_dir = &(*slot_top)[(i / DESC_PER_PAGE) % DIR_ENTRIES];
-    if (*slot_dir == NULL) {
-        phys_addr_t f = pmm_alloc_page_zeroed();
-        if (f == PHYS_NULL)
-            return 0;
-        __atomic_add_fetch(&stat_meta, 1, __ATOMIC_RELAXED);
-        __atomic_store_n(slot_dir, (struct pool_desc *)phys_to_virt(f), __ATOMIC_RELEASE);
-    }
     desc_next = (uint32_t)i + 1;
     return (uint32_t)i;
+}
+
+/*
+ * The pool's first table pages - the directory and the first page of
+ * descriptors (DESC_PER_PAGE pool pages' worth) - are made at boot (K1175).
+ * The pool is first used when RAM is short (mm/fault.c compresses before
+ * anything is ended), the very moment those two pages are hardest to get;
+ * and made at first use, they stayed as 8 KiB the first out-of-memory test
+ * of a run seemed to leak. Not made (no RAM at boot): logged, and made at
+ * first use as before.
+ */
+static bool boot_pages_made;
+
+void compressed_init(void)
+{
+    uint64_t flags = spin_lock_irqsave(&pool_lock);
+    if (!lists_ready) {
+        for (unsigned i = 0; i <= MAX_SLOTS; i++)
+            list_init(&partial[i]);
+        lists_ready = true;
+    }
+    bool made = desc_pages_locked(1);
+    spin_unlock_irqrestore(&pool_lock, flags);
+    __atomic_store_n(&boot_pages_made, made, __ATOMIC_RELEASE);
+    if (!made)
+        klog_warn("Compressed memory: no RAM for the pool's first table pages at boot; "
+                  "they are made at its first use");
+}
+
+bool compressed_boot_pages_made_for_tests(void)
+{
+    return __atomic_load_n(&boot_pages_made, __ATOMIC_ACQUIRE);
 }
 
 static void desc_put_locked(uint32_t i)

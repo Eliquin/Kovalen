@@ -60,7 +60,7 @@ lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
 and every structure's size, alignment, field offsets and field types (a
 hash of the type as the compiler spells it, so a same-size change of
-type is caught). The compiler reads them (`tools/app_interface.py`, via
+type is caught; members of an anonymous union or structure too, K1243). The compiler reads them (`tools/app_interface.py`, via
 clang), not a text search, so a value without an explicit `= n` is
 caught too. Every kernel build checks the headers against every lock.
 Adding an entry is fine, since apps built earlier never use it; the

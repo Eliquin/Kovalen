@@ -194,7 +194,7 @@ hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
 	struct process_spawned out;
 	long pid = KV3(SYS_PROCESS, PROCESS_SPAWN, &request, &out);
 	if (pid < 0)
-		return pid == -KV_EUNTRUSTED ? -KE_ACCES : pid;
+		return __kv_err(pid);   /* ESHUTTINGDOWN as it is (K1281) */
 	KV1(SYS_HANDLE_CLOSE, out.handle);   /* SYS_WAIT collects it by pid */
 	return pid;
 }

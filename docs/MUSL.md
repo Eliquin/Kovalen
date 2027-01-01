@@ -569,9 +569,12 @@ KTESTs: `musl_signals_handlers_waits_and_timers_work`,
 calls translated in place, everything else to the out-of-line
 `__kv_dispatch`. Kovalen's error returns are `-errno` with Linux's values
 except `EUNTRUSTED` (140), which becomes `EACCES`, `ENOTREADY` (141,
-the random generator not ready yet), which becomes `EAGAIN`, and
-`ESHUTTINGDOWN` (142, the computer is shutting down), which becomes
-`EBUSY`; the console calls'
+the random generator not ready yet), which becomes `EAGAIN`.
+`ESHUTTINGDOWN` (142, the computer is shutting down) goes through as it
+is: Kovalen's musl names it in `<errno.h>` and `strerror` says "The
+computer is shutting down" (user/musl/patches/0012, K1281), so C, Rust
+(`raw_os_error() == Some(142)`) and C# programs can tell it from an
+ordinary busy resource; the console calls'
 `-1` becomes `EBADF` where Linux would say so.
 
 Cancellation points: musl's `__syscall_cp_asm` (`syscall_cp.c`) keeps the
@@ -652,6 +655,13 @@ and `process/posix_spawn{,p}.c`.
     kernel. Each is queued with its own value, as everything is (K98);
     beyond the queue's caps it merges and its value is lost - Linux
     would fail with `EAGAIN` instead.
+  * A fault's `siginfo_t` (K1243): `si_addr` is the address (the
+    instruction for faults other than page faults), and a `SIGSEGV`'s
+    `si_code` is `SEGV_ACCERR` when a mapping covers the address but its
+    protection refuses the access (a write to a read-only page, any touch
+    of a `PROT_NONE` one: the kernel's `SIGNAL_FAULT_PROTECTION` in
+    `fault_flags`), `SEGV_MAPERR` when nothing is mapped there - as on
+    Linux, so garbage collectors and JITs that use protection can tell.
   * `kill(0, sig)` (and `kill(-getpid(), sig)`) is `SIGNAL_SEND_TREE`:
     there are no process groups for programs (K240), so "the caller's
     group" is the caller and every program it started, directly or not,
@@ -1035,7 +1045,7 @@ checked by `abiprobe` (src/proc/abi_probe_test.c) on every test run.
 | Mapping a shared memory handle without the right for it: `-EPERM` | Linux-like: mmap says `EACCES` | proc/syscall.c `sys_shm_map` | not reached by musl's mmap |
 | A program a place may not run: `-EUNTRUSTED` (140) | Kovalen's own | security/ (execution control) | `EACCES` (section 5.1) |
 | Not yet: the random generator isn't ready (a new password's salt, K470): `-ENOTREADY` (141) | Kovalen's own | user/programs/accountk (through SYS_LOGIN, SYS_ACCOUNT) | `EAGAIN` |
-| The computer is shutting down: a spawn, kernel disk work or a disk job refused (K1106): `-ESHUTTINGDOWN` (142) | Kovalen's own | proc/process.c, shell/power.c, fs/diskman.c | `EBUSY` |
+| The computer is shutting down: a spawn, kernel disk work or a disk job refused (K1106): `-ESHUTTINGDOWN` (142) | Kovalen's own | proc/process.c, shell/power.c, fs/diskman.c | `ESHUTTINGDOWN` (142) as it is: musl's `<errno.h>` names it and `strerror` says "The computer is shutting down" (patch 0012, K1281) |
 | `SYS_KILL` of a process that is not the caller's child: `-ESRCH` (the others are ended through `SYS_PROCESS_END` or signals) | Kovalen's own | proc/syscall.c `sys_kill` | `kill` goes to `SIGNAL_SEND` |
 | Deleting a folder with `SYS_FILE_DELETE`: `-EISDIR`; a folder that isn't empty: `-ENOTEMPTY` | Linux's (unlink, rmdir) | fs/vfs.c | passes it |
 | Renaming a folder into itself: `-EINVAL`; across volumes: `-EXDEV` | Linux's | fs/vfs.c | passes it |

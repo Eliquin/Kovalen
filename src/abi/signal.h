@@ -351,7 +351,9 @@ _Static_assert(sizeof(struct signal_action) == 32, "struct signal_action is ABI"
 #define SIGNAL_FROM_FAULT   3       /* the program's own instruction faulted:
                                      * status = the CPU exception number,
                                      * fault_address = the address (page
-                                     * faults; else the instruction)          */
+                                     * faults; else the instruction),
+                                     * fault_flags = SIGNAL_FAULT_* (page
+                                     * faults; else 0)                        */
 #define SIGNAL_FROM_QUEUE   4       /* SIGNAL_SEND_VALUE or _THREAD_VALUE
                                      * (sender_pid, sender_uid, value)        */
 
@@ -359,7 +361,10 @@ struct signal_info {
     int32_t  signal;
     int32_t  code;          /* SIGNAL_FROM_*                                  */
     int64_t  sender_pid;    /* 0: the kernel                                  */
-    uint32_t sender_uid;
+    union {
+        uint32_t sender_uid;
+        uint32_t fault_flags;   /* SIGNAL_FROM_FAULT: SIGNAL_FAULT_* (K1243)  */
+    };
     int32_t  status;        /* SIGCHLD: the child's exit code; a fault: the
                              * exception number (abi: 0 #DE, 6 #UD, 13 #GP,
                              * 14 #PF...)                                     */
@@ -370,6 +375,18 @@ struct signal_info {
     };
 };
 _Static_assert(sizeof(struct signal_info) == 32, "struct signal_info is ABI");
+
+/* A page fault's fault_flags (K1243; 0 for other faults): the CPU's own
+ * error-code bits for what was tried, and whether a mapping is there that
+ * refuses it. With SIGNAL_FAULT_PROTECTION a mapping covers the address
+ * and its protection doesn't allow the access (a write to a read-only
+ * page, any touch of a MEMORY_NONE one: POSIX's SEGV_ACCERR - what a
+ * garbage collector's write barrier or a JIT tells apart); without it,
+ * nothing is mapped there (SEGV_MAPERR). */
+#define SIGNAL_FAULT_PRESENT    0x01u   /* the page was there (the CPU's P)   */
+#define SIGNAL_FAULT_WRITE      0x02u   /* a write                            */
+#define SIGNAL_FAULT_FETCH      0x10u   /* an instruction fetch               */
+#define SIGNAL_FAULT_PROTECTION 0x10000u /* mapped, but not for this access   */
 
 /* The program's state when the signal came: put back by SIGNAL_RETURN. */
 #define SIGNAL_FRAME_MAGIC  0x4b564c4e5349474eull      /* "KVLNSIGN" */
