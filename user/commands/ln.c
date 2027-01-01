@@ -15,6 +15,7 @@
 
 static struct command c = {
     .name = "ln",
+    .group = HELP_GROUP_FILES,
     .usage = "ln [-s] TARGET NAME",
     .about = "ln TARGET NAME makes a second name for a file (a hard link).\n"
              "  -s   a symbolic link instead: NAME points to TARGET",

@@ -636,6 +636,17 @@ $(foreach program,$(FOLDER_PROGRAMS),$(eval $(call folder_program,$(program))))
 # must run (and report) on processors without AVX too.
 build/user/programs/avxtest/avx.o: USER_CFLAGS += -mavx2
 
+# kosh's index of the commands and their groups (K1786): made from each
+# command's own `.group` line (tools/command_index.sh refuses a command
+# without one), so `help` and Tab completion read a table, not /bin.
+COMMAND_INDEX := build/user/gen/command_index.h
+$(COMMAND_INDEX): $(wildcard user/commands/*.c) tools/command_index.sh \
+                  user/include/help_group.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@tools/command_index.sh $@ $(sort $(wildcard user/commands/*.c))
+build/user/programs/kosh/builtins.o: $(COMMAND_INDEX)
+build/user/programs/kosh/builtins.o: USER_CFLAGS += -Ibuild/user/gen
+
 # Music's self-test embeds sound files with .incbin (testdata.c): rebuild
 # it when one of them changes.
 build/user/programs/music/testdata.o: $(wildcard user/programs/music/testdata/*)
@@ -1125,6 +1136,8 @@ include tools/fuzz/kosh/fuzz.mk
 # ... and of the Task Manager's JSON string writer (TK7); adds
 # fuzz-taskmgr-quick to `make test`.
 include tools/fuzz/taskmgr/fuzz.mk
+# find's name patterns and command line (K1787): fuzz-find-quick in `make test`.
+include tools/fuzz/find/fuzz.mk
 # ... and of the Recorder's WAV reader; adds fuzz-wav-quick to `make test`.
 include tools/fuzz/wav/fuzz.mk
 # ... and of Notepad's text encodings (K559); adds fuzz-notepad-quick.
@@ -1206,6 +1219,24 @@ build/host/kosh_test: tests/host/kosh_test.c user/programs/kosh/parse.c \
 kosh-host-test: build/host/kosh_test
 	@printf '==> host check: '; build/host/kosh_test
 host-tests: kosh-host-test
+
+# find's name patterns and command line (user/lib/find_rules.c, K1787)
+# and help's group words (user/include/help_group.h, K1786), with the
+# sanitizers; and help's index of the commands (tools/command_index.sh):
+# every command in exactly one known group, the script's refusals.
+build/host/find_test: tests/host/find_test.c user/lib/find_rules.c user/include/find_rules.h \
+                      user/include/help_group.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -iquote user/include -Wall -Wextra -Werror $(HOST_SANITIZE) \
+	    tests/host/find_test.c user/lib/find_rules.c -o $@
+.PHONY: find-host-test command-index-host-test
+find-host-test: build/host/find_test
+	@printf '==> host check: '; build/host/find_test
+host-tests: find-host-test
+command-index-host-test:
+	@printf '==> host check: '; tests/host/command-index-test.sh build/host/command-index
+host-tests: command-index-host-test
 
 # The fuzz drivers themselves (K37): a crash that needs the inputs before
 # it, replayed from the seed and run number the crash message gives, and

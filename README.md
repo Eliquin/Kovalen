@@ -603,19 +603,25 @@ laptop.
   decides and why; `firewall report` gives the whole record as lines a
   script or an agent can read (SYS_NET's NET_FW_REPORT, versioned).
   Every change, profile change and refusal is in the security log
-- A little shell: `help`, `clear`, `echo` (also `> file`), `info`, `mem`,
-  `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
-  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv` (both save safely: the destination is replaced whole or not at all), `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm` (`rm -r` judges the real path, links resolved, refuses `/` and a tree holding a mounted volume or a bind's source, and never steps onto another volume while it deletes), `mkdir`, `rmdir`, `df`,
+- A little shell: `help`, `status` (memory, processors, disk space,
+  uptime and your programs with their PIDs, printed once), `clear`, `echo`
+  (also `> file`), `info`, `mem`, `uptime`, `date`, `ps`, `programs`, `run`, `jobs`, `kill`, `sleep`,
+  `desktop`, `pwd`, `cd`, `ls`, `cat`, `touch`, `cp`, `mv` (both save safely: the destination is replaced whole or not at all), `transfer` (copies, moves and deletes through transferk, the Transfers queue), `rm` (`rm -r` judges the real path, links resolved, refuses `/` and a tree holding a mounted volume or a bind's source, and never steps onto another volume while it deletes), `mkdir`, `rmdir`, `find` (`-name '*.txt'`, `-type f|d|l`, `-maxdepth`, `-mindepth`, `-newer`: never follows a link, stays on the volume of each path, at most 64 levels, an unreadable folder said and counted), `df`,
   `sync`, `disks`, `lspci`, `acpi`, `mount`, `umount`, `format`, `fsck`, `keymap`,
   `input`, `log`, `crash` (development kernels only), `reboot`, `shutdown`, `battery`; for accounts `whoami`, `id`,
   `su`, `exit`, `sudo`, `chmod`, `chown`, `ls -l`; `clip` for the
   clipboard; `ifconfig` (or `net`), `ping`, `nslookup` (or `host`), `nc`
   (or `netcat`), `fetch` (or `wget`), `netstat`, `httpd`, `wifi` and `firewall` for the network
-  - `help` lists them by category (console, files, programs, accounts,
-    system, disks, network, devices, power, debug) with a header and a
-    blank line between groups; `help network` shows one category, `help
-    ls` one command. Commands only root may run are marked `[root]` for
-    root and not listed at all for other accounts (nor offered by Tab)
+  - kosh's `help` lists the /bin commands by group (system, processes,
+    files, storage, users, security, hardware, power, apps, other);
+    `help files` shows one group, `help ls` one command's usage (its
+    `--help`), `help --all` every program in /bin and the installed apps.
+    Each command names its group in its own definition; the build makes
+    kosh's index from those lines (tools/command_index.sh), so `help` and
+    Tab after `help` read no file for it (K1786). The network and service
+    tools are programs of their own without a group yet (K1788). The
+    rescue console's own `help` (the kernel shell) still lists its
+    commands by category, marking root's `[root]`
   - `eject` makes a USB drive safe to remove. The person logged in may
     `mount`, `umount` and `eject` their USB drives (root: any disk, and
     a directory of its choice), the same rule the kernel applies to the

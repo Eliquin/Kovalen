@@ -6,6 +6,7 @@
 
 static struct command c = {
     .name = "whoami",
+    .group = HELP_GROUP_USERS,
     .usage = "whoami",
     .about = "Prints the name of the account you act as.",
     .options = COMMAND_JSON,

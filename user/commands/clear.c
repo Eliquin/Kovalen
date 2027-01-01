@@ -7,6 +7,7 @@
 
 static struct command c = {
     .name = "clear",
+    .group = HELP_GROUP_OTHER,
     .usage = "clear",
     .about = "Clears the screen (or the terminal window).",
 };

@@ -46,6 +46,7 @@
 
 static struct command c = {
     .name = "panel",
+    .group = HELP_GROUP_APPS,
     .usage = "panel",
     .about = "Shows how your panel is set up: its position, size, lock, auto-hide,\n"
              "the gap to its menus, and where each item is. Read only: change it in\n"

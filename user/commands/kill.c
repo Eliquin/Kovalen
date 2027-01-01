@@ -17,6 +17,7 @@
 
 static struct command c = {
     .name = "kill",
+    .group = HELP_GROUP_PROCESSES,
     .usage = "kill [-9] PID|NAME...",
     .about = "Asks programs to stop: they may save their work first, and are ended\n"
              "5 seconds later if they haven't. 'ps' shows them.\n"

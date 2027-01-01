@@ -6,6 +6,7 @@
 
 static struct command c = {
     .name = "uptime",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "uptime",
     .about = "Prints how long the computer has been running.",
     .options = COMMAND_JSON,
@@ -34,15 +35,13 @@ int main(int argc, char **argv)
         return selftest();
     if (argc > 1)
         return command_usage(&c, "uptime takes no arguments");
-    uint64_t ms = uptime_ms(), s = ms / 1000;
-    if (c.json)
+    uint64_t ms = uptime_ms();
+    if (c.json) {
         json_uint(&c, "milliseconds", ms);
-    else if (s >= 86400)
-        command_print(&c, "Up for %lud %luh %02lum %02lus\n", (unsigned long)(s / 86400),
-                      (unsigned long)(s / 3600 % 24), (unsigned long)(s / 60 % 60),
-                      (unsigned long)(s % 60));
-    else
-        command_print(&c, "Up for %luh %02lum %02lus\n", (unsigned long)(s / 3600),
-                      (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
+    } else {
+        char span[48];
+        command_duration_text(ms, span, sizeof span);      /* shared with status */
+        command_print(&c, "Up for %s\n", span);
+    }
     return command_end(&c);
 }

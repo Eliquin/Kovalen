@@ -21,6 +21,7 @@
 
 static struct command c = {
     .name = "fsck",
+    .group = HELP_GROUP_STORAGE,
     .usage = "fsck DIRECTORY|DEVICE [repair]",
     .about = "Checks the volume at DIRECTORY (or on DEVICE, like usb0p1) for damage; with\n"
              "'repair', fixes what can be fixed (root). FAT32 and exFAT are repaired, ext4\n"

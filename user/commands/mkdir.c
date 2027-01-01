@@ -10,6 +10,7 @@
 
 static struct command c = {
     .name = "mkdir",
+    .group = HELP_GROUP_FILES,
     .usage = "mkdir [-p] FOLDER...",
     .about = "Makes each FOLDER.\n"
              "  -p   make the folders on the way too; one that is there already is fine",

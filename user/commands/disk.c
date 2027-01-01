@@ -53,6 +53,7 @@
 
 static struct command c = {
     .name = "disk",
+    .group = HELP_GROUP_STORAGE,
     .usage = "disk list | show DISK | jobs | cancel [JOB] | new-table DISK gpt|mbr | "
              "create DISK SIZE|all [fat32|raw] [LABEL] | delete PART | format PART [fat32|exfat|ext4] [LABEL] | "
              "merge PART NEXT | resize PART SIZE | grow PART | label|name|type PART TEXT | "

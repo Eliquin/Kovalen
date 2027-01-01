@@ -24,6 +24,7 @@
 
 static struct command c = {
     .name = "ls",
+    .group = HELP_GROUP_FILES,
     .usage = "ls [-l] [PATH...]",
     .about = "Lists a folder (the working folder when none is given), folders first.\n"
              "  -l   the permissions, owner and group too",

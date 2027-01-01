@@ -12,6 +12,7 @@
 
 static struct command c = {
     .name = "umount",
+    .group = HELP_GROUP_STORAGE,
     .usage = "umount DIRECTORY|DEVICE",
     .about = "Unmounts the volume at DIRECTORY, or DEVICE's ('df' shows what is mounted).",
     .options = 0,

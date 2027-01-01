@@ -15,6 +15,7 @@
 
 static struct command c = {
     .name = "reboot",
+    .group = HELP_GROUP_POWER,
     .usage = "reboot",
     .about = "Saves everything and restarts the computer (root, or the person at it).",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

@@ -8,6 +8,7 @@
 
 static struct command c = {
     .name = "id",
+    .group = HELP_GROUP_USERS,
     .usage = "id [ACCOUNT]",
     .about = "Prints the numbers of your account (or ACCOUNT) and its group.",
     .options = COMMAND_JSON,

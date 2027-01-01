@@ -42,6 +42,7 @@
 
 static struct command c = {
     .name = "power",
+    .group = HELP_GROUP_POWER,
     .usage = "power [saver|balanced|performance | battery-saver on|off | state | "
              "report [SECONDS] [FILE]]",
     .about = "Prints the processor's power management, or sets the profile.",

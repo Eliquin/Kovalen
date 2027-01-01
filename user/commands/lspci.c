@@ -7,6 +7,7 @@
 
 static struct command c = {
     .name = "lspci",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "lspci",
     .about = "Lists every PCI device: address, vendor and device ids, kind, maker, "
              "interrupt and driver.",

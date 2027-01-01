@@ -18,6 +18,7 @@
 
 static struct command c = {
     .name = "cpus",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "cpus [tlb | locks]",
     .about = "Lists the processors and how busy each one is (measured over half a\n"
              "second) and has been since it started. Root: 'tlb' the TLB invalidations,\n"

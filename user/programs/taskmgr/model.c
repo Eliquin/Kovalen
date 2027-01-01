@@ -64,46 +64,6 @@ uint64_t ring_max(const struct ring *r)
 
 /* ------------------------------------------------------ CPU counters -- */
 
-uint64_t cpu_max_ticks(uint64_t elapsed_ms, uint32_t per_second)
-{
-    if (per_second == 0)
-        per_second = 1000;              /* a nonsense rate: assume the usual */
-    /* Twice what the clock allows, plus a second's worth: a sample that
-     * came late, or a timer a little fast, must not look like a reset.
-     * Only a truly impossible jump (a counter restarted) exceeds this. */
-    return elapsed_ms * per_second / 1000 * 2 + per_second;
-}
-
-enum cpu_delta_result cpu_delta(uint64_t old_total, uint64_t old_idle, uint64_t new_total,
-                                uint64_t new_idle, uint64_t max_ticks, struct cpu_delta *out)
-{
-    /* Unsigned subtraction is modulo 2^64: if a counter wrapped from near
-     * UINT64_MAX to a small number, new - old is still the right number
-     * of ticks. A counter that went BACKWARDS (restarted) shows up as an
-     * enormous difference instead, which max_ticks catches. */
-    uint64_t total = new_total - old_total;
-    uint64_t idle = new_idle - old_idle;
-    if (total == 0)
-        return CPU_DELTA_STALE;
-    if (total > max_ticks || idle > max_ticks)
-        return CPU_DELTA_RESET;
-    if (idle > total)
-        idle = total;                   /* can't be idle more than all the time */
-    out->total = total;
-    out->idle = idle;
-    return CPU_DELTA_OK;
-}
-
-uint32_t cpu_busy_permille(const struct cpu_delta *d)
-{
-    if (d->total == 0)
-        return 0;
-    uint64_t idle = d->idle > d->total ? d->total : d->idle;
-    /* Rounded to the nearest tenth of a percent. The operands are at most
-     * max_ticks (a few thousand), so * 1000 can't overflow. */
-    return (uint32_t)(((d->total - idle) * PERMILLE_MAX + d->total / 2) / d->total);
-}
-
 uint32_t process_cpu_permille(uint64_t cpu_ms_delta, uint64_t elapsed_ms, uint32_t cpus)
 {
     if (elapsed_ms == 0 || cpus == 0)

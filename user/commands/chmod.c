@@ -12,6 +12,7 @@
 
 static struct command c = {
     .name = "chmod",
+    .group = HELP_GROUP_FILES,
     .usage = "chmod MODE PATH...",
     .about = "Changes who may read, write and run files and folders.\n"
              "MODE is octal (644, 755, 1777) or symbolic (u+x, go-w, a=r, +t; joined by ',').\n"

@@ -27,6 +27,7 @@
 
 static struct command c = {
     .name = "audio",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "audio [report | mute on|off | apps | forget SUBJECT | deny SUBJECT | stop PID]",
     .about = "The microphone: its state, the hardware report, the mute switch and the\n"
              "programs allowed to record.",

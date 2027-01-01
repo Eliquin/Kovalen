@@ -13,6 +13,7 @@
 
 static struct command c = {
     .name = "resume",
+    .group = HELP_GROUP_PROCESSES,
     .usage = "resume PID|NAME...",
     .about = "Lets suspended programs run again.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

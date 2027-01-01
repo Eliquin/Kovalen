@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "su",
+    .group = HELP_GROUP_USERS,
     .usage = "su [NAME]",
     .about = "Starts a shell (kosh) as NAME - root when no name is given - after NAME's "
              "password. 'exit' ends it and comes back here.",

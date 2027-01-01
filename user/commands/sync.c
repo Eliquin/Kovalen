@@ -11,6 +11,7 @@
 
 static struct command c = {
     .name = "sync",
+    .group = HELP_GROUP_STORAGE,
     .usage = "sync [PATH...]",
     .about = "Writes everything still cached to the disks (all of them, or the ones the "
              "paths are on).",

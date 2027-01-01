@@ -26,6 +26,7 @@
 #include "security.h"         /* the installed apps (K655) */
 #include "parse.h"
 #include "lib/safe_name.h"       /* K1445: names shown as text */
+#include "help_group.h"          /* help by group (K1786) */
 
 #define KOSH_VARS_MAX      256          /* = SPAWN_MAX_ENV                    */
 #define KOSH_VARS_BYTES    16384        /* = SPAWN_MAX_ENV_BYTES              */
@@ -98,6 +99,15 @@ bool builtin_run(const char *const *argv, size_t argc, int *code);
 bool builtin_exists(const char *name);
 /* The built-ins' names, for completion and `help`. */
 extern const char *const builtin_names[];
+/* The /bin commands and their groups (K1786): the build's index of each
+ * command's own `.group` line (tools/command_index.sh), sorted by name. */
+struct command_index_entry {
+    const char     *name;
+    enum help_group group;
+};
+const struct command_index_entry *command_index_list(size_t *count);
+/* The command called `name`, or NULL (a binary search). */
+const struct command_index_entry *command_index_find(const char *name);
 
 /* main.c */
 /* An error message from kosh itself: to handle 2 if it is redirected,

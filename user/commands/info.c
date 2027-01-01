@@ -11,6 +11,7 @@
 
 static struct command c = {
     .name = "info",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "info",
     .about = "Shows what this Kovalen is and the computer it runs on.",
     .options = COMMAND_JSON,

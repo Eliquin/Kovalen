@@ -13,6 +13,7 @@
 
 static struct command c = {
     .name = "profile",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "profile [SECONDS]",
     .about = "Samples where the processors spend their time for SECONDS (1 to 60, 5 if not "
              "said) and shows the top kernel functions and programs.",

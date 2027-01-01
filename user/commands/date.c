@@ -17,6 +17,7 @@
 
 static struct command c = {
     .name = "date",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "date\n       date set YYYY-MM-DD HH:MM[:SS]",
     .about = "Prints the date, the time and the time zone.\n"
              "'date set' sets the clock (root only), e.g. 'date set 2026-12-08 14:30'.",

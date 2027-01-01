@@ -74,6 +74,7 @@
 #include "startup.h"
 #include "security.h"
 #include "kui/kui.h"
+#include "cpu_use.h"
 #include "json_string.h"
 
 /* ------------------------------------------------------------- model.c -- */
@@ -102,30 +103,9 @@ uint64_t ring_latest(const struct ring *r);
 /* The largest valid value (0 when empty): what a graph scales to. */
 uint64_t ring_max(const struct ring *r);
 
-/*
- * The difference between two samples of a processor's counters. Counters
- * are unsigned and only grow, so new - old is right even across a
- * wrap-around (modular arithmetic). What can go wrong:
- *   CPU_DELTA_STALE   no tick at all in between (the counter didn't move:
- *                     a stalled timer, or two samples too close together)
- *   CPU_DELTA_RESET   more ticks than could possibly have happened
- *                     (`max_ticks`): the counter started again - a new
- *                     baseline, not a measurement
- * Only CPU_DELTA_OK fills in a usable delta. Idle is clamped to total, so
- * a damaged sample can never give a negative busy time.
- */
-enum cpu_delta_result { CPU_DELTA_OK, CPU_DELTA_STALE, CPU_DELTA_RESET };
-struct cpu_delta {
-    uint64_t total;
-    uint64_t idle;
-};
-enum cpu_delta_result cpu_delta(uint64_t old_total, uint64_t old_idle, uint64_t new_total,
-                                uint64_t new_idle, uint64_t max_ticks, struct cpu_delta *out);
-/* How busy, 0..1000 (tenths of a percent), from a delta. */
-uint32_t cpu_busy_permille(const struct cpu_delta *d);
-/* The most ticks a processor can count in `elapsed_ms` at `per_second`
- * ticks a second, with generous slack (late samples, fast timers). */
-uint64_t cpu_max_ticks(uint64_t elapsed_ms, uint32_t per_second);
+/* The difference between two samples of a processor's counters, and how
+ * busy it was: cpu_delta, cpu_busy_permille, cpu_max_ticks - shared with
+ * the `status` command (user/include/cpu_use.h, K1785). */
 
 /*
  * A program's share of the WHOLE machine over the last interval, in

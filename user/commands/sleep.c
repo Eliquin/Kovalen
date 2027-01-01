@@ -10,6 +10,7 @@
 
 static struct command c = {
     .name = "sleep",
+    .group = HELP_GROUP_OTHER,
     .usage = "sleep SECONDS",
     .about = "Waits SECONDS (a whole number or a decimal such as 0.5; at most 86400).",
 };

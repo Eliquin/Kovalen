@@ -23,6 +23,7 @@
 
 static struct command c = {
     .name = "acpi",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "acpi [tree [PATH] | devices | eval PATH | events | backlight]",
     .about = "Shows what the firmware's AML interpreter knows: its state, the namespace,\n"
              "the devices, one read-only method, the recent notifications, or the\n"

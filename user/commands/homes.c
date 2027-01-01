@@ -31,6 +31,7 @@
 
 static struct command c = {
     .name = "homes",
+    .group = HELP_GROUP_STORAGE,
     .usage = "homes\n"
              "homes setup PARTITION\n"
              "homes recovery-key\n"

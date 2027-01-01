@@ -17,6 +17,7 @@
 
 static struct command c = {
     .name = "sensors",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "sensors",
     .about = "Prints every temperature: the firmware's sensors (ACPI) and the processor's, "
              "and what can be said of the fans. Read only.",

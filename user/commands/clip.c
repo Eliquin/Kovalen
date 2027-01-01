@@ -23,6 +23,7 @@
 
 static struct command c = {
     .name = "clip",
+    .group = HELP_GROUP_FILES,
     .usage = "clip [TEXT... | clear]   (clip < FILE puts a file on it, clip > FILE saves it)",
     .about = "Shows the clipboard, puts text on it, or empties it.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

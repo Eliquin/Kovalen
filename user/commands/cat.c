@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "cat",
+    .group = HELP_GROUP_FILES,
     .usage = "cat [FILE...]",
     .about = "Prints files, one after the other. With no FILE (or \"-\") it prints what\n"
              "comes in: cat < notes.txt, or another program's output through |.",

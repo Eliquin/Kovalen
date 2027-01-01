@@ -18,6 +18,7 @@
 
 static struct command c = {
     .name = "crashes",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "crashes [previous]",
     .about = "The lines of the kernel's log about programs, services or the kernel "
              "crashing, in this boot or the boot before.",

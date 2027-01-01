@@ -7,6 +7,7 @@
 
 static struct command c = {
     .name = "rmdir",
+    .group = HELP_GROUP_FILES,
     .usage = "rmdir FOLDER...",
     .about = "Removes each FOLDER, which must be empty ('rm -r' deletes a full one).",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

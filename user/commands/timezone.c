@@ -16,6 +16,7 @@
 
 static struct command c = {
     .name = "timezone",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "timezone\n       timezone set OFFSET [NAME]",
     .about = "Shows the time zone. 'timezone set' chooses one (root only): an offset from\n"
              "UTC in whole quarter hours and a name, e.g. 'timezone set +01:00 Berlin'.\n"

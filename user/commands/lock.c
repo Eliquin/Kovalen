@@ -12,6 +12,7 @@
 
 static struct command c = {
     .name = "lock",
+    .group = HELP_GROUP_SECURITY,
     .usage = "lock",
     .about = "Locks the screen; the password of the person logged in unlocks it.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

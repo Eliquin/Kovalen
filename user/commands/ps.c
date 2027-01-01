@@ -17,6 +17,7 @@
 
 static struct command c = {
     .name = "ps",
+    .group = HELP_GROUP_PROCESSES,
     .usage = "ps [-k]",
     .about = "Lists the running programs.\n"
              "  -k   the kernel's own threads too",

@@ -17,6 +17,7 @@
 
 static struct command c = {
     .name = "mv",
+    .group = HELP_GROUP_FILES,
     .usage = "mv FROM TO\n       mv FROM... FOLDER",
     .about = "Moves or renames. To another volume, files and folders are copied and the\n"
              "originals deleted once the copy is whole.",

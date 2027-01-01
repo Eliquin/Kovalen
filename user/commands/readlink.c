@@ -7,6 +7,7 @@
 
 static struct command c = {
     .name = "readlink",
+    .group = HELP_GROUP_FILES,
     .usage = "readlink PATH...",
     .about = "Prints what each symbolic link points to.",
     .options = COMMAND_JSON,

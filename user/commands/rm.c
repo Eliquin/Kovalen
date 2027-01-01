@@ -24,6 +24,7 @@
 
 static struct command c = {
     .name = "rm",
+    .group = HELP_GROUP_FILES,
     .usage = "rm [-r] [-f] PATH...",
     .about = "Deletes files. There is no undo: deleted files don't go to the Trash.\n"
              "  -r   folders too, with everything in them (links go themselves,\n"

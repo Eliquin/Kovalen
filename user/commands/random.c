@@ -9,6 +9,7 @@
 
 static struct command c = {
     .name = "random",
+    .group = HELP_GROUP_SECURITY,
     .usage = "random",
     .about = "Shows whether the random generator is ready (keys and secure connections\n"
              "wait for it), where its randomness came from, and each source's health.",

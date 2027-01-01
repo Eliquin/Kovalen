@@ -15,6 +15,7 @@
 
 static struct command c = {
     .name = "cp",
+    .group = HELP_GROUP_FILES,
     .usage = "cp [-r] FROM TO\n       cp [-r] FROM... FOLDER",
     .about = "Copies files. A file that is there already is replaced, safely: until the\n"
              "copy is whole, the old one stays.\n"

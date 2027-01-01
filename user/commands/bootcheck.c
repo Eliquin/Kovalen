@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "bootcheck",
+    .group = HELP_GROUP_SECURITY,
     .usage = "bootcheck",
     .about = "Shows how the boot files' hashes were checked at boot, and hashes the files\n"
              "the kernel kept again now. Root only.",

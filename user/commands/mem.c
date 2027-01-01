@@ -23,6 +23,7 @@
 
 static struct command c = {
     .name = "mem",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "mem [map | check | strict on|off]",
     .about = "Shows how the memory is used, and each program's share ('ps' shows the\n"
              "programs in detail). Root: 'map' the physical memory map, 'check' the\n"

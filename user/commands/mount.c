@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "mount",
+    .group = HELP_GROUP_STORAGE,
     .usage = "mount [DEVICE [DIRECTORY]]",
     .about = "Mounts DEVICE's file system at the next free /diskN, or (root) at DIRECTORY.\n"
              "With no DEVICE, shows what is mounted where. 'disks' lists the devices.",

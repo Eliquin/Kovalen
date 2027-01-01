@@ -81,6 +81,7 @@
 
 static struct command c = {
     .name = "transfer",
+    .group = HELP_GROUP_FILES,
     .usage = "transfer copy [--wait] [--verify] [--conflicts=RULE] FROM... FOLDER\n"
              "       transfer move [--wait] [--conflicts=RULE] FROM... FOLDER\n"
              "       transfer delete [--wait] [--trash] PATH...\n"

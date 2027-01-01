@@ -19,6 +19,7 @@
 
 static struct command c = {
     .name = "memtest",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "memtest [MB] [PASSES]",
     .about = "Tests MB of the free RAM (all it can spare if left out), PASSES times\n"
              "(1-100, 1): five patterns written and read back. Ctrl+C stops. Root only.",

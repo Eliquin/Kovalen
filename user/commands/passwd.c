@@ -18,6 +18,7 @@
 
 static struct command c = {
     .name = "passwd",
+    .group = HELP_GROUP_USERS,
     .usage = "passwd [NAME]",
     .about = "Changes your password (the current one first), or as root anyone's.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

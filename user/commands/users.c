@@ -18,6 +18,7 @@
 
 static struct command c = {
     .name = "users",
+    .group = HELP_GROUP_USERS,
     .usage = "users [list]\n"
              "users create NAME\n"
              "users delete NAME [--delete-home]",

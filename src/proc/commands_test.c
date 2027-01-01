@@ -115,6 +115,8 @@ SELFTEST(selftest)
 SELFTEST(umount)
 SELFTEST(users)
 SELFTEST(transfer)
+SELFTEST(status)
+SELFTEST(find)
 
 /*
  * K1448: the commands' answers to a failed call, with the test kernel's
@@ -127,7 +129,7 @@ SELFTEST(transfer)
  */
 static char *fault_output;
 
-static int run_to_file(const char *const *argv, size_t argc)
+static int run_to_file_as(const struct cred *who, const char *const *argv, size_t argc)
 {
     kfree(fault_output);
     fault_output = NULL;
@@ -139,9 +141,9 @@ static int run_to_file(const char *const *argv, size_t argc)
         .object = { NULL, &out->object, &out->object },
         .rights = { 0, RIGHT_WRITE, RIGHT_WRITE },
     };
-    struct cred root = CRED_ROOT;
+    struct cred as = *who;
     struct process *p;
-    err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &root, &std, &p);
+    err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &as, &std, &p);
     vfs_close(out);
     if (err < 0)
         return err;
@@ -166,6 +168,12 @@ static int run_to_file(const char *const *argv, size_t argc)
     return code;
 }
 
+static int run_to_file(const char *const *argv, size_t argc)
+{
+    struct cred root = CRED_ROOT;
+    return run_to_file_as(&root, argv, argc);
+}
+
 static bool fault_said(const char *words)
 {
     bool yes = fault_output != NULL && strstr(fault_output, words) != NULL;
@@ -177,6 +185,11 @@ static bool fault_said(const char *words)
 #define RUN_TO_FILE(...) ({                                                  \
     const char *argv_[] = { __VA_ARGS__ };                                   \
     run_to_file(argv_, sizeof argv_ / sizeof argv_[0]);                      \
+})
+
+#define RUN_TO_FILE_AS(who, ...) ({                                          \
+    const char *argv_[] = { __VA_ARGS__ };                                   \
+    run_to_file_as(who, argv_, sizeof argv_ / sizeof argv_[0]);             \
 })
 
 KTEST(commands_say_a_failed_call_and_use_nothing_it_left)
@@ -295,4 +308,103 @@ KTEST(every_command_takes_help_and_refuses_what_it_does_not_take)
     KCHECK_EQ(RUN("echo", "--json"), 2);        /* echo gives no JSON     */
     KCHECK_EQ(RUN("ls", "--preview"), 2);       /* ls changes nothing     */
     KCHECK_EQ(RUN("cp", "only-one"), 2);        /* a missing argument     */
+}
+
+/*
+ * K1787: find, run by a person (not root), over a tree with a folder it
+ * may not read: that folder is said and counted, everything else still
+ * listed, and the exit code is 1. Links are listed, never entered; -xdev:
+ * /tmp searched from / is not entered (it is another volume), but /tmp
+ * given as a PATH is.
+ */
+KTEST(find_reports_an_unreadable_folder_and_searches_the_rest)
+{
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c",
+                          "rm -r -f /tmp/ktfind; mkdir /tmp/ktfind /tmp/ktfind/open "
+                          "/tmp/ktfind/locked && touch /tmp/ktfind/a.txt "
+                          "/tmp/ktfind/open/b.txt /tmp/ktfind/locked/secret.txt && "
+                          "chmod 755 /tmp/ktfind /tmp/ktfind/open && "
+                          "chmod 700 /tmp/ktfind/locked"), 0);
+    struct cred user = CRED_USER;
+    KCHECK_EQ(RUN_TO_FILE_AS(&user, "find", "/tmp/ktfind", "-name", "*.txt"), 1);
+    KCHECK(fault_said("/tmp/ktfind/a.txt\n"));
+    KCHECK(fault_said("/tmp/ktfind/open/b.txt\n"));
+    KCHECK(fault_said("/tmp/ktfind/locked"));            /* said, with why */
+    KCHECK(fault_said("1 problem above; everything else was searched"));
+    KCHECK(fault_output == NULL || strstr(fault_output, "secret.txt") == NULL);
+    /* Root may read it all: exit 0, the secret listed. */
+    KCHECK_EQ(RUN_TO_FILE("find", "/tmp/ktfind", "-type", "f"), 0);
+    KCHECK(fault_said("/tmp/ktfind/locked/secret.txt\n"));
+    /* Another volume below a PATH is listed, not entered (/tmp under /). */
+    KCHECK_EQ(RUN_TO_FILE("find", "/", "-maxdepth", "3", "-name", "ktfind"), 0);
+    KCHECK(fault_output == NULL || strstr(fault_output, "/tmp/ktfind") == NULL);
+    KCHECK_EQ(RUN_TO_FILE("find", "/tmp", "-maxdepth", "1", "-name", "ktfind"), 0);
+    KCHECK(fault_said("/tmp/ktfind\n"));
+    KCHECK_EQ(RUN_TO_FILE("rm", "-r", "/tmp/ktfind"), 0);
+    kfree(fault_output);
+    fault_output = NULL;
+}
+
+/*
+ * K1785: status as a person sees it - every paragraph, and the person's
+ * own programs only (root's kosh that ran the line is not the person's).
+ */
+KTEST(status_prints_memory_processors_storage_uptime_and_the_callers_programs)
+{
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(RUN_TO_FILE("status"), 0);
+    uint64_t took = timer_uptime_ms() - start;
+    kprintf("status took %lu ms (250 of them the processor sample)\n", (unsigned long)took);
+    KCHECK(fault_said("Memory: "));
+    KCHECK(fault_said("Processors: "));
+    KCHECK(fault_said("(measured over 250 ms)"));
+    KCHECK(fault_said("Storage"));
+    KCHECK(fault_said("Up for "));
+    KCHECK(fault_said("Your programs (root): "));
+    KCHECK(took < 5000);
+    struct cred user = CRED_USER;
+    KCHECK_EQ(RUN_TO_FILE_AS(&user, "status"), 0);
+    KCHECK(fault_said("Your programs ("));
+    KCHECK(fault_output == NULL || strstr(fault_output, "Your programs (root)") == NULL);
+    /* The person's list holds no program of root's (initk, the services). */
+    KCHECK(fault_output == NULL || strstr(fault_output, " initk ") == NULL);
+    kfree(fault_output);
+    fault_output = NULL;
+}
+
+/*
+ * K1786: help by group, each form, and what plain `help` costs: the same
+ * kosh line with and without it, timed (the index is compiled into kosh;
+ * only /bin is read, once).
+ */
+KTEST(help_lists_the_commands_by_group_each_form)
+{
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "help"), 0);
+    KCHECK(fault_said("Commands by group"));
+    KCHECK(fault_said("  files       "));
+    KCHECK(fault_said("  processes   kill nice ps resume suspend\n"));
+    KCHECK(fault_said(" status "));
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "help storage"), 0);
+    KCHECK(fault_said("storage: disks and volumes"));
+    KCHECK(fault_said(" df "));
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "help status"), 0);
+    KCHECK(fault_said("Usage: status"));
+    KCHECK(fault_said("Group: system"));
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "help --all"), 0);
+    KCHECK(fault_said("Other programs in /bin"));
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "help no-such-thing"), 1);
+    KCHECK(fault_said("no command, group or built-in called no-such-thing"));
+    /* The cost: ten of each, so the timer's tick doesn't decide. */
+    uint64_t start = timer_uptime_ms();
+    for (int i = 0; i < 10; i++)
+        RUN_TO_FILE("kosh", "-c", "exit 0");
+    uint64_t bare = timer_uptime_ms() - start;
+    start = timer_uptime_ms();
+    for (int i = 0; i < 10; i++)
+        RUN_TO_FILE("kosh", "-c", "help");
+    uint64_t with_help = timer_uptime_ms() - start;
+    kprintf("help: 10 x 'kosh -c help' %lu ms, 10 x 'kosh -c exit 0' %lu ms\n",
+            (unsigned long)with_help, (unsigned long)bare);
+    kfree(fault_output);
+    fault_output = NULL;
 }

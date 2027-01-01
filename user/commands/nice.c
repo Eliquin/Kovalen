@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "nice",
+    .group = HELP_GROUP_PROCESSES,
     .usage = "nice PID|NAME [idle|low|normal|high]",
     .about = "Shows or changes how much processor time a program gets, by level:\n"
              "idle, low, normal or high (high: root only). They share the processor\n"

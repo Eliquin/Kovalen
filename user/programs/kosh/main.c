@@ -172,6 +172,26 @@ static void complete(struct line_completion *c, const char *line, size_t word_st
             line_completion_offer(c, apps[a].name, 0, false);
         return;
     }
+    /* help's word (K1786): the groups, the commands and the built-ins,
+     * from the same index `help` reads - no folder listed. */
+    size_t from = i;                    /* the start of this command's words */
+    while (from > 0 && line[from - 1] != '|' && line[from - 1] != ';' && line[from - 1] != '&')
+        from--;
+    while (line[from] == ' ' || line[from] == '\t')
+        from++;
+    if (slash == NULL && i == from + 4 && strncmp(line + from, "help", 4) == 0) {
+        /* `help WORD`: the word right after a first word "help". */
+        for (int g = HELP_GROUP_NONE + 1; g < HELP_GROUP_COUNT; g++)
+            line_completion_offer(c, help_group_name((enum help_group)g), 0, false);
+        size_t count = 0;
+        const struct command_index_entry *index = command_index_list(&count);
+        for (size_t k = 0; k < count; k++)
+            line_completion_offer(c, index[k].name, 0, false);
+        for (size_t b = 0; builtin_names[b] != NULL; b++)
+            line_completion_offer(c, builtin_names[b], 0, false);
+        line_completion_offer(c, "--all", 0, false);
+        return;
+    }
     offer_folder(c, word, name_from, false);
 }
 
@@ -410,6 +430,78 @@ static int selftest(void)
             CHECK(handle_wait(&item, 1, 0) == 1 && (item.ready & HANDLE_READABLE));
             handle_close((int)watch);
         }
+    }
+    /* K1786: help by group. Every command in the index answers --help
+     * with exit 0 and the group the index gives it (the index is made
+     * from each command's .group line at build time; this is where the
+     * two are checked against each other, on the real programs). */
+    {
+        static char out[32768];
+        size_t count = 0;
+        const struct command_index_entry *index = command_index_list(&count);
+        CHECK(count >= 60);
+        for (size_t i = 0; i < count; i++) {
+            const char *argv[] = { index[i].name, "--help" };
+            int r = command_run_capture(argv, 2, out, sizeof out);
+            char want[64];
+            snprintf(want, sizeof want, "\nGroup: %s ", help_group_name(index[i].group));
+            if (r != 0 || strstr(out, want) == NULL) {
+                printf("kosh selftest: '%s --help' gave exit %d, %s\n", index[i].name, r,
+                       strstr(out, want) == NULL ? "not its group" : "its group");
+                failures++;
+            }
+            if (i > 0)
+                CHECK(strcmp(index[i - 1].name, index[i].name) < 0);    /* sorted */
+            CHECK(command_index_find(index[i].name) == &index[i]);
+        }
+        CHECK(command_index_find("kosh-no-such") == NULL && command_index_find("") == NULL);
+        /* The forms of help, as a person types them. */
+        const char *plain[] = { "kosh", "-c", "help" };
+        CHECK(command_run_capture(plain, 3, out, sizeof out) == 0);
+        CHECK(strstr(out, "Commands by group") != NULL && strstr(out, "  files       ") != NULL &&
+              strstr(out, " find ") != NULL && strstr(out, "  system      ") != NULL &&
+              strstr(out, " status ") != NULL && strstr(out, "other programs in /bin") != NULL);
+        const char *group[] = { "kosh", "-c", "help files" };
+        CHECK(command_run_capture(group, 3, out, sizeof out) == 0);
+        CHECK(strstr(out, "files: files and folders") != NULL && strstr(out, " find") != NULL &&
+              strstr(out, " ls ") != NULL && strstr(out, "status") == NULL);
+        const char *one[] = { "kosh", "-c", "help find" };
+        CHECK(command_run_capture(one, 3, out, sizeof out) == 0);
+        CHECK(strstr(out, "Usage: find [PATH...]") != NULL &&
+              strstr(out, "Group: files") != NULL);
+        const char *builtin[] = { "kosh", "-c", "help cd" };
+        CHECK(command_run_capture(builtin, 3, out, sizeof out) == 0 &&
+              strstr(out, "cd is built into kosh") != NULL);
+        const char *all[] = { "kosh", "-c", "help --all" };
+        CHECK(command_run_capture(all, 3, out, sizeof out) == 0);
+        CHECK(strstr(out, "Other programs in /bin") != NULL && strstr(out, " kosh") != NULL &&
+              strstr(out, "  files       ") != NULL);
+        const char *program[] = { "kosh", "-c", "help kosh" };
+        CHECK(command_run_capture(program, 3, out, sizeof out) == 0 &&
+              strstr(out, "not one of the commands") != NULL);
+        const char *nothing[] = { "kosh", "-c", "help kosh-no-such" };
+        CHECK(command_run_capture(nothing, 3, out, sizeof out) == 1 &&
+              strstr(out, "no command, group or built-in called kosh-no-such") != NULL);
+        const char *two[] = { "kosh", "-c", "help a b" };
+        CHECK(command_run_capture(two, 3, out, sizeof out) == 2);
+        const char *dash[] = { "kosh", "-c", "help -x" };
+        CHECK(command_run_capture(dash, 3, out, sizeof out) == 2);
+        /* A name's terminal codes are text in help's answer (K1445). */
+        const char *codes[] = { "kosh", "-c", "help 'x\x1b[2J'" };
+        CHECK(command_run_capture(codes, 3, out, sizeof out) == 1 && strchr(out, 0x1b) == NULL);
+        /* Tab after "help fi": the group "files" and the command "find",
+         * from the same index (no folder read). */
+        static struct line_completion tab;
+        memset(&tab, 0, sizeof tab);
+        strlcpy(tab.word, "fi", sizeof tab.word);
+        tab.word_length = 2;
+        complete(&tab, "help fi", 5, NULL);
+        CHECK(tab.count == 2);
+        memset(&tab, 0, sizeof tab);
+        strlcpy(tab.word, "--a", sizeof tab.word);
+        tab.word_length = 3;
+        complete(&tab, "ls; help --a", 9, NULL);
+        CHECK(tab.count == 1 && strncmp(tab.common, "--all", 5) == 0);
     }
     if (failures == 0)
         printf("kosh selftest: all checks passed\n");

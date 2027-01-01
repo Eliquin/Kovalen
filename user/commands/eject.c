@@ -12,6 +12,7 @@
 
 static struct command c = {
     .name = "eject",
+    .group = HELP_GROUP_STORAGE,
     .usage = "eject DIRECTORY|DEVICE",
     .about = "Writes out and unmounts the drive at DIRECTORY (or DEVICE) so it can be\n"
              "pulled out safely. 'df' shows what is mounted.",

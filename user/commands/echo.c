@@ -10,6 +10,7 @@
 
 static struct command c = {
     .name = "echo",
+    .group = HELP_GROUP_OTHER,
     .usage = "echo [-n] [TEXT...]",
     .about = "Prints the words given, with one space between them.\n"
              "  -n   no new line at the end\n"

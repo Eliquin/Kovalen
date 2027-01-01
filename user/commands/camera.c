@@ -27,6 +27,7 @@
 
 static struct command c = {
     .name = "camera",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "camera [report | off | on | apps | forget SUBJECT | deny SUBJECT | stop PID]",
     .about = "The camera: its state, the USB report, the camera switch and the programs\n"
              "allowed to use it.",

@@ -8,6 +8,7 @@
 
 static struct command c = {
     .name = "touch",
+    .group = HELP_GROUP_FILES,
     .usage = "touch FILE...",
     .about = "Makes each FILE as an empty file. One that exists is left as it is.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

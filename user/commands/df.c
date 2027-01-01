@@ -13,6 +13,7 @@
 
 static struct command c = {
     .name = "df",
+    .group = HELP_GROUP_STORAGE,
     .usage = "df",
     .about = "Shows the mounted volumes: where, their type, size, used and free space, "
              "device and label.",

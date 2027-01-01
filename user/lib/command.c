@@ -554,6 +554,11 @@ static void show_help(struct command *c)
     if (c->options & COMMAND_PREVIEW)
         command_print(c, "  --preview    say what would be done, and do nothing\n");
     command_print(c, "  --selftest   check this command\n");
+    /* The group kosh's `help` lists it in (K1786); its self-test checks
+     * this line against the build's index for every command. */
+    const char *group = help_group_name(c->group);
+    if (group != NULL)          /* a program outside user/commands has none */
+        command_print(c, "\nGroup: %s ('help %s' lists the others)\n", group, group);
 }
 
 int command_begin(struct command *c, int *argc, char **argv)
@@ -706,6 +711,18 @@ void command_size_text(uint64_t bytes, char *out, size_t size)
     else
         snprintf(out, size, "%lu.%lu %s", (unsigned long)whole, (unsigned long)tenths,
                  units[unit]);
+}
+
+void command_duration_text(uint64_t ms, char *out, size_t size)
+{
+    uint64_t s = ms / 1000;
+    if (s >= 86400)
+        snprintf(out, size, "%lud %luh %02lum %02lus", (unsigned long)(s / 86400),
+                 (unsigned long)(s / 3600 % 24), (unsigned long)(s / 60 % 60),
+                 (unsigned long)(s % 60));
+    else
+        snprintf(out, size, "%luh %02lum %02lus", (unsigned long)(s / 3600),
+                 (unsigned long)(s / 60 % 60), (unsigned long)(s % 60));
 }
 
 void command_mode_text(uint32_t type, uint32_t mode, char out[11])

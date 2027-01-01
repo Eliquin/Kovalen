@@ -9,6 +9,7 @@
 
 static struct command c = {
     .name = "programs",
+    .group = HELP_GROUP_APPS,
     .usage = "programs",
     .about = "Lists the programs in /bin (type a name to run one; 'apps' lists the\n"
              "installed apps).",

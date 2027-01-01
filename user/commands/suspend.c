@@ -13,6 +13,7 @@
 
 static struct command c = {
     .name = "suspend",
+    .group = HELP_GROUP_PROCESSES,
     .usage = "suspend PID|NAME...",
     .about = "Pauses programs: they use no processor time until 'resume'.",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

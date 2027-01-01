@@ -19,6 +19,7 @@
 
 static struct command c = {
     .name = "du",
+    .group = HELP_GROUP_FILES,
     .usage = "du [FOLDER]",
     .about = "Shows how big each folder in FOLDER is (the working folder when none), and\n"
              "the whole. Links are not followed.",

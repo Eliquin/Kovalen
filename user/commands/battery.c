@@ -15,6 +15,7 @@
 
 static struct command c = {
     .name = "battery",
+    .group = HELP_GROUP_POWER,
     .usage = "battery",
     .about = "Prints the batteries, the charger, the lid and the low-battery policy.",
     .options = COMMAND_JSON,

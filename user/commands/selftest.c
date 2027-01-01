@@ -18,6 +18,7 @@
 
 static struct command c = {
     .name = "selftest",
+    .group = HELP_GROUP_APPS,
     .usage = "selftest [APP ...]",
     .about = "Runs each app's own --selftest (all of them, or the ones named) and says which "
              "passed.",

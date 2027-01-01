@@ -15,6 +15,7 @@
 
 static struct command c = {
     .name = "shutdown",
+    .group = HELP_GROUP_POWER,
     .usage = "shutdown",
     .about = "Saves everything and switches off the computer (root, or the person at it).",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

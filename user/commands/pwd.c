@@ -6,6 +6,7 @@
 
 static struct command c = {
     .name = "pwd",
+    .group = HELP_GROUP_FILES,
     .usage = "pwd",
     .about = "Prints the working folder.",
     .options = COMMAND_JSON,

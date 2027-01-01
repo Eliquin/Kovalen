@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "logout",
+    .group = HELP_GROUP_USERS,
     .usage = "logout",
     .about = "Ends the session of the person logged in (every program of theirs stops).",
     .options = COMMAND_JSON | COMMAND_PREVIEW,

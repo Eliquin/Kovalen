@@ -14,6 +14,7 @@
 
 static struct command c = {
     .name = "chown",
+    .group = HELP_GROUP_FILES,
     .usage = "chown USER[:GROUP] PATH...",
     .about = "Gives files and folders to another account (and group). Only root may.\n"
              "\"alice\", \"alice:users\", \":users\", or \"alice:\" (alice's own group).",

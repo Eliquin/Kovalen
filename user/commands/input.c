@@ -15,6 +15,7 @@
 
 static struct command c = {
     .name = "input",
+    .group = HELP_GROUP_HARDWARE,
     .usage = "input",
     .about = "Prints the keyboard and mouse, the pointer, the locks and who has the keyboard.",
     .options = COMMAND_JSON,

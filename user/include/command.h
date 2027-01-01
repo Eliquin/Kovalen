@@ -20,6 +20,10 @@
  *                and do nothing
  *   --selftest   the command checks itself (exit 0 = passed)
  *
+ * Each command names its group (help_group.h) in its definition; its
+ * --help ends with it ("Group: files"), and kosh's `help` lists the
+ * commands by it (K1786).
+ *
  * Exit codes: 0 done, 1 something failed (each failure says what and
  * why), 2 the command was called wrongly (the usage is shown).
  *
@@ -38,6 +42,7 @@
 
 #include "kovalen.h"
 #include "lib/safe_name.h"   /* safe_format (review of K1430, L1) */
+#include "help_group.h"      /* .group: kosh's `help` by group (K1786) */
 
 #define COMMAND_JSON       (1u << 0)    /* takes --json                     */
 #define COMMAND_PREVIEW    (1u << 1)    /* takes --preview                  */
@@ -58,6 +63,9 @@ struct command_error {
 struct command {
     /* Filled by the program. */
     const char *name;                   /* "ls"                              */
+    enum help_group group;              /* HELP_GROUP_FILES: where `help`
+                                         * lists it (help_group.h; one line,
+                                         * read by tools/command_index.sh)   */
     const char *usage;                  /* "ls [-l] [PATH...]" (may hold \n) */
     const char *about;                  /* a few lines of help               */
     unsigned    options;                /* COMMAND_JSON | COMMAND_PREVIEW    */
@@ -182,6 +190,8 @@ bool command_output_redirected(void);
 
 /* "12 KiB", "3.4 MiB" (1024-based, as everywhere in Kovalen). */
 void command_size_text(uint64_t bytes, char *out, size_t size);
+/* A time span, as uptime says it: "2h 05m 31s", "3d 4h 05m 31s". */
+void command_duration_text(uint64_t ms, char *out, size_t size);
 /* "drwxr-xr-x" (11 bytes). */
 void command_mode_text(uint32_t type, uint32_t mode, char out[11]);
 /* "2026-12-21 14:03" in local time; blanks for an unknown time. */

@@ -18,6 +18,7 @@
 
 static struct command c = {
     .name = "sudo",
+    .group = HELP_GROUP_USERS,
     .usage = "sudo PROGRAM [ARGUMENT...]",
     .about = "Runs PROGRAM as root after root's password. kosh's own commands (cd, exit, "
              "...) and su are not programs sudo can run.",

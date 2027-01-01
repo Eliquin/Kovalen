@@ -13,6 +13,7 @@
 
 static struct command c = {
     .name = "log",
+    .group = HELP_GROUP_SYSTEM,
     .usage = "log [problems | previous]",
     .about = "The kernel's messages since the computer started; 'problems': only the "
              "warnings and failures; 'previous': the boot before's.",
