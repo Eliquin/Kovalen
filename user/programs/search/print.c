@@ -7,9 +7,26 @@
  * how long. Folders it may not open are counted, never fatal - each
  * account finds only what it may read.
  *
+ * A name on a disk may hold any byte but '/': ESC, BEL, the C1 controls.
+ * Printed raw it would be a terminal command (clear the screen, set the
+ * window's title), so every path goes through safe_name (lib/safe_name.h),
+ * as `ls` does (audit 17 L1).
+ *
  * Exit code 0 (something found), 1 (nothing found), 2 (a wrong argument).
  */
 #include "search.h"
+#include "lib/safe_name.h"
+
+size_t search_print_line(const char *size, const char *date, const char *path, char *out,
+                         size_t out_size)
+{
+    static char shown[SAFE_NAME_SIZE(SEARCH_PATH_MAX)];
+    safe_name(path, shown, sizeof shown);
+    int n = snprintf(out, out_size, "%10s  %-16s  %s\n", size, date, shown);
+    if (n < 0)
+        return 0;
+    return (size_t)n < out_size ? (size_t)n : out_size - 1;
+}
 
 static int usage(void)
 {
@@ -94,7 +111,9 @@ int search_print(int argc, char **argv)
             files++;
         }
         search_format_date(e->modified, date, sizeof date);
-        printf("%10s  %-16s  %s\n", size, date, path);
+        static char line[SAFE_NAME_SIZE(SEARCH_PATH_MAX) + 64];
+        search_print_line(size, date, path, line, sizeof line);
+        printf("%s", line);
     }
     char total[24];
     search_format_size(bytes, total, sizeof total);

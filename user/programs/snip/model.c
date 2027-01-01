@@ -128,16 +128,41 @@ void snip_answer(struct snip *s, uint32_t result, const uint32_t *pixels, int32_
     s->copied = false;
     s->saved = false;
     s->saved_name[0] = '\0';
-    int err = snip_copy(s);
+    snip_copy_notice(s, snip_copy(s));
+}
+
+/* What became of a Copy (a new snip's own or the Copy button's), in words;
+ * the clipboard's limit from CLIPBOARD_ITEM_LIMIT, never a stale number
+ * (audit 17 L4). -ENOENT (no snip) says nothing. */
+void snip_copy_notice(struct snip *s, int err)
+{
     if (err == -EFBIG)
         snip_notice(s, false, "Too big for the clipboard (it holds %u MB): Save keeps it.",
-                    CLIPBOARD_ITEM_LIMIT >> 20);
+                    (unsigned)(CLIPBOARD_ITEM_LIMIT >> 20));
     else if (err == -ENOMEM)
         snip_notice(s, true, "Not copied: not enough memory free now. Save keeps it.");
+    else if (err == -ENOENT)
+        return;
     else if (err < 0)
         snip_notice(s, true, "Not copied: %s. Save keeps it.", error_name(err));
     else
         snip_notice(s, false, "Copied to the clipboard.");
+}
+
+void snip_unsent(struct snip *s, int err)
+{
+    if (!s->taking)
+        return;
+    s->taking = false;
+    snip_notice(s, true, "The desktop couldn't be asked for a snip: %s.", error_name(err));
+}
+
+void snip_timed_out(struct snip *s)
+{
+    if (!s->taking)
+        return;
+    s->taking = false;
+    snip_notice(s, true, "The desktop didn't answer. New tries again.");
 }
 
 /* Copy: the snip as a 24-bit BMP on the clipboard. 0, -ENOENT (no snip),

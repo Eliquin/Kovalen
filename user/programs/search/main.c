@@ -177,6 +177,10 @@ void status_left(char *out, size_t size)
 /* Right: what the index is doing, or its age, size and count. */
 void status_right(char *out, size_t size)
 {
+    if (app.launch_error[0] != '\0') {
+        strlcpy(out, app.launch_error, size);
+        return;
+    }
     char count[32];
     enum worker_phase now_phase = phase();
     if (now_phase == WORKER_WALKING) {
@@ -258,6 +262,7 @@ static void search(void)
 
 static void text_changed(void)
 {
+    app.launch_error[0] = '\0';
     app.selected = -1;
     search_keeping(SEARCH_NO_PARENT);
     reveal(app.selected >= 0 ? app.selected : 0);
@@ -271,17 +276,6 @@ static bool selected_path(char *out, size_t size)
     return i != SEARCH_NO_PARENT && index_path(app.cur, i, out, size);
 }
 
-static bool has_extension(const char *name, const char *const *list)
-{
-    const char *dot = strrchr(name, '.');
-    if (dot == NULL)
-        return false;
-    for (; *list; list++)
-        if (search_name_compare(dot + 1, *list) == 0)
-            return true;
-    return false;
-}
-
 /* Start a program on a file. In a scene (the self-test) nothing starts:
  * what would have is written down. */
 static void launch(const char *program, const char *a, const char *b)
@@ -289,36 +283,46 @@ static void launch(const char *program, const char *a, const char *b)
     app.launches++;
     snprintf(app.launched, sizeof app.launched, "%s %s%s%s", program, a != NULL ? a : "",
              b != NULL ? " " : "", b != NULL ? b : "");
+    app.launch_error[0] = '\0';
     if (app.scene)
         return;
     const char *argv[3] = { program, a, b };
     size_t argc = a == NULL ? 1 : b == NULL ? 2 : 3;
-    spawn(program, argv, argc);
+    int64_t pid = spawn(program, argv, argc);
+    if (pid < 0) {
+        /* Audit 17 L11: never silent - the file may be gone (a stick
+         * taken out since the walk) or the program refused. */
+        const char *what = b != NULL ? b : a != NULL ? a : program;
+        snprintf(app.launch_error, sizeof app.launch_error, "%.*s couldn't be opened: %s",
+                 80, path_name(what), error_name((int)pid));
+    }
 }
 
-static bool is_program(const char *path)
+/* What opens the file at `path` (named `name`): Files' rule. */
+static void open_plan(const char *path, const char *name, struct open_command *cmd)
 {
-    int h = file_open(path, FILE_READ);
-    if (h < 0)
-        return false;
-    char magic[4];
-    long n = file_read(h, magic, sizeof magic);
-    handle_close(h);
-    return n == 4 && memcmp(magic, "\x7f" "ELF", 4) == 0;
+    /* The folder the file is in, for kind_for ("/bin": a program). */
+    char folder[SEARCH_PATH_MAX];
+    strlcpy(folder, path, sizeof folder);
+    char *slash = strrchr(folder, '/');
+    if (slash == folder)
+        folder[1] = '\0';
+    else if (slash != NULL)
+        *slash = '\0';
+    open_command_for(path, kind_for(folder, name, FILE_TYPE_FILE), cmd);
 }
 
+/* Open the selected result as Files opens it (audit 17 L11): one rule,
+ * fileops' open_command_for - the person's default app for the type
+ * (Settings > Apps > Default apps), a name with a type opening by that
+ * type whatever its bytes (K1458), and only a file that is a program by
+ * that rule running itself, which is the person's alone (agent_refused
+ * in update). A start that fails says why in the status bar (launch). */
 static void open_selected(void)
 {
     char path[SEARCH_PATH_MAX];
     if (!selected_path(path, sizeof path))
         return;
-    static const char *const images[] = { "png", "jpg", "jpeg", "bmp", "gif", NULL };
-    static const char *const audio[] = { "mp3", "flac", "wav", NULL };
-    static const char *const video[] = { "mkv", "mp4", "m4v", "mov", "avi", "webm",
-                                          "m2ts", "mts", "mpg", "mpeg", "ogv", "flv", NULL };
-    /* ".ts": a transport stream or a TypeScript source; its bytes say
-     * which (K346, the same test as Files). */
-    static const char *const ts[] = { "ts", NULL };
     uint32_t i = selected_entry();
     const char *name = index_name(app.cur, i);
     char target[FILE_PATH_MAX];
@@ -338,18 +342,26 @@ static void open_selected(void)
         strlcpy(path, target, sizeof path);
         name = path_name(path);
     }
-    if (entry_is_dir(&app.cur->entries[i]))
+    if (entry_is_dir(&app.cur->entries[i])) {
         launch("files", path, NULL);
-    else if (has_extension(name, images))
-        launch("imgview", path, NULL);
-    else if (has_extension(name, audio))
-        launch("music", path, NULL);
-    else if (has_extension(name, video) || (has_extension(name, ts) && mpeg_ts_file(path)))
-        launch("video", path, NULL);
-    else if (!app.scene && is_program(path))
+        return;
+    }
+    struct open_command cmd;
+    open_plan(path, name, &cmd);
+    if (cmd.runs_itself) {
         launch(path, NULL, NULL);
+        return;
+    }
+    if (cmd.flag != NULL)
+        launch(cmd.program, cmd.flag, path);
     else
-        launch("notepad", path, NULL);
+        launch(cmd.program, path, NULL);
+    if (cmd.fell_back && app.launch_error[0] == '\0') {
+        const struct default_type_info *t = default_type_info(cmd.type);
+        snprintf(app.launch_error, sizeof app.launch_error,
+                 "Your default app for %s can't be used now: opened with %s.",
+                 t != NULL ? t->title : "this file", t != NULL ? t->builtin_title : "Notepad");
+    }
 }
 
 static void open_folder(void)
@@ -840,6 +852,27 @@ static void on_tray(const struct kui_msg *m)
     }
 }
 
+/* What only the person may do in Search (audit 17 F5, L11; AGENTS.md):
+ * open a result (it may be a program: it would run with the person's
+ * rights), open its folder, copy its path or name out, show its
+ * properties. An agent may type a query and read what the window shows,
+ * never act on a result - those names reach past any folder it was
+ * granted (a query interface filtered by its grants is K1667). The
+ * results list and the menu are KUI_PERSON_ONLY too (ui.c). */
+static bool agent_refused(const struct kui_msg *m)
+{
+    switch (m->msg) {
+    case MSG_COMMAND:
+    case MSG_PICK:
+    case MSG_KEYS:
+        return true;
+    case MSG_QUERY:
+        return m->value == KUI_EDIT_SUBMIT;     /* Enter opens */
+    default:
+        return false;
+    }
+}
+
 static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 {
     (void)a;
@@ -860,6 +893,8 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
             fit_edge((int)(m->msg - MSG_EDGE_0));
         else
             drag_edge((int)(m->msg - MSG_EDGE_0), m->value);
+    } else if (m->source == KUI_SOURCE_AGENT && agent_refused(m)) {
+        /* refused: what only the person may do (audit 17 F5, L11) */
     } else if (!options_update(m)) {
         switch (m->msg) {
         case MSG_QUERY:   on_query(m); break;
@@ -1264,6 +1299,32 @@ int search_window_selftest(void)
     press_key(a, 0, KUI_KEY_ENTER, 0);
     settle(a);
     expect(app.launches == 1 && strstr(app.launched, "report") != NULL, "Enter opens it");
+    /* Audit 17 L11: a result opens as Files opens it - a name with a type
+     * by that type whatever its bytes (K1458), only a plain name holding
+     * a program runs itself, a /bin program too. */
+    {
+        static const char elf[] = "\x7f" "ELF" "\x02\x01\x01";
+        (void)dir_create("/tmp/search-l11");
+        int h1 = file_open("/tmp/search-l11/holiday.doc", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        int h2 = file_open("/tmp/search-l11/tool", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        expect(h1 >= 0 && h2 >= 0 && file_write(h1, elf, sizeof elf - 1) == sizeof elf - 1 &&
+               file_write(h2, elf, sizeof elf - 1) == sizeof elf - 1, "L11: test files");
+        if (h1 >= 0)
+            handle_close(h1);
+        if (h2 >= 0)
+            handle_close(h2);
+        struct open_command cmd;
+        open_plan("/tmp/search-l11/holiday.doc", "holiday.doc", &cmd);
+        expect(!cmd.runs_itself && strstr(cmd.program, "holiday") == NULL,
+               "L11: holiday.doc holding a program opens by its type, not run");
+        open_plan("/tmp/search-l11/tool", "tool", &cmd);
+        expect(cmd.runs_itself, "L11: a plain name holding a program runs itself, as in Files");
+        open_plan("/bin/reportk", "reportk", &cmd);
+        expect(cmd.runs_itself, "L11: a /bin program runs itself");
+        (void)file_delete("/tmp/search-l11/holiday.doc");
+        (void)file_delete("/tmp/search-l11/tool");
+        (void)dir_delete("/tmp/search-l11");
+    }
     press_key(a, 0, KUI_KEY_ENTER, KUI_MOD_CTRL);
     settle(a);
     expect(app.launches == 2 && strncmp(app.launched, "files /", 7) == 0,
@@ -1308,6 +1369,50 @@ int search_window_selftest(void)
     settle(a);
     expect(!app.menu_open && strncmp(app.launched, "copied ", 7) == 0 &&
            strchr(app.launched + 7, '/') == NULL, "Copy name");
+
+    /* Audit 17 F5, L11: an agent may not act on a result - open it (it
+     * may be a program), its folder, copy it out - by the list, the menu,
+     * a key or the box's Enter; the list and menu say for=person. */
+    {
+        uint32_t before = app.launches;
+        char launched[sizeof app.launched];
+        strlcpy(launched, app.launched, sizeof launched);
+        expect(kui_act(ui, ui_list_id(), KUI_ACT_MENU, KUI_SOURCE_AGENT, 7) == -EACCES,
+               "an agent can't open a result's menu");
+        struct kui_msg am = { .size = sizeof am, .msg = MSG_PICK, .what = KUI_WHAT_ACTIVATE,
+                              .value = 0, .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &am);
+        am = (struct kui_msg){ .size = sizeof am, .msg = MSG_COMMAND, .value = MENU_COPY_PATH,
+                               .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &am);
+        am = (struct kui_msg){ .size = sizeof am, .msg = MSG_QUERY, .value = KUI_EDIT_SUBMIT,
+                               .text = app.text, .text_len = strlen(app.text),
+                               .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &am);
+        am = (struct kui_msg){ .size = sizeof am, .msg = MSG_KEYS, .what = KUI_WHAT_KEY,
+                               .value = KUI_KEY_ENTER, .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &am);
+        settle(a);
+        expect(app.launches == before && strcmp(app.launched, launched) == 0 &&
+               !app.menu_open, "an agent's open, copy and Enter do nothing");
+        static char meaning[65536];
+        kui_meaning(ui, meaning, sizeof meaning);
+        expect(strstr(meaning, "for=person") != NULL, "the results say for=person");
+        /* A failed open is said in the status bar, not swallowed. */
+        app.scene = false;
+        launch("/tmp/searchtest/no-such-program", NULL, NULL);
+        app.scene = true;
+        char status[SEARCH_PATH_MAX + 160];
+        status_right(status, sizeof status);
+        expect(strstr(status, "no-such-program couldn't be opened") != NULL,
+               "a failed open is said");
+        type_query(a, "repor");
+        settle(a);
+        type_query(a, "report");
+        settle(a);
+        status_right(status, sizeof status);
+        expect(strstr(status, "couldn't be opened") == NULL, "... until the next search");
+    }
 
     /* the settings window: the gear, a switch, Ctrl+Tab, Esc */
     deliver(a, MSG_GEAR, KUI_WHAT_PRESS, 0);

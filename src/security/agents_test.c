@@ -337,6 +337,47 @@ KTEST(agent_folder_grants_confine_every_spelling)
     teardown();
 }
 
+/* Audit 17 F5: Search's index (~/.search) names every file the person can
+ * see, on every disk: a grant on the folder around it must not hand an
+ * agent those names. No grant covers it - not a read grant, not a write
+ * grant, not one on the folder itself - and the record says why. */
+KTEST(agent_grant_never_covers_the_search_index)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    struct cred saved = cred_set_current(f.owner);
+    KCHECK_EQ(vfs_mkdir(IN "/.search"), 0);
+    KCHECK_EQ(vfs_mkdir(IN "/deep"), 0);
+    KCHECK_EQ(vfs_mkdir(IN "/deep/.SEARCH"), 0);
+    KCHECK_EQ(vfs_mkdir(IN "/.searching"), 0);
+    struct vfs_file *file;
+    static const char *const made[] = { IN "/.search/index", IN "/deep/.SEARCH/index",
+                                        IN "/.searching/x" };
+    for (size_t i = 0; i < sizeof made / sizeof made[0]; i++)
+        if (vfs_open(made[i], FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file) == 0)
+            vfs_close(file);
+    cred_set_current(saved);
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-index", f.uid, UID_ROOT, &id), 0);
+    KCHECK(grant_text(id, "write " IN) > 0);
+    KCHECK_EQ(open_as(&f, id, IN "/a", FILE_READ), 0);             /* the rest: its own */
+    KCHECK_EQ(open_as(&f, id, IN "/.searching/x", FILE_READ), 0);  /* only the exact name */
+    KCHECK_EQ(open_as(&f, id, IN "/.search/index", FILE_READ), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/.search", FILE_READ | FILE_DIRECTORY), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/.search/index", FILE_WRITE), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/.search/new", FILE_WRITE | FILE_CREATE), -EACCES);
+    KCHECK_EQ(open_as(&f, id, IN "/deep/.SEARCH/index", FILE_READ), -EACCES);  /* any case */
+    KCHECK_EQ(open_as(&f, id, IN "/deep/../.search/index", FILE_READ), -EACCES);
+    KCHECK(has_detail(id, "the person's alone"));
+    /* Not even a grant on the folder itself. */
+    KCHECK(grant_text(id, "read " IN "/.search") > 0);
+    KCHECK_EQ(open_as(&f, id, IN "/.search/index", FILE_READ), -EACCES);
+    /* The person still reaches it. */
+    KCHECK_EQ(open_as(&f, 0, IN "/.search/index", FILE_READ), 0);
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
+}
+
 /* ------------------------------------------------------ from a program -- */
 
 KTEST(agent_program_gets_only_its_lot)

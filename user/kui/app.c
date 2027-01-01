@@ -138,6 +138,10 @@ struct kui_app {
     /* 1.9: the Magnifier's lens, as last asked, with its serial */
     uint32_t magnifier_msg;
     bool     mag_on;
+    bool     mag_answered;          /* audit 17 F1: the platform answered
+                                       since the last ask (Super+Esc, a
+                                       refusal, the lock): the next ask is
+                                       sent even if it matches the last */
     int32_t  mag_w, mag_h;
     uint32_t mag_zoom, mag_serial;
     uint32_t snip_msg;
@@ -548,6 +552,14 @@ bool kui_app_deliver(kui_app *app, const struct kui_msg *m)
 {
     if (app == NULL || m == NULL || m->size < sizeof *m || app->done || app->in_update)
         return false;
+    /* Audit 17 F1: the platform said what the lens shows now (it may have
+     * taken it away by itself: Super+Esc, a refusal, the lock). What kui
+     * last asked is no longer what is true, so the app's next ask goes
+     * out even if it equals the last one - else "on" again after
+     * Super+Esc would be dropped as "asked already" and never answered. */
+    if (m->what == KUI_WHAT_MAGNIFIER && m->source == KUI_SOURCE_PROGRAM &&
+        app->magnifier_msg != 0 && m->msg == app->magnifier_msg)
+        app->mag_answered = true;
     run_update(app, m);
     return true;
 }
@@ -1159,9 +1171,10 @@ int kui_magnify(kui_app *app, bool on, int32_t width, int32_t height, uint32_t z
         return -EINVAL;
     if (app->magnifier_msg == 0)
         return -EPERM;
-    if (app->mag_serial != 0 && on == app->mag_on && width == app->mag_w &&
-        height == app->mag_h && zoom_pct == app->mag_zoom)
-        return 0;                       /* as asked already */
+    if (app->mag_serial != 0 && !app->mag_answered && on == app->mag_on &&
+        width == app->mag_w && height == app->mag_h && zoom_pct == app->mag_zoom)
+        return 0;                       /* as asked already, no answer since */
+    app->mag_answered = false;
     app->mag_on = on;
     app->mag_w = width;
     app->mag_h = height;

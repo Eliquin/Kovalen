@@ -60,6 +60,7 @@ void mag_init(struct mag *m, struct settings *prefs)
     m->zoom_pct = mag_zoom_steps[mag_zoom_index(
         (uint32_t)held(zoom, (int32_t)KUI_MAG_ZOOM_MIN, (int32_t)KUI_MAG_ZOOM_MAX))];
     m->want_on = true;                  /* what the app was opened for */
+    m->prefs = prefs;
 }
 
 int mag_save(struct mag *m, struct settings *prefs)
@@ -78,6 +79,14 @@ int mag_save(struct mag *m, struct settings *prefs)
     return err;
 }
 
+void mag_keep(struct mag *m)
+{
+    int err = mag_save(m, m->prefs);
+    if (err < 0)
+        snprintf(m->notice, sizeof m->notice, "The lens's size wasn't kept: %s.",
+                 error_name(err));
+}
+
 const char *mag_title(const struct mag *m)
 {
     if (m->want_on && !m->shown && !m->answered)
@@ -87,8 +96,18 @@ const char *mag_title(const struct mag *m)
 
 void mag_ask(struct mag *m)
 {
-    if (m->app != NULL)
-        (void)kui_magnify(m->app, m->want_on, m->width, m->height, m->zoom_pct);
+    if (m->app == NULL)
+        return;
+    int err = kui_magnify(m->app, m->want_on, m->width, m->height, m->zoom_pct);
+    if (err < 0) {
+        /* Audit 17 L15: the ask never left, so no answer will come: the
+         * switch shows what is true and the reason is said, rather than
+         * "Turning the lens on..." for ever. */
+        m->answered = true;
+        m->want_on = m->shown;
+        snprintf(m->notice, sizeof m->notice, "Can't ask for the lens: %s.",
+                 error_name(err));
+    }
 }
 
 void mag_set_on(struct mag *m, bool on)

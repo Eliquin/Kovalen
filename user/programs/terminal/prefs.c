@@ -5,7 +5,7 @@
  *
  *   [appearance] scheme, font_size, cursor, cursor_blink
  *   [behavior]   scrollback, bell_flash, bell_sound, copy_on_select,
- *                right_click
+ *                right_click, paste_warning
  *   [window]     width, height (remembered when the window closes)
  *
  * Every value is checked: a word that isn't one of the choices, or a
@@ -29,6 +29,7 @@ void prefs_defaults(struct prefs *p)
     p->bell_flash = true;
     p->bell_sound = false;
     p->copy_on_select = false;
+    p->paste_warning = true;            /* audit 17 F3: on, as in Windows Terminal */
     p->right_click = RIGHT_CLICK_MENU;
     p->width = 0;                       /* 0: 90 x 28 cells */
     p->height = 0;
@@ -97,6 +98,7 @@ void prefs_load(struct prefs *p, struct settings *s)
     p->bell_flash = settings_get_bool(s, "behavior", "bell_flash", p->bell_flash);
     p->bell_sound = settings_get_bool(s, "behavior", "bell_sound", p->bell_sound);
     p->copy_on_select = settings_get_bool(s, "behavior", "copy_on_select", p->copy_on_select);
+    p->paste_warning = settings_get_bool(s, "behavior", "paste_warning", p->paste_warning);
     prefs_parse_right_click(settings_get_string(s, "behavior", "right_click", ""),
                             &p->right_click);
     p->width = (int32_t)settings_get_int_in(s, "window", "width", 0, 200, 8192);
@@ -127,6 +129,8 @@ int prefs_store(const struct prefs *p, const struct prefs *was, struct settings 
         KEEP(settings_set_bool(s, "behavior", "bell_sound", p->bell_sound));
     if (CHANGED(copy_on_select))
         KEEP(settings_set_bool(s, "behavior", "copy_on_select", p->copy_on_select));
+    if (CHANGED(paste_warning))
+        KEEP(settings_set_bool(s, "behavior", "paste_warning", p->paste_warning));
     if (CHANGED(right_click))
         KEEP(settings_set_string(s, "behavior", "right_click",
                                  prefs_right_click_name(p->right_click)));

@@ -54,6 +54,7 @@
  * would switch off Ctrl+C, the person's way to stop it, or echo), and
  * not read or type into a terminal window: console_refusal, in the gate.
  */
+#include "security/agent_private.h"
 #include "security/agents.h"
 #include "security/security.h"
 #include "proc/process.h"
@@ -325,6 +326,12 @@ static int folder_grant_locked(struct agent *a, const struct filesystem *fs, uin
                                bool *read_only)
 {
     *read_only = false;
+    /* Audit 17 F5: a folder the system keeps for the person that names
+     * files from everywhere (Search's index) is no grant's
+     * (security/agent_private.h). Case folded where some file system the
+     * path crosses could ignore case: refusing more is the safe side. */
+    if (agent_private_path(relative, true))
+        return -1;
     for (uint32_t i = 0; i < a->grant_count; i++) {
         struct kgrant *k = &a->grants[i];
         if (k->g.kind != AGENT_GRANT_FOLDER || k->fs != fs || k->serial != serial)
@@ -371,11 +378,13 @@ int agent_file_check(const struct cred *c, struct filesystem *fs, const char *re
      * named as the VFS saw it: the volume and the path inside it. */
     char target[sizeof ((struct agent_record *)0)->target];
     ksnprintf(target, sizeof target, "%s:/%s", fs->type != NULL ? fs->type : "?", relative);
+    bool private_place = agent_private_path(relative, true);
     record(c->agent, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES,
            a == NULL ? AGENT_RULE_REMOVED
            : read_only ? AGENT_RULE_FOLDER_READ_ONLY : AGENT_RULE_FOLDER_OUTSIDE,
            0, c->uid, target,
            a == NULL ? "refused: no such agent (removed)"
+           : private_place ? "refused: the person's alone, no grant covers it"
            : read_only ? "refused: its grant here is read-only"
                        : "refused: outside its folder grants");
     return -EACCES;

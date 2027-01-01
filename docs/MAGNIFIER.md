@@ -41,7 +41,14 @@ the zoom shown in the lens's corner**.
   sliders and keeps the new values (`mag_person_keys`), so they survive
   a restart.
 - The lens comes on when the app starts, and goes when it ends. The
-  sizes and zoom are kept (`/config/magnifier.conf`, section `[lens]`).
+  sizes and zoom are kept (`/config/magnifier.conf`, section `[lens]`)
+  1.5 s after the last change and when the window closes, so a killed
+  Magnifier loses nothing (audit 17 L15).
+- After Super+Esc or a refusal the switch shows off, and turning it on
+  again asks the desktop anew (audit 17 F1: kui sends an ask equal to
+  the last one once the desktop has answered since). An ask kui refuses
+  (no `kui_magnifier`, a value out of range) is said in the window
+  instead of "Turning the lens on..." for ever.
 
 ## How it works
 
@@ -120,7 +127,9 @@ the lens away. The library: `wm_magnify()` and `WM_EVENT_MAGNIFIER`
   when it changes, the desktop's answers, an agent refused turning the
   lens on but allowed off and the sizes, a faked answer from an agent
   ignored, the settings kept and held to range, the person's keys
-  adopted without a new request (K792), and six golden images
+  adopted without a new request (K792), "on" after Super+Esc and after
+  a refusal asked anew (audit 17 F1), a refused ask said and the sizes
+  kept a moment after a change (L15), and six golden images
   (on, light, high contrast, 150%, turned off by Super+Esc, refused).
 - `make lens-host-test`: the lens's placing at every edge and corner and
   for every size and zoom, the magnified picture at 1x, 2x and 32x, the

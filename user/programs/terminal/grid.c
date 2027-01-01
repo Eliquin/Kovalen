@@ -22,8 +22,8 @@
  *   ESC ] 7 ; file://host/path BEL   the shell's working directory (new
  *                        tabs and "Open in Files" start there)
  *
- * The shell sends both at every prompt, and the title of a program while
- * it runs (src/shell/shell.c, jobs.c).
+ * The shell (/bin/kosh, user/programs/kosh) sends both at every prompt,
+ * and the title of a program while it runs.
  *
  * A full line wraps AT ONCE (the cursor goes to the next line as soon as
  * the last column is written), again like the console.
@@ -65,6 +65,9 @@ uint64_t grid_oldest(const struct grid *g)
     uint64_t kept = g->lines > g->history ? g->lines - g->history : 0;
     return kept > g->first ? kept : g->first;
 }
+
+/* The screen always fits in the ring, each line in a slot of its own. */
+_Static_assert(GRID_MAX_ROWS < GRID_HISTORY_MIN, "the screen must fit in the kept lines");
 
 static uint32_t clamp_history(uint32_t history)
 {
@@ -145,7 +148,14 @@ void grid_resize(struct grid *g, int32_t cols, int32_t rows)
     g->rows = rows;
     while (g->lines < (uint64_t)rows)
         add_line(g);
-    /* Never show lines that were dropped or never written as "history". */
+    /* A taller screen reaches back past `first` (the lines "Clear"
+     * forgot, or ones grid_set_history never copied into its new ring):
+     * show them blank, never what was there - forgotten text, or memory
+     * never written (audit 17 L5, found by the fuzzer). The screen's
+     * lines all have slots of their own (rows <= GRID_MAX_ROWS < history),
+     * so clearing them touches nothing newer. */
+    for (uint64_t line = grid_top(g); line < g->first; line++)
+        clear_line(g, line);
     if (g->first > grid_top(g))
         g->first = grid_top(g);
     g->row = (int32_t)(cursor - grid_top(g));
@@ -468,8 +478,15 @@ static void feed_byte(struct grid *g, uint8_t b)
     if (g->utf8_left > 0) {
         if ((b & 0xC0) == 0x80) {
             g->utf8 = (g->utf8 << 6) | (b & 0x3F);
-            if (--g->utf8_left == 0)
-                put_char(g, g->utf8);
+            if (--g->utf8_left == 0) {
+                /* Strictly RFC 3629 (audit 17 L6): an overlong form, a
+                 * surrogate or anything past U+10FFFF is not a character
+                 * - stored, Copy would hand invalid UTF-8 on. */
+                uint32_t c = g->utf8;
+                if (c < g->utf8_min || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF)
+                    c = 0xFFFD;
+                put_char(g, c);
+            }
             return;
         }
         g->utf8_left = 0;
@@ -482,12 +499,15 @@ static void feed_byte(struct grid *g, uint8_t b)
     } else if (b >= 0xC2 && b <= 0xDF) {
         g->utf8 = b & 0x1F;
         g->utf8_left = 1;
+        g->utf8_min = 0x80;
     } else if (b >= 0xE0 && b <= 0xEF) {
         g->utf8 = b & 0x0F;
         g->utf8_left = 2;
+        g->utf8_min = 0x800;
     } else if (b >= 0xF0 && b <= 0xF4) {
         g->utf8 = b & 0x07;
         g->utf8_left = 3;
+        g->utf8_min = 0x10000;
     } else {
         put_char(g, 0xFFFD);
     }

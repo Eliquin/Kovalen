@@ -217,7 +217,8 @@ static void results(kui_ui *ui)
     struct kui_range in;
     kui_list(ui, in, KUI_KEY("results"), .width = KUI_GROW, .height = KUI_GROW, .count = total,
              .item_height = ROW_H, .value = (int32_t)app.selected, .msg = MSG_PICK,
-             .background = KUI_TOKEN(KUI_C_EDITOR), .name = "Results")
+             .background = KUI_TOKEN(KUI_C_EDITOR), .name = "Results",
+             .flags = KUI_PERSON_ONLY)      /* opening runs programs (audit 17) */
         for (uint32_t i = in.first; i < in.first + in.count && i < total; i++)
             if (i - in.first < ROWS_SHOWN)
                 row(ui, i, i - in.first);
@@ -249,7 +250,7 @@ static void menu(kui_ui *ui)
         return;
     kui_menu(ui, .key = kui_key_n("menu", app.menu_generation), .msg = MSG_MENU,
              .placement = KUI_PLACE_AT, .at_x = app.menu_x, .at_y = app.menu_y,
-             .width = KUI_FIXED(280), .name = "Search") {
+             .width = KUI_FIXED(280), .name = "Search", .flags = KUI_PERSON_ONLY) {
         for (int i = 0; i < MENU_COUNT; i++)
             kui_menu_item(ui, menu_labels[i], KUI_KEY_N("item", (uint64_t)i),
                           .msg = MSG_COMMAND, .value = i, .detail = menu_keys[i]);

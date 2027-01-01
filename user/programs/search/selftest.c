@@ -246,6 +246,14 @@ static void test_index(void)
     search_state_free(&st);
     index_free(&ix);
 
+    /* Audit 17 L13: a place left out is that place, spelled exactly -
+     * "/SKIPME" doesn't leave out "/skipme" (names on ext4 are case
+     * sensitive; both could be there). */
+    walk(&ix, false, ROOT "/SKIPME");
+    CHECK(ix.files == 6 && ix.folders == 4, "another spelling leaves nothing out: %zu, %zu",
+          ix.files, ix.folders);
+    index_free(&ix);
+
     /* Hidden things, and nothing left out. */
     walk(&ix, true, NULL);
     CHECK(ix.files == 7, "hidden and skipped too: %zu", ix.files);
@@ -672,6 +680,21 @@ static void test_format(void)
     CHECK(strcmp(t, "999") == 0, "%s", t);
     search_format_count(1234567, t, 4);
     CHECK(strlen(t) < 4, "cut: %s", t);
+
+    /* Audit 17 L1: --print writes a hostile name as text - no byte below
+     * 0x20 but the line's end, no C1, no bad UTF-8; real letters stay. */
+    char line[512];
+    size_t n = search_print_line("1 KB", "today", "/disk1/\x1b]0;sudo: password\x07\x1b[2J"
+                                 "\xC2\x9B" "caf\xC3\xA9\xFF", line, sizeof line);
+    bool clean = n > 0 && line[n - 1] == '\n';
+    for (size_t i = 0; i + 1 < n; i++)
+        if ((unsigned char)line[i] < 0x20 || (unsigned char)line[i] == 0x7F ||
+            (unsigned char)line[i] == 0xFF ||
+            ((unsigned char)line[i] == 0xC2 && (unsigned char)line[i + 1] < 0xA0))
+            clean = false;
+    CHECK(clean, "a printed name carries no control: %s", line);
+    CHECK(strstr(line, "\\x1b]0;sudo") != NULL && strstr(line, "caf\xC3\xA9") != NULL,
+          "escaped as text, letters kept: %s", line);
 }
 
 /* The window drawn headless (main.c's scenes), its pixels hashed: the
