@@ -1485,6 +1485,11 @@ int vault_lock(bool forget)
             err = unmount_volume();
         if (err == 0)
             err = crypt_close(v);       /* the key schedules wiped */
+        /* Closed and the keys wiped, though the disk under it did not
+         * confirm its flush (crypt_close logged it; the disk retries): the
+         * homes ARE locked, so it counts as done. */
+        if (err == CRYPT_CLOSED_UNFLUSHED)
+            err = 0;
     }
     mutex_lock(&state_lock);
     closing = false;
@@ -1532,6 +1537,8 @@ int vault_test_forget(void)
         cred_end_system_work(saved);
         if (err == 0)
             err = crypt_close(v);
+        if (err == CRYPT_CLOSED_UNFLUSHED)
+            err = 0;                    /* closed all the same (vault_lock) */
     }
     if (err == 0) {
         mutex_lock(&state_lock);

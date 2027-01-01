@@ -193,7 +193,13 @@ void crypt_get_info(struct crypt_volume *v, struct crypt_info *out);
 /* Close: synced, the disk unregistered, the keys wiped. -EBUSY while it
  * is mounted (in use); -EIO while the volume keeps writes the disk under
  * it refused (block.h, WHEN WRITES FAIL: retry or discard them first -
- * closing would throw them away). */
+ * closing would throw them away). CRYPT_CLOSED_UNFLUSHED (positive: it IS
+ * closed, the keys wiped) when the disk under it refused its cache flush
+ * twice: the writes reached that disk but may still sit in its own cache;
+ * the disk keeps its flush due and its flusher tries again (block.c,
+ * sync_disks), which needs no key - so keeping the volume open would only
+ * keep the keys in memory (outside review of src/block, BLOCK-01). */
+#define CRYPT_CLOSED_UNFLUSHED 1
 int  crypt_close(struct crypt_volume *v);
 /* At power-off, after everything is unmounted and synced: wipe every
  * open volume's keys (they stay registered, unusable: reads fail with
