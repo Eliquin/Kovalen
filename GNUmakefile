@@ -2211,6 +2211,9 @@ distclean: clean
 	rm -rf $(LIMINE_DIR) $(SHIM_DIR)
 
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
+# The release kernel's own copies (build/obj-release) too: without them a
+# header change left a stale release object linked into the signed kernel.
+-include $(patsubst build/obj/%.o,build/obj-release/%.d,$(RELEASE_VARIANT_OBJECTS))
 -include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \
          $(patsubst %,build/user/programs/%.d,$(SINGLE_PROGRAMS)) \
          $(FOLDER_PROGRAM_OBJECTS:.o=.d) \
