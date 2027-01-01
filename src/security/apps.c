@@ -87,6 +87,17 @@ bool apps_available(void)
     return yes;
 }
 
+/* For the test runner (K1311): the place for apps now (to put it back
+ * after a test that stopped half-way). dir[FILE_PATH_MAX]. */
+bool apps_test_get(struct filesystem **fs_out, char *dir)
+{
+    mutex_lock(&apps_mutex);
+    *fs_out = apps_fs;
+    strlcpy(dir, apps_dir, FILE_PATH_MAX);
+    mutex_unlock(&apps_mutex);
+    return *fs_out != NULL;
+}
+
 /* ------------------------------------------------------- file helpers -- */
 
 static int join(char *out, const char *a, const char *b)

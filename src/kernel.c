@@ -82,6 +82,7 @@
 #include "mm/memory.h"
 #include "mm/pmm.h"
 #include "mm/reclaim.h"
+#include "mm/compressed.h"
 #include "mm/vmm.h"
 #include "mm/kheap.h"
 #include "arch/x86_64/mce.h"
@@ -601,6 +602,9 @@ static void step_storage(void)
     /* From now on, RAM short means the page cache's and the block cache's
      * clean pages are given back first (mm/reclaim.h). */
     reclaim_init();
+    /* And the compressed pool's bookkeeping exists before RAM is short
+     * (K1175): its first use comes exactly then. */
+    compressed_init();
     static const struct boot_stage_work works[] = {
         { "ahci", "ahci", start_ahci, &disks_sata, 0 },
         { "nvme", "nvme", start_nvme, &disks_nvme, 0 },

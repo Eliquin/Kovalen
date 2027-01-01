@@ -195,12 +195,21 @@ def current():
 
         def fields(record):
             out = []
+            # The members of an anonymous union or structure inside it
+            # (clang lists them as IndirectFieldDecl): their types are
+            # locked too (K1243: a field moved into a union keeps its
+            # type's entry, so the move is seen as the addition it is).
+            inside = {}
+            for child in record.get("inner", []):
+                if child.get("kind") == "RecordDecl" and not child.get("name"):
+                    for name, qual in fields(child):
+                        inside.setdefault(name, qual)
             for child in record.get("inner", []):
                 if child.get("kind") == "FieldDecl" and child.get("name") and not child.get("isBitfield"):
                     ty = child.get("type", {})
                     out.append((child["name"], ty.get("desugaredQualType", ty.get("qualType"))))
                 elif child.get("kind") == "IndirectFieldDecl" and child.get("name"):
-                    out.append((child["name"], None))
+                    out.append((child["name"], inside.get(child["name"])))
             return out
 
         walk(ast)

@@ -660,6 +660,22 @@ int process_handle_fault(struct process *p, uintptr_t address, bool write, bool 
     }
 }
 
+/* K1243: does a region cover `address` whose protection refuses this
+ * access (SIGNAL_FAULT_PROTECTION: SEGV_ACCERR), as process_handle_fault's
+ * -EACCES decides? False with no region there (SEGV_MAPERR). */
+bool process_fault_refused_by_protection(struct process *p, uintptr_t address, bool write,
+                                         bool exec)
+{
+    if (rwsem_held_by_me(&p->memory_lock))
+        return false;
+    rwsem_read_lock(&p->memory_lock);
+    struct vm_region *r = p->space != NULL ? find_region(p, address) : NULL;
+    uint32_t need = write ? MEMORY_WRITE : exec ? MEMORY_EXEC : MEMORY_READ;
+    bool refused = r != NULL && !(r->prot & need);
+    rwsem_read_unlock(&p->memory_lock);
+    return refused;
+}
+
 /* ---------------------------------------------------- making regions -- */
 
 struct region_spec {

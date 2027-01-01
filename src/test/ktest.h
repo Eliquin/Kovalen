@@ -219,14 +219,23 @@ void ktest_watch_stop(void);
  * after each one (ktest.c): the other CPUs paused, interrupts off, the
  * thread acting as another account, a fault-injection switch or test hook
  * still armed (ktest_knobs.c), programs it started still running (killed
- * after a grace period). Spinlocks still held can't be put back: a panic.
+ * after a grace period), the security store or the place for apps moved
+ * onto a test's own file system under /tmp (put back as they were, K1311:
+ * the next test removes that folder). Spinlocks still held can't be put
+ * back: a panic.
  * ktest_leftovers_before records what runs before; ktest_leftovers_check
  * puts things back and writes what it found into what[size] (one line
  * per kind); the count of kinds found is returned (0: clean).
  */
+struct filesystem;
 struct ktest_leftovers {
     int64_t  max_pid;                   /* the newest program before it    */
     uint64_t max_thread_id;             /* the newest kernel thread        */
+    struct filesystem *store_fs;        /* the security store before it    */
+    char     store_mount[256];          /* FILE_PATH_MAX                   */
+    char     store_folder[256];
+    struct filesystem *apps_fs;         /* the place for apps before it    */
+    char     apps_dir[256];
 };
 void   ktest_leftovers_before(struct ktest_leftovers *before);
 size_t ktest_leftovers_check(const struct ktest_leftovers *before, char *what, size_t size,

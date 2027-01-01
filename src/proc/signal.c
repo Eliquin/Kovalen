@@ -1072,6 +1072,17 @@ bool signal_fault(struct interrupt_frame *frame, uint64_t fault_address)
     info.code = SIGNAL_FROM_FAULT;
     info.status = (int32_t)frame->vector;
     info.fault_address = frame->vector == 14 ? fault_address : frame->rip;
+    if (frame->vector == 14) {
+        /* K1243: what was tried (the CPU's error code), and whether a
+         * mapping is there that refuses it (SEGV_ACCERR) or none
+         * (SEGV_MAPERR). */
+        bool write = (frame->error_code & SIGNAL_FAULT_WRITE) != 0;
+        bool fetch = (frame->error_code & SIGNAL_FAULT_FETCH) != 0;
+        info.fault_flags = (uint32_t)frame->error_code &
+                           (SIGNAL_FAULT_PRESENT | SIGNAL_FAULT_WRITE | SIGNAL_FAULT_FETCH);
+        if (process_fault_refused_by_protection(p, fault_address, write, fetch))
+            info.fault_flags |= SIGNAL_FAULT_PROTECTION;
+    }
     if (push_frame(frame, sig, &info, &action, old_blocked))
         return true;
     /* No room for the frame: put the mask back and crash as before. */

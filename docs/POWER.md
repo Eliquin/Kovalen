@@ -380,8 +380,9 @@ shutdown is on its way the kernel console takes no commands, and kernel
 disk work (`power_hold`), new programs and disk jobs are refused with
 `ESHUTTINGDOWN` (142, "the computer is shutting down"; K1106, app
 interface v1.8): a program or agent can tell it from an ordinary busy
-resource (`EBUSY`) and knows not to try again. musl programs see `EBUSY`
-(docs/MUSL.md). A second shutdown request (`INIT_POWER`) still answers
+resource (`EBUSY`) and knows not to try again. musl programs see the
+same `ESHUTTINGDOWN` (their `<errno.h>` and `strerror` name it; K1281,
+docs/MUSL.md). A second shutdown request (`INIT_POWER`) still answers
 `EBUSY`: it joins the one on its way, which is not a refusal.
 
 **A failed final write is said (K1104).** The storage phase keeps the
