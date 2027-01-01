@@ -43,8 +43,20 @@ bool storage_system_disk_allowed(const struct block_device *dev, const char **wh
 /* The same, and the first volume allowed is pinned for the rest of the
  * boot (storage.c, "THE PIN"): what mounts at /disk and the homes ask. */
 bool storage_system_disk_take(const struct block_device *dev, const char **why);
-/* Tests only: begin - the pin and the boot's twin mark are put aside
- * (cleared); end - put back. */
+/* Why the rule refused volumes this boot (K1412 L4): the STORAGE_REFUSED_*
+ * bits, only ever added. The login screen says the strongest when the
+ * accounts are in memory (session.c, LOGIN_FLAG_DISK_*). */
+#define STORAGE_REFUSED_TWINS     1u    /* two disks carry the boot disk's id */
+#define STORAGE_REFUSED_SWAPPED   2u    /* not the volume this boot pinned    */
+#define STORAGE_REFUSED_UNKNOWN   4u    /* the boot disk isn't known (network,
+                                         * the boot loader didn't say)       */
+#define STORAGE_REFUSED_ELSEWHERE 8u    /* not on the disk Kovalen started
+                                         * from                              */
+#define STORAGE_REFUSED_OUTSIDE   16u   /* a CD/DVD start: not a disk inside
+                                         * the computer                      */
+uint32_t storage_system_disk_refusals(void);
+/* Tests only: begin - the pin, the boot's twin mark and the refusals are
+ * put aside (cleared); end - put back. */
 void storage_test_identity(bool begin);
 void storage_service_mode(void);
 void storage_automount(void);

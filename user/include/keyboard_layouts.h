@@ -20,6 +20,8 @@ static const struct {
     { "de", "German (QWERTZ)" },
     { "fr", "French (AZERTY)" },
     { "es", "Spanish (Spain)" },
+    { "pl", "Polish (Programmers)" },
+    { "ro", "Romanian (Programmers)" },
 };
 #define KEYBOARD_LAYOUT_COUNT ((int)(sizeof keyboard_layouts / sizeof keyboard_layouts[0]))
 

@@ -499,6 +499,22 @@ enum syscall_number {
                                          * or at the rescue console (G8)    */
 #define LOGIN_FLAG_ACCOUNTS_UNREADABLE 64u /* the accounts file can't be read:
                                          * the same, until it can be       */
+/* With LOGIN_FLAG_IN_MEMORY only: why no disk was taken for the system
+ * (K1412; the kernel's system disk rule, fs/storage.c). Several may be
+ * set; the login screen says the first in this order. None: no writable
+ * FAT32 volume was offered at all. */
+#define LOGIN_FLAG_DISK_TWINS   128u    /* two disks carry the id of the one
+                                         * Kovalen started from: neither   */
+#define LOGIN_FLAG_DISK_SWAPPED 256u    /* a disk put in for the one this
+                                         * boot took (or it can't be read) */
+#define LOGIN_FLAG_DISK_UNKNOWN 512u    /* Kovalen can't tell which disk it
+                                         * started from (the network, or the
+                                         * boot loader didn't say)         */
+#define LOGIN_FLAG_DISK_ELSEWHERE 1024u /* the FAT32 volumes seen are not on
+                                         * the disk Kovalen started from   */
+#define LOGIN_FLAG_DISK_OUTSIDE 2048u   /* started from a CD/DVD: the volumes
+                                         * seen are not on a disk inside the
+                                         * computer                        */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */

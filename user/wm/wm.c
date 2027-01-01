@@ -43,6 +43,7 @@
 #include "wm/cursor.h"
 #include "wm/choose.h"
 #include "wm/evqueue.h"
+#include "wm/island_text.h"
 #include "gfx/system.h"
 #include "gfx/damage.h"
 
@@ -1713,52 +1714,8 @@ int wm_tray_set(uint32_t id, const char *icon, const char *tooltip)
     return 0;
 }
 
-/* Copy `text` into a field of `size` bytes: -E2BIG if it doesn't fit
- * whole (an island's texts are refused, never cut silently). */
-static int island_text(char *field, size_t size, const char *text)
-{
-    if (text == NULL)
-        text = "";
-    size_t len = strlen(text);
-    if (len >= size)
-        return -E2BIG;
-    memcpy(field, text, len);           /* the rest is zero: memset below */
-    return 0;
-}
-
-int wm_island_build(uint32_t id, const struct wm_island *island, struct wm_island_set *out,
-                    uint32_t *rule)
-{
-    uint32_t dummy;
-    if (rule == NULL)
-        rule = &dummy;
-    *rule = WM_ISLAND_RULE_NONE;
-    if (island == NULL || out == NULL)
-        return -EINVAL;
-    memset(out, 0, sizeof *out);
-    out->header.type = WM_ISLAND_SET;
-    out->id = id;
-    out->kind = island->kind;
-    out->flags = island->flags;
-    /* The library's struct is zero-friendly: a message or reminder has no
-     * progress whatever the field says, and seconds_left 0 is "unknown"
-     * (the wire's values are strict: WM_ISLAND_NO_PROGRESS, _NO_TIME). */
-    bool progress = island->kind == WM_ISLAND_PROGRESS;
-    out->progress = progress ? island->progress : WM_ISLAND_NO_PROGRESS;
-    out->seconds_left = progress && island->seconds_left != 0 ? island->seconds_left
-                                                               : WM_ISLAND_NO_TIME;
-    int err = island_text(out->title, sizeof out->title, island->title);
-    if (err == 0)
-        err = island_text(out->body, sizeof out->body, island->body);
-    if (err == 0)
-        err = island_text(out->icon, sizeof out->icon, island->icon);
-    for (int b = 0; b < WM_ISLAND_BUTTONS && err == 0; b++)
-        err = island_text(out->buttons[b], sizeof out->buttons[b], island->buttons[b]);
-    if (err < 0)
-        return err;
-    *rule = wm_island_check(out, sizeof *out);
-    return *rule == WM_ISLAND_RULE_NONE ? 0 : -EINVAL;
-}
+/* wm_island_build: island_build.c (no system calls, so the host checks
+ * build the very messages programs send). */
 
 int wm_island_set(uint32_t id, const struct wm_island *island)
 {
@@ -1818,7 +1775,7 @@ int wm_media_build(const struct wm_media *media, struct wm_media_set *out, uint3
     wm_media_fit(out->title, sizeof out->title, media->title);
     wm_media_fit(out->artist, sizeof out->artist, media->artist);
     wm_media_fit(out->album, sizeof out->album, media->album);
-    int err = island_text(out->icon, sizeof out->icon, media->icon);
+    int err = wm_island_text(out->icon, sizeof out->icon, media->icon);
     if (err < 0)
         return err;
     *rule = wm_media_check(out, sizeof *out);

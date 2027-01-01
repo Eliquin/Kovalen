@@ -15,6 +15,13 @@
  * new file is checked by eye (tests/font-shots.sh) and these numbers are
  * made again (font_test --print).
  *
+ * K1449 (1 January 2027) gave the Sans, Sans Bold and Mono fonts Latin
+ * Extended-A and Romanian's ș ț Ș Ț (tools/make_font.py extend), keeping
+ * every glyph they had byte for byte. So font_golden, December's numbers,
+ * still holds for each font WITHOUT the added characters
+ * (font_before_k1449) - proof that nothing drawn before changed - and
+ * font_golden_k1449 holds for the whole font as the file has it now.
+ *
  * Header-only and plain C, so the program and the host test share it.
  */
 #ifndef GFXTEST_FONTS_H
@@ -50,6 +57,25 @@ static const struct font_golden font_golden[] = {
     { 2, 24, 0x2d40fdddbf784538ull, 0x30176e66b8d7db58ull },
 };
 #define FONT_GOLDEN_COUNT (sizeof font_golden / sizeof font_golden[0])
+/* The whole fonts since K1449 (font_test --print). */
+static const struct font_golden font_golden_k1449[] = {
+    /* style, size, content, drawn */
+    { 0, 11, 0x56a2c3e7e0f39b8full, 0xcc8185cd13d61a65ull },
+    { 0, 13, 0xc9607b5818aaf8a5ull, 0x6b0b742ee9e8f284ull },
+    { 0, 16, 0x30fd67cb84bc2ac8ull, 0x36ce9e9aa87c77aaull },
+    { 0, 20, 0xaa10c4cf5f74d264ull, 0x783ae1807c554e5bull },
+    { 0, 28, 0x2b73f340f33e9399ull, 0xefd49e6f641e8fe2ull },
+    { 1, 13, 0x00e55eb11640942aull, 0xedfb6ea1f8244cbdull },
+    { 1, 16, 0x4c98dee4447862c9ull, 0xbe3c0120376f23f3ull },
+    { 1, 20, 0x36d0dc4c75b99624ull, 0x2de70f7b558d2269ull },
+    { 1, 28, 0x46f29df9ec4b178full, 0x7cc6afce860fef6bull },
+    { 2, 12, 0x009a35140529eff8ull, 0x5c1a255f120b6db0ull },
+    { 2, 14, 0x1d4e91038be4f5ddull, 0x6baf01e0a9b4063bull },
+    { 2, 16, 0x11775f1e189ce190ull, 0x183c95d7bab0e3d7ull },
+    { 2, 20, 0x8b9c1a58413e3c77ull, 0xc1d8c9b4a242b617ull },
+    { 2, 24, 0xd8202ad5b9eb6145ull, 0x7a4c1706cb9e00c9ull },
+};
+_Static_assert(sizeof font_golden_k1449 == sizeof font_golden, "one entry per font");
 
 /* The Display file (/res/fonts/display.kfp, December 2026): the lock
  * screen's clock, Inter Display Regular 120, digits only. Kept apart from
@@ -68,6 +94,43 @@ static const struct font_golden font_golden_faces[] = {
 };
 #define FONT_GOLDEN_FACES (sizeof font_golden_faces / sizeof font_golden_faces[0])
 #endif
+
+/* Was `cp` added by K1449? Latin Extended-A but the seven the fonts had
+ * before (Œ œ Š š Ÿ Ž ž), and ș ț Ș Ț. */
+static inline bool font_added_by_k1449(uint32_t cp)
+{
+    if (cp == 0x0152 || cp == 0x0153 || cp == 0x0160 || cp == 0x0161 || cp == 0x0178 ||
+        cp == 0x017D || cp == 0x017E)
+        return false;
+    return (cp >= 0x0100 && cp <= 0x017F) || (cp >= 0x0218 && cp <= 0x021B);
+}
+
+/* `f` without the characters K1449 added, in *out (its glyph table in
+ * `table`, `max` entries): the font as it was before, if K1449 kept every
+ * glyph (the bitmaps are shared; the added ones come after the old ones in
+ * them, and every index below U+0100 - the Latin-1 table, '?' - is as it
+ * was, since every added character sorts after U+00FF). False if the
+ * table is too small. */
+static inline bool font_before_k1449(const struct gfx_font *f, struct gfx_glyph *table,
+                                     size_t max, struct gfx_font *out)
+{
+    size_t n = 0;
+    uint16_t fallback = f->fallback;
+    for (uint32_t i = 0; i < f->glyph_count; i++) {
+        if (font_added_by_k1449(f->glyphs[i].codepoint))
+            continue;
+        if (n == max)
+            return false;
+        if (i == f->fallback)
+            fallback = (uint16_t)n;
+        table[n++] = f->glyphs[i];
+    }
+    *out = *f;
+    out->glyphs = table;
+    out->glyph_count = (uint16_t)n;
+    out->fallback = fallback;
+    return true;
+}
 
 #define FONT_DRAW_W 640
 #define FONT_DRAW_H 400

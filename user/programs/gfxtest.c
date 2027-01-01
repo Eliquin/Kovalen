@@ -476,14 +476,19 @@ static void test_font_pack(void)
     EXPECT(gfx_font_exact(GFX_FONT_SANS, 20)->size, 20);
     EXPECT(gfx_font_exact(GFX_FONT_MONO, 18)->size, 16);      /* not in the file: nearest */
 
-    /* Pixel for pixel what the compiled-in fonts drew (gfxtest_fonts.h). */
+    /* Pixel for pixel what the compiled-in fonts drew (gfxtest_fonts.h):
+     * without K1449's added letters as in December, whole as K1449 made. */
     uint32_t *pixels = malloc(FONT_DRAW_W * FONT_DRAW_H * sizeof *pixels);
+    static struct gfx_glyph table[GFX_FONT_PACK_MAX_GLYPHS];
     EXPECT(pixels != NULL, 1);
     for (size_t i = 0; pixels != NULL && i < FONT_GOLDEN_COUNT; i++) {
-        const struct font_golden *g = &font_golden[i];
+        const struct font_golden *g = &font_golden[i], *whole = &font_golden_k1449[i];
         const struct gfx_font *f = gfx_font_exact((enum gfx_font_style)g->style, g->size);
-        if (f->size != g->size || font_golden_content(f) != g->content ||
-            font_golden_drawn(f, pixels) != g->drawn) {
+        struct gfx_font before;
+        if (f->size != g->size || !font_before_k1449(f, table, GFX_FONT_PACK_MAX_GLYPHS, &before) ||
+            font_golden_content(&before) != g->content ||
+            font_golden_drawn(&before, pixels) != g->drawn ||
+            font_golden_content(f) != whole->content || font_golden_drawn(f, pixels) != whole->drawn) {
             printf("gfxtest: FAILED: font %d/%d is not the font that was compiled in\n",
                    g->style, g->size);
             failures++;

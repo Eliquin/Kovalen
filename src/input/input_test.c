@@ -263,6 +263,73 @@ KTEST(keymap_french_and_spanish)
     KCHECK_EQ(type_key(es, &st, KEY_EQUAL, MOD_LEFT_SHIFT, NULL), 0xBF); /* ¿ */
 }
 
+/* K1449: Polish and Romanian (Programmers): the US keys, the national
+ * letters on AltGr, their capitals with Shift+AltGr or Caps Lock, and
+ * every other key as on the US layout. */
+KTEST(keymap_polish_and_romanian_put_their_letters_on_altgr)
+{
+    struct keymap_state st = { 0 };
+    const struct keymap *pl = keymap_find("pl"), *ro = keymap_find("ro");
+    const struct keymap *us = keymap_find("us");
+    KCHECK(pl != NULL && ro != NULL && us != NULL);
+    KCHECK(keymap_has_altgr(pl) && keymap_has_altgr(ro));
+    static const struct { uint16_t key; uint32_t lower, upper; } pl_letters[] = {
+        { KEY_A, 0x105, 0x104 }, { KEY_C, 0x107, 0x106 }, { KEY_E, 0x119, 0x118 },
+        { KEY_L, 0x142, 0x141 }, { KEY_N, 0x144, 0x143 }, { KEY_O, 0xF3, 0xD3 },
+        { KEY_S, 0x15B, 0x15A }, { KEY_X, 0x17A, 0x179 }, { KEY_Z, 0x17C, 0x17B },
+    }, ro_letters[] = {
+        { KEY_A, 0x103, 0x102 }, { KEY_Q, 0xE2, 0xC2 }, { KEY_I, 0xEE, 0xCE },
+        { KEY_S, 0x219, 0x218 }, { KEY_T, 0x21B, 0x21A },           /* comma below */
+    };
+    for (int layout = 0; layout < 2; layout++) {
+        const struct keymap *m = layout == 0 ? pl : ro;
+        size_t n = layout == 0 ? sizeof pl_letters / sizeof pl_letters[0]
+                               : sizeof ro_letters / sizeof ro_letters[0];
+        for (size_t i = 0; i < n; i++) {
+            uint16_t key = layout == 0 ? pl_letters[i].key : ro_letters[i].key;
+            uint32_t lower = layout == 0 ? pl_letters[i].lower : ro_letters[i].lower;
+            uint32_t upper = layout == 0 ? pl_letters[i].upper : ro_letters[i].upper;
+            KCHECK_EQ(type_key(m, &st, key, MOD_RIGHT_ALT, NULL), lower);
+            KCHECK_EQ(type_key(m, &st, key, MOD_RIGHT_ALT | MOD_LEFT_SHIFT, NULL), upper);
+            KCHECK_EQ(type_key(m, &st, key, MOD_RIGHT_ALT | MOD_CAPS_LOCK, NULL), upper);
+            KCHECK_EQ(type_key(m, &st, key, MOD_RIGHT_ALT | MOD_CAPS_LOCK | MOD_LEFT_SHIFT,
+                               NULL), lower);
+            KCHECK_EQ(keymap_upper(lower), upper);
+            /* The key alone, and as a shortcut (Ctrl, left Alt): the letter. */
+            KCHECK_EQ(type_key(m, &st, key, 0, NULL), type_key(us, &st, key, 0, NULL));
+            KCHECK_EQ(type_key(m, &st, key, MOD_LEFT_ALT, NULL), type_key(us, &st, key, 0, NULL));
+            KCHECK_EQ(type_key(m, &st, key, MOD_CTRL, NULL), type_key(us, &st, key, 0, NULL));
+        }
+        /* Every key's plain and Shift characters are the US ones. */
+        for (uint16_t key = 0; key < KEY_COUNT; key++) {
+            for (unsigned level = 0; level < 2; level++)
+                KCHECK_EQ(keymap_level(m, key, level, NULL), keymap_level(us, key, level, NULL));
+        }
+        KCHECK_EQ(st.dead, 0);                  /* no dead keys */
+    }
+    KCHECK_EQ(type_key(pl, &st, KEY_U, MOD_RIGHT_ALT, NULL), 0x20AC);     /* € */
+    KCHECK_EQ(type_key(pl, &st, KEY_U, MOD_RIGHT_ALT | MOD_CAPS_LOCK, NULL), 0x20AC);
+    KCHECK_EQ(type_key(pl, &st, KEY_B, MOD_RIGHT_ALT, NULL), 0);          /* nothing there */
+    KCHECK_EQ(type_key(pl, &st, KEY_GRAVE, MOD_LEFT_SHIFT, NULL), '~');   /* not dead here */
+    KCHECK_EQ(type_key(pl, &st, KEY_KP_PERIOD, MOD_NUM_LOCK, NULL), ',');
+    /* Caps Lock on AltGr only where the layout says so: uk as before. */
+    const struct keymap *uk = keymap_find("uk");
+    KCHECK(uk != NULL);
+    KCHECK_EQ(type_key(uk, &st, KEY_A, MOD_RIGHT_ALT | MOD_CAPS_LOCK, NULL), 0xE1);
+    /* keymap_upper over Latin Extended-A: each pair, and the letters
+     * without a capital of their own. */
+    KCHECK_EQ(keymap_upper(0x101), 0x100);
+    KCHECK_EQ(keymap_upper(0x100), 0x100);
+    KCHECK_EQ(keymap_upper(0x131), 0x131);                      /* ı */
+    KCHECK_EQ(keymap_upper(0x138), 0x138);                      /* ĸ */
+    KCHECK_EQ(keymap_upper(0x13A), 0x139);                      /* ĺ */
+    KCHECK_EQ(keymap_upper(0x149), 0x149);                      /* ŉ */
+    KCHECK_EQ(keymap_upper(0x14B), 0x14A);                      /* ŋ */
+    KCHECK_EQ(keymap_upper(0x17F), 0x17F);                      /* ſ */
+    KCHECK_EQ(keymap_upper(0x17E), 0x17D);                      /* ž */
+    KCHECK_EQ(keymap_upper(0x178), 0x178);                      /* Ÿ */
+}
+
 /* ----------------------------------------------------- tty bytes -- */
 
 static size_t translate(uint16_t key, uint32_t codepoint, uint32_t mods,

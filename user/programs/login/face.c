@@ -101,6 +101,16 @@ void login_face_look_default(struct login_face_look *l, bool high_contrast, uint
     l->text_size = login_text_size(text_size);
 }
 
+/* K1375 (decided, 1 January 2027): the locked screen shows no media
+ * controls and no track title, because a locked screen doesn't show what
+ * the person is doing. What the curtain knows of the person's session is
+ * this struct and nothing else (the secure screen is nobody, on its own
+ * display, with no connection to the desktop's media sessions); a field
+ * added here is a new thing shown on a locked screen and needs the same
+ * decision first. */
+_Static_assert(sizeof(struct login_lock_look) == 12,
+               "the curtain's look: week start, date format, clock, high contrast only (K1375)");
+
 bool login_face_look_from_lock(const struct login_lock_look *given,
                                struct login_face_look *l)
 {

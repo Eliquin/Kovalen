@@ -480,11 +480,18 @@ static void draw(void)
     draw_field(s, !busy && field()[0] != '\0' && (step != STEP_PASSWORD || waiting_ms() == 0));
     draw_hint(s);
 
-    if (info.flags & LOGIN_FLAG_IN_MEMORY)
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(16, s->height - 16 - BUTTON_H,
-                                                       s->width / 2, BUTTON_H),
-                         "No FAT32 disk: accounts and files are kept in memory until shutdown.",
-                         GFX_ALIGN_LEFT, pal.text);
+    /* Accounts in memory: said with the kernel's reason (K1412), wrapped
+     * to half the width, ending where the power buttons end (two lines at
+     * 100 % text, at most four at 150 %: tests/host/login_test.c). */
+    const char *memory = login_memory_line(info.flags);
+    if (memory != NULL) {
+        int32_t h = gfx_text_wrapped_height(fonts.small, memory, s->width / 2);
+        if (h > 4 * fonts.small->line_height)
+            h = 4 * fonts.small->line_height;
+        gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(16, s->height - 16 - h,
+                                                            s->width / 2, h),
+                              memory, GFX_ALIGN_LEFT, pal.text);
+    }
 
     /* Which build this is, above the power buttons (version.c). */
     login_draw_version(s, s->width - 16, power_rect(0).y - 12);

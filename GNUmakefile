@@ -1541,6 +1541,22 @@ build/host/islands_test: tests/host/islands_test.c user/lib/islands.c user/inclu
 islands-host-test: build/host/islands_test
 	@printf '==> host check: '; build/host/islands_test
 host-tests: islands-host-test
+# fetch's download island (K1322; user/musl/programs/fetch_island.c): who
+# may show one (never an agent, never -q), when, its words and ring, and
+# every island - random names and sizes included - built by the library's
+# wm_island_build (user/wm/island_build.c) and passing the desktop's check.
+build/host/fetch_island_test: tests/host/fetch_island_test.c user/musl/programs/fetch_island.c                               user/musl/programs/fetch_island.h user/wm/island_build.c                               user/wm/island.c user/wm/protocol.h user/wm/wm.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DISLAND_BUILD_HOST -Iuser/include -Iuser -Isrc \
+	    -Iuser/musl/programs -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/fetch_island_test.c user/musl/programs/fetch_island.c \
+	    user/wm/island_build.c user/wm/island.c -o $@
+.PHONY: fetch-island-host-test
+fetch-island-host-test: build/host/fetch_island_test
+	@printf '==> host check: '; build/host/fetch_island_test
+host-tests: fetch-island-host-test
 # The Applications launcher's settings and snug size (user/lib/
 # launcher_prefs.c, K1030-K1033): defaults, hostile values, the safe
 # minimum of Lock and Power, sizes for few and many apps, random rooms.

@@ -232,7 +232,7 @@ component inter "Inter" "not recorded (2016-2023)" "SIL Open Font License 1.1" \
     "the sans-serif fonts of the graphical programs (/res/fonts/fonts.kfp and two built-in sizes)" \
     "https://github.com/rsms/inter (drawn into bitmaps by tools/make_font.py)" \
     < fonts/LICENSE-Inter.txt
-component jetbrains-mono "JetBrains Mono" "not recorded (2020)" "Apache License 2.0" \
+component jetbrains-mono "JetBrains Mono" "2020 release and 2.304 (K1449's letters)" "Apache License 2.0 and SIL Open Font License 1.1" \
     "the monospaced font of the graphical programs (/res/fonts/fonts.kfp and two built-in sizes)" \
     "https://github.com/JetBrains/JetBrainsMono (drawn into bitmaps by tools/make_font.py)" \
     < fonts/LICENSE-JetBrainsMono.txt
