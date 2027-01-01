@@ -3,10 +3,11 @@
 
     version_corner_check.py SHOT.ppm login|lock|first [SHOT.ppm ...]
 
-The login and lock screens show which Kovalen this is in their bottom
-right corner (user/programs/login/version.c): three lines of light text,
-above the Restart / Shut down buttons on the login screen, in the corner
-itself on the lock screen. This counts the light pixels where those
+The login screen shows which Kovalen this is in its bottom right corner
+(user/programs/login/version.c): three lines of light text, above the
+Restart / Shut down buttons. The lock screen must NOT (K1443, audit 16
+R2-10: a locked screen doesn't tell anyone at the keyboard the exact
+build; the version stays on the login screen and in Settings > About). This counts the light pixels where those
 lines go; too few means they are missing. "first" is the login
 screen's first stage (owner, 25 December 2026): only the Log in button
 and the corner row, so the version must NOT be there (the row sits
@@ -23,7 +24,7 @@ from PIL import Image
 # the buttons (34 high, 16 from the bottom); lock: 18 and 14.
 AREAS = {
     "login": (340, 128, 16, 62),
-    "lock": (340, 80, 18, 12),
+    "lock": (340, 80, 18, 12),      # where it was before K1443: to be empty
     "first": (340, 128, 16, 62),    # the login screen's area, to be empty
 }
 MIN_LIGHT = 150     # the three lines have about 450; an empty corner none
@@ -45,9 +46,10 @@ def main():
     bad = []
     for path, where in zip(args[::2], args[1::2]):
         n = light_pixels(path, where)
-        if where == "first":
+        if where in ("first", "lock"):
             if n >= MIN_LIGHT:
-                bad.append(f"{path}: the first stage shows the version ({n} light pixels)")
+                what = "the first stage" if where == "first" else "the lock screen (K1443)"
+                bad.append(f"{path}: {what} shows the version ({n} light pixels)")
         elif n < MIN_LIGHT:
             bad.append(f"{path}: the version is not in the corner ({n} light pixels)")
     if bad:
