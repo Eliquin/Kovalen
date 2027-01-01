@@ -170,8 +170,10 @@ followed by a resume. Rules that the tests settled:
   only Keep both or Skip are offered, and its source is never deleted.
 - Replace with the Trash: the old file is first renamed, confined, to
   the job's hidden name `.kt-JOB-ITEM.old` in the same folder, checked
-  against what the person decided on, and only that name is given to
-  the Trash. A Trash on another volume is not used (the old file is
+  against what the person decided on; then the new file takes the name,
+  and only then is the hidden name given to the Trash (K1451: a failed
+  rename puts the old file back and leaves nothing in the Trash without
+  the job's record of it; a Trash that refuses puts both back). A Trash on another volume is not used (the old file is
   removed once the new one is in place), so a Replace on a USB stick
   never fills the home disk. A file changed at the last instant is put
   back and asked about again. A link is placed the same way.
@@ -587,7 +589,11 @@ Before writing to a journal with such a tail, transferk cuts the tail
 away (a safe replace). transferk keeps each job's last seal line as it
 read or wrote it (its mark): a sealed append goes on only from that very
 file - one put back to an older sealed copy while transferk runs is
-refused, as is a file at a new job's number or a journal gone. The
+refused, as is a file at a new job's number or a journal gone. A write
+that reports an error may still have reached the disk whole (a USB or
+ext4 error after the bytes): its seal line is kept as the mark's pending
+one, and a file that ends with it is taken as transferk's own at the
+next append; a reseal whose save reports an error is read back (K1457). The
 program key can change during a session (the encrypted homes opened
 under a session bring a store with a master of its own); transferk asks
 for it again at most once a second while a job writes, and on a change

@@ -717,6 +717,26 @@ bool initk_may_stop(const struct initk_registry *r, size_t i)
     return may_stop_in(r, &v, i);
 }
 
+bool initk_may_stop_leaving(const struct initk_registry *r, size_t i)
+{
+    if (i >= r->count)
+        return false;
+    enum initk_state st = r->services[i].run.state;
+    if (st != INITK_STARTING && st != INITK_READY && st != INITK_WAITING)
+        return false;
+    /* Unlike may_stop_in, every service counts, included or not: a
+     * re-read list leaves out a service and what needs it together, and
+     * both still run (audit 16 L7). */
+    for (size_t k = 0; k < r->count; k++) {
+        if (k == i || !needs_it(&r->services[k], i))
+            continue;
+        enum initk_state o = r->services[k].run.state;
+        if (o != INITK_STOPPED && o != INITK_FAILED)
+            return false;
+    }
+    return true;
+}
+
 void initk_begin_shutdown(struct initk_registry *r)
 {
     r->shutting_down = true;

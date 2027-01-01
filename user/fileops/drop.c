@@ -172,17 +172,6 @@ uint32_t trash_drop_decide(const char *const *paths, size_t count, const char *t
                                                                                    : DROP_MOVE;
 }
 
-bool is_program_file(const char *path)
-{
-    int h = file_open(path, FILE_READ);
-    if (h < 0)
-        return false;
-    char magic[4];
-    long n = file_read(h, magic, sizeof magic);
-    handle_close(h);
-    return n == 4 && memcmp(magic, "\x7f" "ELF", 4) == 0;
-}
-
 const char *kind_icon_name(enum item_kind kind)
 {
     switch (kind) {

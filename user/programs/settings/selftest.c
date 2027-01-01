@@ -2219,6 +2219,21 @@ static void test_defaults(void)
     CHECK(cmd.flag != NULL && strcmp(cmd.flag, "--install-app") == 0);
     open_command_for("/bin/paint", KIND_PROGRAM, &cmd);
     CHECK(cmd.runs_itself && strcmp(cmd.program, "/bin/paint") == 0);
+    /* K1458: a name with a type opens by that type whatever the bytes;
+     * only a name without one runs by them. */
+    static const char elf[] = "\x7f" "ELF" "\x02\x01\x01";
+    static const char disguised[] = "/tmp/settings-defaults-test/holiday.jpg";
+    static const char bare[] = "/tmp/settings-defaults-test/tool";
+    CHECK_EQ(file_save_atomic(disguised, elf, sizeof elf - 1), 0);
+    CHECK_EQ(file_save_atomic(bare, elf, sizeof elf - 1), 0);
+    open_command_for(disguised, KIND_IMAGE, &cmd);
+    CHECK(!cmd.runs_itself && strcmp(cmd.program, "imgview") == 0);
+    CHECK(!opens_as_program(disguised, KIND_IMAGE));
+    open_command_for(bare, KIND_FILE, &cmd);
+    CHECK(cmd.runs_itself && strcmp(cmd.program, bare) == 0);
+    CHECK(opens_as_program(bare, KIND_FILE));
+    file_delete(disguised);
+    file_delete(bare);
     c.kind = DC_SYSTEM;
     strlcpy(c.value, "paint", sizeof c.value);
     CHECK_EQ(default_app_write(DT_PICTURES, &c, why, sizeof why), 0);

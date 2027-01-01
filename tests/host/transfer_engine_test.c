@@ -1941,6 +1941,29 @@ static void test_resume(void)
     te_close(&e);
     tj_free(&j);
 
+    /* K1454: a link the job tried, `done` lost, and then its source is
+     * gone and someone's other link holds the name: a copy can't tell it
+     * from its own (nothing to compare the target with), so it is not
+     * taken as the job's: the name is taken, the person is asked. */
+    world(true);
+    const char *const ln[] = { "/src/photos/link", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, ln, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+    cut = strstr(journal, "\ndone 0");
+    CHECK(cut != NULL);
+    CHECK(replay(&j, cut != NULL ? (size_t)(cut - journal) + 1 : 0) == 0);
+    CHECK(j.items[0].tried && j.items[0].kind == TJ_LINK);
+    drop(find("/src/photos/link"));
+    snprintf(find("/dst/link")->target, sizeof find("/dst/link")->target, "%s", "elsewhere");
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    te_run(&e);
+    CHECK(j.items[0].done != TJ_DONE_FOUND);
+    CHECK(j.items[0].state == TJ_ASIDE && j.items[0].reason == TJ_REASON_CONFLICT);
+    CHECK(strcmp(find("/dst/link")->target, "elsewhere") == 0);
+    te_close(&e);
+    tj_free(&j);
+
     /* A walk a crash cut short: done again, the journal written whole. */
     world(true);
     CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, &memfs) == 0);
@@ -2091,6 +2114,18 @@ static void test_trash_only_takes_hidden_names(void)
     CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, &memfs) == 0);
     CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
     CHECK(strcmp(text_of("/dst/x.txt"), "old") == 0 && !exists("/dst/.kt-77-0.old"));
+    finish(&r);
+    /* K1451: the new file's rename fails: the old file is back in its
+     * place, and never in the Trash without its `old` record. */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    add_fault(F_RENAME, "/dst/x.txt", -EACCES, 0, 1);   /* the rename in, once */
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(exists("/dst/x.txt") && strcmp(text_of("/dst/x.txt"), "old") == 0 &&
+          !exists("/dst/.kt-77-0.old"));
+    CHECK(trashed == 0 && !exists("/trash/0"));
+    CHECK(count_temp() == 0);
     finish(&r);
 }
 

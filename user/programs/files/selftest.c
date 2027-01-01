@@ -2514,26 +2514,41 @@ static void test_window_files(void)
     CHECK(file_delete(at("win/other/m1.txt")) == 0, "the copy removed again");
 
     /* An agent can't run a program by opening it: not one in /bin, and
-     * not an ELF file dressed up as notes.txt (it would run as itself).
-     * The person can. (Enter and double-click are the list's ACTIVATE.) */
+     * not an ELF file under a name without a type ("notes": it would run
+     * as itself). The person can. (Enter and double-click are the list's
+     * ACTIVATE.) */
     static const char elf[16] = "\x7f" "ELF" "\x02\x01\x01";
-    CHECK(write_file(at("win/notes.txt"), elf, sizeof elf) == 0, "write a disguised program");
+    CHECK(write_file(at("win/notes"), elf, sizeof elf) == 0, "write a disguised program");
+    /* K1458: dressed up as notes.txt it is a text file: opened in Notepad
+     * (which says it isn't text), never run - by an agent too. */
+    CHECK(write_file(at("win/notes.txt"), elf, sizeof elf) == 0, "write a program as notes.txt");
     key_event(a, KUI_KEY_F5, 0);
-    STEP_UNTIL(a, !load_pending() && index_of("notes.txt") >= 0);
-    long disguised = index_of("notes.txt");
+    STEP_UNTIL(a, !load_pending() && index_of("notes") >= 0 && index_of("notes.txt") >= 0);
+    app.scene_log[0] = '\0';
+    r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, index_of("notes.txt"), 0,
+                       KUI_SOURCE_AGENT, 7);
+    step(a);
+    CHECK(r == 0 && strstr(app.scene_log, "notepad notes.txt;") != NULL &&
+          strstr(app.status, "Refused") == NULL,
+          "notes.txt holding a program opens as text, never runs: %s, [%s] %s",
+          error_name(r), app.scene_log, app.status);
+    CHECK(file_delete(at("win/notes.txt")) == 0, "notes.txt removed");
+    key_event(a, KUI_KEY_F5, 0);
+    STEP_UNTIL(a, !load_pending() && index_of("notes.txt") < 0);
+    long disguised = index_of("notes");
     app.scene_log[0] = '\0';
     r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, disguised, 0, KUI_SOURCE_AGENT,
                        7);
     step(a);
     CHECK(r == 0 && app.scene_log[0] == '\0' &&
-          strstr(app.status, "Refused: running the program notes.txt") != NULL,
+          strstr(app.status, "Refused: running the program notes") != NULL,
           "an agent's Enter on a disguised program is refused: %s, [%s] %s", error_name(r),
           app.scene_log, app.status);
-    CHECK(command_person_only(CMD_OPEN), "Open is the person's with notes.txt focused");
+    CHECK(command_person_only(CMD_OPEN), "Open is the person's with notes focused");
     r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, disguised, 0, KUI_SOURCE_PERSON,
                        0);
     step(a);
-    CHECK(r == 0 && strstr(app.scene_log, "notes.txt") != NULL,
+    CHECK(r == 0 && strstr(app.scene_log, "notes") != NULL,
           "the person's Enter runs it: %s", app.scene_log);
     navigate("/bin", true);
     STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, "/bin") == 0 &&
@@ -2574,11 +2589,12 @@ static void test_window_files(void)
               error_name(r), kui_refusal(ui), (unsigned long)app.selected,
               dialog_open() ? dialog_title() : "-", app.scene_log, app.status);
 
-        /* One of them a program (an ELF file named prog.txt): an agent's
-         * Open is refused as a whole; the person's runs it with the rest. */
-        CHECK(write_file(at("win/mix/prog.txt"), elf, sizeof elf) == 0, "write prog.txt");
+        /* One of them a program (an ELF file named prog, a name without
+         * a type): an agent's Open is refused as a whole; the person's
+         * runs it with the rest. */
+        CHECK(write_file(at("win/mix/prog"), elf, sizeof elf) == 0, "write prog");
         key_event(a, KUI_KEY_F5, 0);
-        STEP_UNTIL(a, !load_pending() && index_of("prog.txt") >= 0);
+        STEP_UNTIL(a, !load_pending() && index_of("prog") >= 0);
         command_run(CMD_SELECT_ALL);
         app.scene_log[0] = '\0';
         CHECK(command_person_only(CMD_OPEN), "Open is the person's with a program among them");
@@ -2591,7 +2607,7 @@ static void test_window_files(void)
               app.scene_log, app.status);
         command_run(CMD_OPEN);
         step(a);
-        CHECK(strstr(app.scene_log, "prog.txt;") != NULL &&
+        CHECK(strstr(app.scene_log, "prog;") != NULL &&
               strstr(app.scene_log, "o1.txt;") != NULL, "the person's Open runs it too: [%s]",
               app.scene_log);
 
@@ -2601,7 +2617,9 @@ static void test_window_files(void)
         CHECK(dir_create(many) == 0, "make win/many");
         for (int k = 0; k < 17; k++) {
             char name[32];
-            snprintf(name, sizeof name, "win/many/n%02d.txt", k);
+            /* n03 without a type: a program swapped in there would run
+             * as itself (K1458: a .txt never would). */
+            snprintf(name, sizeof name, k == 3 ? "win/many/n%02d" : "win/many/n%02d.txt", k);
             write_file(at(name), "n", 1);
         }
         navigate(many, true);
@@ -2631,17 +2649,17 @@ static void test_window_files(void)
         step(a);
         CHECK(r == 0 && dialog_open() && strcmp(dialog_title(), "Open 17 items?") == 0,
               "the agent's 17 asks: %s", error_name(r));
-        CHECK(write_file(at("win/many/n03.txt"), elf, sizeof elf) == 0, "swap n03 for a program");
+        CHECK(write_file(at("win/many/n03"), elf, sizeof elf) == 0, "swap n03 for a program");
         r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
         STEP_UNTIL(a, !dialog_open());
         size_t swapped_opened = 0;
         for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
             swapped_opened++;
-        CHECK(r == 0 && strstr(app.scene_log, "n03.txt;") == NULL && swapped_opened == 16 &&
+        CHECK(r == 0 && strstr(app.scene_log, "n03;") == NULL && swapped_opened == 16 &&
               strstr(app.status, "Opened 16 of 17") != NULL,
               "an agent's list never runs the swapped-in program: %lu [%s] %s",
               (unsigned long)swapped_opened, app.scene_log, app.status);
-        CHECK(write_file(at("win/many/n03.txt"), "n", 1) == 0, "n03 a note again");
+        CHECK(write_file(at("win/many/n03"), "n", 1) == 0, "n03 a note again");
         app.scene_log[0] = '\0';
         kui_act(ui, view_command_id(CMD_OPEN), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
         step(a);
@@ -2650,8 +2668,8 @@ static void test_window_files(void)
         r = kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
         CHECK(r == 0, "the person's yes is taken: %s (%s)", error_name(r), kui_refusal(ui));
         STEP_UNTIL(a, !dialog_open());
-        size_t opened = 0;
-        for (const char *c = app.scene_log; (c = strstr(c, ".txt;")) != NULL; c++)
+        size_t opened = 0;              /* one ';' per file started (n03 has no .txt) */
+        for (const char *c = app.scene_log; (c = strchr(c, ';')) != NULL; c++)
             opened++;
         CHECK(opened == 17 && strstr(app.status, "Opened 17 items") != NULL,
               "the person's yes opened all 17: %lu, %s", (unsigned long)opened, app.status);

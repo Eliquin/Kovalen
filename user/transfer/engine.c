@@ -1364,10 +1364,11 @@ static int hash_open(struct te_engine *e, int h, uint8_t out[TE_HASH_SIZE], uint
  * (.kt-JOB-ITEM.old), and checked there to be the very file decided on;
  * only that name goes to the Trash (which works by path), so whatever
  * happens to the folders meanwhile, the Trash only ever takes a file
- * this job named. Then the new file takes the name. A Trash on another
- * volume (-EXDEV) is not used: the old file is removed after the new one
- * is in place, as a plain Replace. A power cut in the middle leaves the
- * old file under the hidden name, never lost.
+ * this job named - after the new file took the name (K1451), so a failed
+ * rename never leaves the old file in the Trash unrecorded. A Trash on
+ * another volume (-EXDEV) is not used: the old file is removed after the
+ * new one is in place, as a plain Replace. A power cut in the middle
+ * leaves the old file under the hidden name, never lost.
  */
 static int replace_to_trash(struct te_engine *e, uint32_t id, int base, const char *trel,
                             const char *brel, const char *drel, const struct te_stat *was)
@@ -1402,24 +1403,33 @@ static int replace_to_trash(struct te_engine *e, uint32_t id, int base, const ch
             e->warnings++;
         return err < 0 ? err : -ESTALE;
     }
-    err = fs->trash(fs->ctx, e->dest_base, hidden, drel, e->replaced_name);
-    bool trashed = err == 0;
-    if (!trashed)
-        e->replaced_name[0] = '\0';
-    if (err < 0 && err != -EXDEV && err != -ENOSYS) {
+    /* The new file takes the name before the old one goes to the Trash
+     * (K1451): a failed rename then only puts the old file back, and
+     * nothing is in the Trash without the `old` record that undo and
+     * put-back need (history() writes it once the item is done). */
+    err = fs->rename(fs->ctx, base, trel, brel);
+    if (err < 0) {
         if (fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
             e->warnings++;
         return err;
     }
-    err = fs->rename(fs->ctx, base, trel, brel);
-    if (err < 0) {
-        if (!trashed && fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
+    err = fs->trash(fs->ctx, e->dest_base, hidden, drel, e->replaced_name);
+    if (err == 0)
+        return 0;
+    e->replaced_name[0] = '\0';
+    if (err == -EXDEV || err == -ENOSYS) {
+        /* No Trash on this volume: a plain Replace. */
+        if (fs->unlink(fs->ctx, e->dest_base, hidden) < 0)
             e->warnings++;
-        return err;
+        return 0;
     }
-    if (!trashed && fs->unlink(fs->ctx, e->dest_base, hidden) < 0)
+    /* The Trash refused: everything back as it was - the new file to its
+     * temp name, the old one to its own (either failing leaves the old
+     * file under the hidden name, never lost; counted). */
+    if (fs->rename(fs->ctx, base, brel, trel) < 0 ||
+        fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
         e->warnings++;
-    return 0;
+    return err;
 }
 
 /* `trel` and `brel` are relative to `base` (the destination base for a
@@ -2067,13 +2077,19 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
             return s;
     }
     /* A link the job tried, there with the same target: its own (C2;
-     * a new link's time is its own, so tp_conflict can't tell). */
+     * a new link's time is its own, so tp_conflict can't tell). Its
+     * source gone counts only for a move on one volume, whose rename took
+     * it (K1454): for a copy, or a move across volumes (which removes the
+     * source only after `done`), a gone source means someone else's link
+     * may hold the name - nothing to compare it with, so the item goes on
+     * as usual (a name taken: the person is asked). */
     if (it->kind == TJ_LINK && it->tried && seen.kind == TJ_LINK) {
         char srel[TJ_PATH_MAX], a[TJ_PATH_MAX], b[TJ_PATH_MAX];
         long la = rel_path(j, id, false, srel, sizeof srel) == 0
                       ? e->fs->readlink(e->fs->ctx, e->src_base[it->top], srel, a, sizeof a) : -1;
         long lb = e->fs->readlink(e->fs->ctx, e->dest_base, drel, b, sizeof b);
-        if (lb >= 0 && (la == -ENOENT || (la >= 0 && strcmp(a, b) == 0))) {
+        bool renamed = la == -ENOENT && j->op == TJ_MOVE && e->same_volume[it->top];
+        if (lb >= 0 && (renamed || (la >= 0 && strcmp(a, b) == 0))) {
             if ((err = tj_set_done(j, id, TJ_DONE_FOUND)) < 0)
                 return journal_ok(e, err);
             if (j->op == TJ_MOVE) {

@@ -398,6 +398,11 @@ int  initk_failed_need(const struct initk_registry *r, size_t i);
 /* May service i be stopped now? (it is starting, ready or waiting to
  * restart, and every service that needs it is stopped or failed.) */
 bool initk_may_stop(const struct initk_registry *r, size_t i);
+/* The same for a service a re-read list of root's left out while it runs
+ * (K148, K1432): every service that needs it, left out too or not, is
+ * stopped or failed - so a service and one that needs it never get their
+ * stop in the same pass. */
+bool initk_may_stop_leaving(const struct initk_registry *r, size_t i);
 
 /* Shutdown: nothing may start any more, nothing is wanted. */
 void initk_begin_shutdown(struct initk_registry *r);

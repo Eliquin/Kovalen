@@ -1108,6 +1108,8 @@ static int seal_checks(const char *cfg)
     char path[FILE_PATH_MAX];
     snprintf(path, sizeof path, "%s/900.ktj", cfg);
     static char v1[4096], now[4096];
+    char *records = NULL;
+    size_t size = 0;
     struct te_seal_mark mark = { 0 };
     CHECK(append_as_job(path, 900, &mark, "one\n", false) == 0 && mark.known, "written, marked");
     long v1_size = slurp(path, v1, sizeof v1);
@@ -1122,6 +1124,38 @@ static int seal_checks(const char *cfg)
     /* A file at a new job's number. */
     struct te_seal_mark none = { 0 };
     CHECK(append_as_job(path, 900, &none, "x\n", false) == -EEXIST, "a file at a new number");
+    /* K1457: a write that reported an error but reached the disk whole
+     * (the mark still the one before it, its seal pending): appended to,
+     * not refused for good. One that didn't land: the file's own seal
+     * still counts. A roll back stays refused, pending or not. */
+    mark = (struct te_seal_mark){ 0 };
+    CHECK(file_delete(path) == 0, "a fresh journal (K1457)");
+    CHECK(append_as_job(path, 900, &mark, "one\n", false) == 0, "one");
+    long one_size = slurp(path, v1, sizeof v1);
+    struct te_seal_mark before = mark;
+    CHECK(append_as_job(path, 900, &mark, "two\n", false) == 0, "two");
+    struct te_seal_mark landed = before;
+    landed.pending = true;
+    memcpy(landed.pending_line, mark.line, sizeof landed.pending_line);
+    CHECK(append_as_job(path, 900, &landed, "three\n", false) == 0 && !landed.pending,
+          "a write that erred but landed: appended to");
+    landed.pending = true;
+    memset(landed.pending_line, 'x', sizeof landed.pending_line);
+    CHECK(append_as_job(path, 900, &landed, "four\n", false) == 0 && !landed.pending,
+          "a write that erred and didn't land: the file's seal counts");
+    records = NULL;
+    size = 0;
+    CHECK(te_kovalen_read_sealed(path, saved_key, st.scope, 900, &records, &size, NULL) == 0 &&
+          size == 19 && memcmp(records, "one\ntwo\nthree\nfour\n", 19) == 0,
+          "every record there once");
+    free(records);
+    records = NULL;
+    CHECK(one_size > 0 && file_save_atomic(path, v1, (size_t)one_size) == 0, "rolled back");
+    landed.pending = true;
+    memcpy(landed.pending_line, before.line, sizeof landed.pending_line);
+    landed.pending_line[0] ^= 1;        /* a pending seal that isn't the file's */
+    CHECK(append_as_job(path, 900, &landed, "five\n", false) == -EPROTO,
+          "a roll back refused with a pending seal too");
     /* The key changes while the job writes: sealed afresh with the new
      * one, which the next start will have. */
     mark = (struct te_seal_mark){ 0 };
@@ -1129,8 +1163,8 @@ static int seal_checks(const char *cfg)
     CHECK(append_as_job(path, 900, &mark, "one\n", true) == 0, "written across a key change");
     uint8_t new_key[TS_SEAL_KEY_SIZE];
     memcpy(new_key, test_key_now, sizeof new_key);
-    char *records = NULL;
-    size_t size = 0;
+    records = NULL;
+    size = 0;
     CHECK(te_kovalen_read_sealed(path, new_key, st.scope, 900, &records, &size, NULL) == 0 &&
           size == 10 && memcmp(records, "one\nafter\n", 10) == 0,
           "the whole journal opens with the new key");

@@ -1679,7 +1679,7 @@ bool item_runs_itself(long index)
         strlcpy(known_path, path, sizeof known_path);
         known_size = it->size;
         known_time = it->modified;
-        known_answer = is_program_file(path);
+        known_answer = opens_as_program(path, (enum item_kind)it->kind);
     }
     return known_answer;
 }
@@ -1694,8 +1694,9 @@ static bool open_file(const char *path, enum item_kind kind)
     struct open_command cmd;
     open_command_for(path, kind, &cmd);
     if (cmd.runs_itself) {
-        /* It runs itself (by its kind, or because it holds a program
-         * whatever its name says): running programs is the person's. This
+        /* It runs itself (by its kind, or a file whose name gives no
+         * type that holds a program, K1458): running programs is the
+         * person's. This
          * is the gate - the menu's and kui's marks come from the last
          * frame, and a fresh selection or Enter's ACTIVATE gets past them. */
         char what[FILE_NAME_MAX + 32];
@@ -1895,7 +1896,7 @@ void open_selected_pending(void)
 
 /* Is any selected item one that would run as a program? (The view asks
  * every frame, to mark Open as the person's; the answer is kept until
- * the selection, a name, a size or a time changes - is_program_file
+ * the selection, a name, a size or a time changes - opens_as_program
  * reads each file's start. open_selected never relies on it.) */
 bool selection_runs_programs(void)
 {
@@ -1932,7 +1933,8 @@ bool selection_runs_programs(void)
             continue;
         }
         runs = it->kind == KIND_PROGRAM ||
-               (item_path(&app.list, it, path) == 0 && is_program_file(path));
+               (item_path(&app.list, it, path) == 0 &&
+                opens_as_program(path, (enum item_kind)it->kind));
     }
     known_print = print;
     known_answer = runs;
@@ -2008,8 +2010,9 @@ void open_selected(void)
             }
         }
         /* The gate, read now (not the view's mark): a program by its
-         * place, or a file of any name that holds one. */
-        if (e->kind == KIND_PROGRAM || (e->kind != KIND_FOLDER && is_program_file(e->path)))
+         * place, or a file whose name gives no type that holds one
+         * (K1458: what open_file would run). */
+        if (e->kind != KIND_FOLDER && opens_as_program(e->path, (enum item_kind)e->kind))
             programs++;
         open_list_count++;
     }

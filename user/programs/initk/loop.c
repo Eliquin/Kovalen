@@ -46,8 +46,10 @@
  * (a save waits at most LIST_LOCK_WAIT_MS for another's lock: -EBUSY).
  * With encrypted homes root's home is not there at boot; every
  * LIST_LOOK_MS the loop looks whether it came into reach (watch_list)
- * and then reads the list again and stops what it turns off
- * (reread_list) - never a service the system needs.
+ * and then reads the list again and stops what it turns off, dependants
+ * first (reread_list) - never a service the system needs. Once the list
+ * is where it stays (a disk, the opened encrypted homes) the looks stop
+ * (list_settled, K1431): an idle initk then sleeps until an event.
  *
  * SHUTDOWN
  * INIT_MSG_POWER (from root, the foreground program or the kernel's own
@@ -108,6 +110,7 @@ struct list_place {
 };
 static struct list_place list_place;
 static uint64_t list_looked_ms;
+static bool list_final;                 /* where it stays: no more looks (K1431) */
 static int port = -1;
 static bool shutting_down;
 static bool shutdown_urgent;
@@ -858,7 +861,7 @@ static void handle_request(const struct init_request *rq, size_t size,
         }
         if (s->protect && rq->op != INIT_MSG_START) {
             /* S4: nobody stops the protected security service, root
-             * included; only a shutdown does (or securityk=off at boot). */
+             * included; only a shutdown does (or service.securityk=off at boot). */
             result = -EPERM;
             break;
         }
@@ -995,8 +998,10 @@ static void log_problems(void)
     }
 }
 
-/* The boot options, with the old names of service switches turned into
- * the new one (accepted for one version, with a warning). */
+/* The boot options. The old names of the security service's switch
+ * (securityk=off, securityd=off) were accepted for one version and are
+ * gone (K1432): only service.securityk=off turns it off now; the old
+ * words are ordinary unknown options. */
 static void boot_options(char *out, size_t size)
 {
     long n = init_boot_options(out, size);
@@ -1004,19 +1009,50 @@ static void boot_options(char *out, size_t size)
         log_line(INIT_LOG_WARN, "initk: can't read the boot options (%s); using none",
                  error_name((int)-n));
         out[0] = '\0';
-        return;
     }
-    static const char *const old[] = { "securityk=off", "securityd=off" };
-    for (size_t k = 0; k < sizeof old / sizeof old[0]; k++) {
-        const char *at = strstr(out, old[k]);
-        bool word = at != NULL && (at == out || at[-1] == ' ') &&
-                    (at[strlen(old[k])] == ' ' || at[strlen(old[k])] == '\0');
-        if (!word)
-            continue;
-        log_line(INIT_LOG_WARN, "initk: the boot option '%s' is now 'service.securityk=off'; "
-                 "the old name will stop working in the next version", old[k]);
-        size_t length = strlen(out);
-        snprintf(out + length, size - length, " service.securityk=off");
+}
+
+/*
+ * Services a re-read list left out while they ran (K1432), stopped
+ * dependants first: one is stopped only once every service that needs it
+ * has ended (initk_may_stop_leaving), so a service and one that needs it
+ * never get SIGTERM in the same pass. Looked at after the re-read and
+ * each turn of the loop (a dependant's end wakes it); a shutdown takes
+ * over from here.
+ */
+static bool leaving[INITK_SERVICES_MAX];
+static char leaving_why[INITK_SERVICES_MAX][INITK_REASON_SIZE];
+
+static void stop_leaving(uint64_t now)
+{
+    if (shutting_down)
+        return;
+    /* A stop can let the next one go in the same turn (a dependant that
+     * was only waiting to restart is stopped at once): round again, at
+     * most once per service. */
+    bool stopped = true;
+    for (size_t round = 0; stopped && round <= registry.count; round++) {
+        stopped = false;
+        for (size_t i = 0; i < registry.count; i++) {
+            if (!leaving[i])
+                continue;
+            struct initk_service *s = &registry.services[i];
+            enum initk_state state = s->run.state;
+            if (state == INITK_STOPPED || state == INITK_FAILED) {
+                leaving[i] = false;     /* ended */
+                continue;
+            }
+            /* Ending already (nothing to wait for: it ends as stopped), or
+             * nothing that needs it runs any more: stopped now. */
+            if (state != INITK_STOPPING && !initk_may_stop_leaving(&registry, i))
+                continue;               /* what needs it still runs */
+            struct initk_step step;
+            if (initk_on_stop_request(s, leaving_why[i], now, &step))
+                apply(i, &step);
+            log_about(i, INIT_LOG_INFO, "initk: %s: stopped: %s", s->name, leaving_why[i]);
+            leaving[i] = false;         /* asked once; its end needs nothing more */
+            stopped = true;
+        }
     }
 }
 
@@ -1024,9 +1060,9 @@ static void boot_options(char *out, size_t size)
  * Root's list came into reach after the boot (K148): the encrypted homes
  * opened at the first login, or a disk with the homes came. Read it
  * again and stop what it turns off now - and what needs that - as if
- * root had stopped them; never a service the system needs (initk_reread_
- * overrides marks none). Looked at every LIST_LOOK_MS; our own writes
- * don't count (look_at_list after them).
+ * root had stopped them, dependants first (stop_leaving); never a service
+ * the system needs (initk_reread_overrides marks none). Looked at every
+ * LIST_LOOK_MS; our own writes don't count (look_at_list after them).
  */
 static void reread_list(uint64_t now)
 {
@@ -1047,25 +1083,36 @@ static void reread_list(uint64_t now)
             s->exclusion = before[i];
             continue;
         }
-        char why[INITK_REASON_SIZE];
         if (s->exclusion == INITK_DISABLED)
-            snprintf(why, sizeof why, "disabled at boot in %s.conf", INITK_OVERRIDES_DOMAIN);
+            snprintf(leaving_why[i], sizeof leaving_why[i], "disabled at boot in %s.conf",
+                     INITK_OVERRIDES_DOMAIN);
         else
-            strlcpy(why, s->excluded_why, sizeof why);
-        enum initk_state state = s->run.state;
-        struct initk_step step;
-        bool runs = state == INITK_STARTING || state == INITK_READY ||
-                    state == INITK_STOPPING || state == INITK_WAITING;
-        if (initk_on_stop_request(s, why, now, &step))
-            apply(i, &step);
-        if (runs)
-            log_about(i, INIT_LOG_INFO, "initk: %s: stopped: %s", s->name, why);
+            strlcpy(leaving_why[i], s->excluded_why, sizeof leaving_why[i]);
+        s->run.wanted = false;          /* no restart meanwhile */
+        leaving[i] = true;
     }
+    stop_leaving(now);
+}
+
+/*
+ * Is the list where it stays for this boot (K1431)? On a disk, or on the
+ * opened encrypted homes, it can't come into reach any more - it is in
+ * reach, and only our own writes change it - so the loop stops waking
+ * every LIST_LOOK_MS to look. Homes in memory (a disk with them may still
+ * come) or still locked: looked at on. In a test run the test's folder
+ * stands for the locked homes until the list appears in it.
+ */
+static bool list_settled(const struct list_place *p)
+{
+    if (test_mode)
+        return p->file;
+    uint8_t kind = initk_boot_list_kind(p->known, p->device, false);
+    return kind == INIT_BOOT_LIST_DISK || kind == INIT_BOOT_LIST_ENCRYPTED;
 }
 
 static void watch_list(uint64_t now, bool now_please)
 {
-    if (shutting_down || (!now_please && now - list_looked_ms < LIST_LOOK_MS))
+    if (shutting_down || (!now_please && (list_final || now - list_looked_ms < LIST_LOOK_MS)))
         return;
     list_looked_ms = now;
     struct list_place p;
@@ -1075,6 +1122,8 @@ static void watch_list(uint64_t now, bool now_please)
     list_place = p;
     if (changed && p.file)
         reread_list(now);
+    if (list_settled(&p))
+        list_final = true;
 }
 
 /* --------------------------------------------------------- the loop -- */
@@ -1106,6 +1155,7 @@ int initk_process_one(const char *dir, bool test)
              INITK_OVERRIDES_DOMAIN);
     look_at_list(&list_place);          /* a change later: it came into reach */
     list_looked_ms = uptime_ms();
+    list_final = list_settled(&list_place);
     initk_load_overrides(&registry, overrides_path);
     initk_prepare(&registry, options);
     log_problems();
@@ -1151,6 +1201,7 @@ int initk_process_one(const char *dir, bool test)
         uint64_t now = uptime_ms();
         collect_service_lines();
         watch_list(now, false);
+        stop_leaving(now);
 
         /* Start what may start; fail what never can. A start can make
          * another service startable in the same turn (a service that is
@@ -1262,7 +1313,8 @@ int initk_process_one(const char *dir, bool test)
                          : deadline <= now ? 0 : deadline - now;
         if (draining && (timeout == TIMEOUT_FOREVER || timeout > REAP_FALLBACK_MS / 10))
             timeout = REAP_FALLBACK_MS / 10;    /* a group's count has no event */
-        if (!shutting_down && (timeout == TIMEOUT_FOREVER || timeout > LIST_LOOK_MS))
+        if (!shutting_down && !list_final &&
+            (timeout == TIMEOUT_FOREVER || timeout > LIST_LOOK_MS))
             timeout = LIST_LOOK_MS;             /* root's list: no event either */
         if (count == 0) {
             sleep_ms(timeout == TIMEOUT_FOREVER ? 1000 : timeout);

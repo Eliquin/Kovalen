@@ -514,6 +514,7 @@ int te_kovalen_read_sealed(const char *path, const uint8_t key[TS_SEAL_KEY_SIZE]
     if (err == 0 && mark != NULL) {
         ts_seal_line(&state, mark->line);
         mark->known = true;
+        mark->pending = false;
     }
     if (err == 0)
         ts_seal_wipe(&state);
@@ -522,11 +523,13 @@ int te_kovalen_read_sealed(const char *path, const uint8_t key[TS_SEAL_KEY_SIZE]
 
 /* The file's journal, opened with `key` and checked against the mark: it
  * must be the very file the job's last write left (review of K814: put
- * back to an older sealed copy meanwhile, it is refused, -EPROTO). 0 and
+ * back to an older sealed copy meanwhile, it is refused, -EPROTO) - or the
+ * file a write that reported an error left whole (K1457: the mark's
+ * pending line, then taken as the mark). 0 and
  * the raw bytes, the records, how much is sealed and the seal there; or
  * -ENOENT (no file), -EEXIST (a file where the mark knows none) or the
  * read's or seal's error. */
-static int open_marked(const struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY_SIZE],
+static int open_marked(struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY_SIZE],
                        char **raw, size_t *raw_size, char **records, size_t *records_size,
                        size_t *sealed_size, struct ts_seal *state)
 {
@@ -543,6 +546,13 @@ static int open_marked(const struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY
         if (err == 0) {
             char line[TS_SEAL_LINE_SIZE];
             ts_seal_line(state, line);
+            if (memcmp(line, k->mark->line, sizeof line) != 0 && k->mark->pending &&
+                memcmp(line, k->mark->pending_line, sizeof line) == 0) {
+                /* K1457: our last write reported an error, yet reached the
+                 * disk whole: the file is the one we wrote - its mark now. */
+                memcpy(k->mark->line, line, sizeof line);
+            }
+            k->mark->pending = false;   /* either way: the file's seal is known */
             if (memcmp(line, k->mark->line, sizeof line) != 0) {
                 err = -EPROTO;
                 ts_seal_wipe(state);
@@ -622,6 +632,30 @@ static bool key_changed(struct te_kovalen *k, uint8_t fresh[TS_SEAL_KEY_SIZE])
     return true;
 }
 
+/* K1457: does the journal file, opened with `key`, end with the seal
+ * `line`? (A save that reported an error may stand all the same: read
+ * back.) False when it can't be read or opened. */
+static bool sealed_with(const struct te_kovalen *k, const uint8_t key[TS_SEAL_KEY_SIZE],
+                        const char *line)
+{
+    char *raw, *records;
+    size_t raw_size, records_size, sealed_size;
+    if (read_whole(k->journal_path, &raw, &raw_size) < 0)
+        return false;
+    struct ts_seal state;
+    bool same = false;
+    if (ts_seal_open(key, k->seal_scope, k->seal_id, raw, raw_size, &records, &records_size,
+                     &sealed_size, &state) == 0) {
+        char at[TS_SEAL_LINE_SIZE];
+        ts_seal_line(&state, at);
+        same = sealed_size == raw_size && memcmp(at, line, sizeof at) == 0;
+        ts_seal_wipe(&state);
+        free(records);
+    }
+    free(raw);
+    return same;
+}
+
 /* The journal as it stands, sealed afresh with the new key `fresh` (a
  * safe replace): the next start, with that key, opens it. Nothing there
  * yet: only the key changes. 0, or an error (the old key stays). */
@@ -658,8 +692,11 @@ static int reseal(struct te_kovalen *k, const uint8_t fresh[TS_SEAL_KEY_SIZE])
         k->journal = -1;
     }
     err = file_save_atomic(k->journal_path, buf, records_size + TS_SEAL_LINE_SIZE);
+    if (err < 0 && sealed_with(k, fresh, buf + records_size))
+        err = 0;                        /* K1457: it stands all the same */
     if (err == 0) {
         memcpy(k->mark->line, buf + records_size, TS_SEAL_LINE_SIZE);
+        k->mark->pending = false;
         memcpy(k->seal_key, fresh, TS_SEAL_KEY_SIZE);
         k->seal = next;
         k->seal_ready = true;
@@ -709,11 +746,18 @@ static int kv_journal_write(void *ctx, const char *data, size_t size)
         k->seal = next;
         memcpy(k->mark->line, buf + size, TS_SEAL_LINE_SIZE);
         k->mark->known = true;
+        k->mark->pending = false;
+    } else {
+        /* It may all be in the file all the same (K1457): that seal is
+         * ours too at the next open. */
+        memcpy(k->mark->pending_line, buf + size, TS_SEAL_LINE_SIZE);
+        k->mark->pending = true;
     }
     free(buf);
     if (err != 0) {
         /* Part of it may be in the file: the next write starts over from
-         * what the file holds (cut back to its last seal). */
+         * what the file holds (cut back to its last seal, or to this
+         * write's own if it all arrived). */
         k->seal_ready = false;
         handle_close(k->journal);
         k->journal = -1;
@@ -756,6 +800,12 @@ static int kv_journal_replace(void *ctx, const char *data, size_t size)
     if (err == 0) {
         memcpy(k->mark->line, buf + size, TS_SEAL_LINE_SIZE);
         k->mark->known = true;
+        k->mark->pending = false;
+    } else if (k->mark->known) {
+        /* The new file may stand all the same (an error after its rename,
+         * K1457): its seal is ours too at the next open. */
+        memcpy(k->mark->pending_line, buf + size, TS_SEAL_LINE_SIZE);
+        k->mark->pending = true;
     }
     free(buf);
     if (err == 0) {
