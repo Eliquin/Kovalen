@@ -434,11 +434,59 @@ static void crumb_folder(const char *folder, int64_t index, char *out)
     out[n] = '\0';
 }
 
+/* K1442 (chooser.h, THE ARMING DELAY): may this message act? The name
+ * and path boxes only from the person; anything that chooses only from
+ * the person, and only once armed. Everything else (folders, the filter,
+ * Esc and Cancel) from anyone at any time. */
+bool chooser_may(const struct chooser *c, const struct kui_msg *m)
+{
+    bool person = m->source == KUI_SOURCE_PERSON;
+    switch (m->msg) {
+    case MSG_NAME:
+    case MSG_PATH:
+        /* Typing at once is fine; the Enter that submits chooses. */
+        return person && (m->value != KUI_EDIT_SUBMIT || c->armed);
+    case MSG_OK:
+    case MSG_REPLACE_YES:
+        return person && c->armed;
+    case MSG_PICK:
+        /* A press only marks a row; an activation (double-click, Enter)
+         * may open the file. */
+        return m->what != KUI_WHAT_ACTIVATE || (person && c->armed);
+    default:
+        return true;
+    }
+}
+
 void chooser_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
 {
     (void)user;
     struct chooser *c = state;
     int done = 0;
+    /* The window in front, and the arming timer: ours alone (K1442). */
+    if (m->msg == MSG_SHOWN || m->msg == MSG_ARM) {
+        if (m->source != KUI_SOURCE_PROGRAM)
+            return;
+        if (m->msg == MSG_SHOWN && m->value == 1) {
+            if (!c->armed && c->arm_timer == 0) {
+                int id = kui_timer_start(app, MSG_ARM, CHOOSER_ARM_MS, false);
+                c->arm_timer = id > 0 ? id : 0;     /* none: never armed - fails closed */
+            }
+        } else if (m->msg == MSG_SHOWN) {
+            /* Out of the front before it was armed: starts over. Once
+             * armed it stays armed (the person has seen it). */
+            if (!c->armed && c->arm_timer != 0)
+                (void)kui_timer_stop(app, c->arm_timer);
+            if (!c->armed)
+                c->arm_timer = 0;
+        } else if (c->arm_timer != 0 && m->value == c->arm_timer) {
+            c->arm_timer = 0;
+            c->armed = true;
+        }
+        return;
+    }
+    if (!chooser_may(c, m))
+        return;
     switch (m->msg) {
     case MSG_PLACE:
         for (int i = 0; i < c->place_count; i++)

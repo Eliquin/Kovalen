@@ -1375,6 +1375,39 @@ static void test_keys(void)
     CHECK(login_key_text(NULL, out) == 0);
 }
 
+/* ---------------------------------------------------- the secure screen -- */
+
+/* securedraw.c's sign-in and menu (K1424): the numbers `login --selftest`
+ * checks in Kovalen, normal and in high contrast; `make login-shots`
+ * writes them as pictures. */
+static void test_secure_screen(void)
+{
+    static const struct { int stage; bool hc; uint64_t golden; const char *what; } goldens[] = {
+        { LOGIN_SECURE_DRAW_SIGN_IN, false, LOGIN_GOLDEN_SECURE_SIGN_IN, "the secure sign-in" },
+        { LOGIN_SECURE_DRAW_SIGN_IN, true, LOGIN_GOLDEN_SECURE_SIGN_IN_HC,
+          "the secure sign-in in high contrast" },
+        { LOGIN_SECURE_DRAW_MENU, false, LOGIN_GOLDEN_SECURE_MENU, "the secure menu" },
+        { LOGIN_SECURE_DRAW_MENU, true, LOGIN_GOLDEN_SECURE_MENU_HC,
+          "the secure menu in high contrast" },
+    };
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    CHECK(gfx_surface_alloc(&s, 800, 600) == 0);
+    CHECK(login_backdrop_set(&b, NULL, 800, 600));
+    for (size_t i = 0; i < sizeof goldens / sizeof goldens[0]; i++) {
+        struct login_secure_view v;
+        login_secure_golden_view(&v, 800, 600, goldens[i].stage);
+        v.high_contrast = goldens[i].hc;
+        login_draw_secure(&s, &b, &v, NULL, NULL);
+        check_hash(&s, goldens[i].golden, goldens[i].what);
+        char name[64];
+        snprintf(name, sizeof name, "login-secure-golden-%zu", i);
+        save(&s, name);
+    }
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+}
+
 int main(int argc, char **argv)
 {
     if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "--out") == 0))) {
@@ -1387,6 +1420,7 @@ int main(int argc, char **argv)
     test_first_stage();
     test_face();
     test_curtain();
+    test_secure_screen();
     test_blur();
     test_root_prompt();
     test_keys();

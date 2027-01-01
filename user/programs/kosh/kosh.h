@@ -25,6 +25,7 @@
 #include "kovalen.h"
 #include "security.h"         /* the installed apps (K655) */
 #include "parse.h"
+#include "lib/safe_name.h"       /* K1445: names shown as text */
 
 #define KOSH_VARS_MAX      256          /* = SPAWN_MAX_ENV                    */
 #define KOSH_VARS_BYTES    16384        /* = SPAWN_MAX_ENV_BYTES              */

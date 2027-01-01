@@ -24,6 +24,9 @@ bool display_owned_by(int64_t pid);
 /* The process whose secure screen is on top of the owner now (the
  * kernel's /bin/login --secure), or 0: tests (K1400) and the log. */
 int64_t display_cover_pid(void);
+/* How many frames, and pixels, the secure screen has sent to the screen
+ * since boot (K1441: it sends only what changed; tests count them). */
+void display_cover_presents(uint64_t *frames, uint64_t *pixels);
 
 /* Take the screen back for the console from whatever program has it (as
  * Ctrl+Alt+Backspace does; `why` names who, for the log). True if one had

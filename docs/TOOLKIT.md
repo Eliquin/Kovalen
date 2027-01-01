@@ -1553,7 +1553,12 @@ carries this into apps:
   pure code the library uses (user/wm/choose.c, fuzzed). The chooser
   remembers the last folder per program (settings domain `portalk`) and
   is a kui app itself (user/programs/portalk; its self-test has golden
-  images). With per-app rights (ROADMAP "Apps from strangers"), an app
+  images). Like the root dialog, it takes a choice (Open, Save, Enter
+  in the name or path field, a double-click, Replace) only from the
+  person's own input and only once it has been in front of the person
+  for CHOOSER_ARM_MS (500 ms, from `kui_app_def.shown_msg`, K1442): an
+  Enter meant for the program can't land on a just-opened Save. Typing
+  and walking the folders work at once. With per-app rights (ROADMAP "Apps from strangers"), an app
   from a stranger will have no other way into the person's files.
   Kovalen's own apps use the same call (TK5d: Notepad and Paint).
   An app writes the Save handle, closes it, then asks for the commit,

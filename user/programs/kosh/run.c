@@ -433,7 +433,9 @@ void jobs_reap(bool report)
         if (report) {
             char how[64];
             describe_exit(job->last_code, how, sizeof how);
-            printf("[%u] %s: %s\n", job->number, job->text, how);
+            char text[SAFE_NAME_SIZE(sizeof job->text)];
+            safe_text(job->text, text, sizeof text);    /* as text (K1445) */
+            printf("[%u] %s: %s\n", job->number, text, how);
         }
         job->used = false;
     }
@@ -615,8 +617,14 @@ static int run_pipeline(const struct kosh_pipeline *pl)
 
     /* The keyboard to the first program; its name on the window's tab. */
     if (kosh.interactive) {
-        if (kosh.in_terminal)
-            printf("\x1b]0;%s\x07", programs[0].name);
+        if (kosh.in_terminal) {
+            /* The name as typed may hold any byte: none ends the title or
+             * starts another code (K1445). */
+            char title[FILE_PATH_MAX];
+            strlcpy(title, programs[0].name, sizeof title);
+            safe_text_in_place(title);
+            printf("\x1b]0;%s\x07", title);
+        }
         console_call(CONSOLE_FOREGROUND_SET, (uint64_t)programs[0].pid);
     }
     int code = wait_pipeline(programs, count);

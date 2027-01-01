@@ -118,8 +118,24 @@ static int test_accept(struct chooser *c, const char *path)
     return accept_result;
 }
 
-/* A headless app around the chooser, to send it messages as kui would. */
-static kui_app *app_for(struct chooser *c)
+static void send_from(kui_app *a, struct chooser *c, uint32_t source, uint32_t msg,
+                      int64_t value, uint32_t what, const char *text)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = msg, .value = value, .what = what,
+                         .source = source, .text = text,
+                         .text_len = text != NULL ? (uint32_t)strlen(text) : 0 };
+    chooser_update(a, c, &m, NULL);
+}
+
+/* The person's input, as kui sends it. */
+static void send(kui_app *a, struct chooser *c, uint32_t msg, int64_t value, uint32_t what,
+                 const char *text)
+{
+    send_from(a, c, KUI_SOURCE_PERSON, msg, value, what, text);
+}
+
+/* A headless app around the chooser, without its arming (K1442). */
+static kui_app *app_unarmed(struct chooser *c)
 {
     struct kui_app_def def = { .size = sizeof def, .state = c, .view = chooser_view,
                                .update = chooser_update };
@@ -129,13 +145,17 @@ static kui_app *app_for(struct chooser *c)
     return a;
 }
 
-static void send(kui_app *a, struct chooser *c, uint32_t msg, int64_t value, uint32_t what,
-                 const char *text)
+/* ... and armed, as kui would have it once the window was in front for
+ * CHOOSER_ARM_MS: shown, then the timer's message. */
+static kui_app *app_for(struct chooser *c)
 {
-    struct kui_msg m = { .size = sizeof m, .msg = msg, .value = value, .what = what,
-                         .source = KUI_SOURCE_PROGRAM, .text = text,
-                         .text_len = text != NULL ? (uint32_t)strlen(text) : 0 };
-    chooser_update(a, c, &m, NULL);
+    kui_app *a = app_unarmed(c);
+    if (a == NULL)
+        return NULL;
+    send_from(a, c, KUI_SOURCE_PROGRAM, MSG_SHOWN, 1, 0, NULL);
+    send_from(a, c, KUI_SOURCE_PROGRAM, MSG_ARM, c->arm_timer, 0, NULL);
+    CHECK(c->armed);
+    return a;
 }
 
 static void ready(struct chooser *c, uint8_t mode, const char *types, const char *name,
@@ -396,6 +416,80 @@ static void test_save(void)
     /* A suggested name that isn't one is dropped. */
     ready(&c, WM_CHOOSE_SAVE, "", "../x", DIR);
     CHECK_STR(c.name, "");
+    chooser_free(&c);
+}
+
+/* K1442 (audit 16 R2-5): nothing chooses before the chooser is armed -
+ * CHOOSER_ARM_MS after its window is in front - and only the person
+ * chooses or types the name; walking folders and Cancel work at once. */
+static void test_arming(void)
+{
+    static struct chooser c;
+    ready(&c, WM_CHOOSE_SAVE, "txt", "report", DIR);
+    kui_app *a = app_unarmed(&c);
+    CHECK(a != NULL);
+    if (a == NULL)
+        return;
+    int code = -1;
+    /* Not armed: the Enter in the name box, OK, a double-click. */
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "report");
+    send(a, &c, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+    send(a, &c, MSG_PICK, index_of(&c, "a.txt"), KUI_WHAT_ACTIVATE, NULL);
+    CHECK_EQ(accepted, 0);
+    CHECK(!c.asking_replace);
+    CHECK(!kui_app_done(a, &code));
+    /* Typing and walking work at once. */
+    send(a, &c, MSG_NAME, 0, KUI_WHAT_PRESS, "notes");
+    CHECK_STR(c.name, "notes");
+    send(a, &c, MSG_PICK, index_of(&c, "sub"), KUI_WHAT_PRESS, NULL);
+    CHECK_EQ(c.chosen, index_of(&c, "sub"));
+    /* Shown, then out of the front before the timer: starts over; a
+     * timer message that isn't the running one, or isn't the program's,
+     * arms nothing. */
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_SHOWN, 1, 0, NULL);
+    int first = c.arm_timer;
+    CHECK(first > 0 && !c.armed);
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_SHOWN, 0, 0, NULL);
+    CHECK(c.arm_timer == 0 && !c.armed);
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_ARM, first, 0, NULL);
+    CHECK(!c.armed);                        /* the stopped timer */
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_SHOWN, 1, 0, NULL);
+    CHECK(c.arm_timer > 0 && c.arm_timer != first);
+    send(a, &c, MSG_ARM, c.arm_timer, 0, NULL);             /* the person's? no */
+    send_from(a, &c, KUI_SOURCE_AGENT, MSG_SHOWN, 1, 0, NULL);
+    send_from(a, &c, KUI_SOURCE_AGENT, MSG_ARM, c.arm_timer, 0, NULL);
+    CHECK(!c.armed);
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_ARM, c.arm_timer, 0, NULL);
+    CHECK(c.armed && c.arm_timer == 0);
+    /* Armed: still only the person. A program or an agent choosing or
+     * typing the name changes nothing. */
+    send_from(a, &c, KUI_SOURCE_AGENT, MSG_NAME, 0, KUI_WHAT_PRESS, "agent");
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "prog");
+    send_from(a, &c, KUI_SOURCE_AGENT, MSG_OK, 0, KUI_WHAT_PRESS, NULL);
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_PATH, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS,
+              DIR "/a.txt");
+    CHECK_STR(c.name, "notes");
+    CHECK_EQ(accepted, 0);
+    CHECK(!kui_app_done(a, &code));
+    /* Once out of the front after it was armed, it stays armed. */
+    send_from(a, &c, KUI_SOURCE_PROGRAM, MSG_SHOWN, 0, 0, NULL);
+    CHECK(c.armed);
+    /* The person's Enter now saves. */
+    send(a, &c, MSG_NAME, KUI_EDIT_SUBMIT, KUI_WHAT_PRESS, "notes");
+    CHECK_STR(accepted_path, DIR "/notes.txt");
+    CHECK(kui_app_done(a, &code) && code == 1);
+    kui_app_destroy(a);
+    chooser_free(&c);
+
+    /* Cancel needs no arming. */
+    ready(&c, WM_CHOOSE_OPEN, "", "", DIR);
+    a = app_unarmed(&c);
+    if (a != NULL) {
+        send(a, &c, MSG_CANCEL, 0, KUI_WHAT_PRESS, NULL);
+        CHECK(kui_app_done(a, &code) && code == 0);
+        kui_app_destroy(a);
+    }
+    CHECK_EQ(accepted, 0);
     chooser_free(&c);
 }
 
@@ -2004,6 +2098,7 @@ int portalk_selftest(void)
     test_open();
     test_places();
     test_save();
+    test_arming();
     test_folder_and_cancel();
     test_shortcuts();
     test_pictures();

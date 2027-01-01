@@ -277,6 +277,7 @@ static int choose(int argc, char **argv)
         .size = sizeof def, .title = title, .icon = "folder", .width = 760, .height = 500,
         .resizable = true, .state = &c, .view = chooser_view, .update = chooser_update,
         .keys_msg = MSG_KEYS, .close_msg = MSG_CANCEL, .setup = setup,
+        .shown_msg = MSG_SHOWN,         /* choices count CHOOSER_ARM_MS after (K1442) */
     };
     /* A Save's port first, before the window can exist (K485): the
      * desktop then always has the port to say "drop" on, and never stops

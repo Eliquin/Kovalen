@@ -913,6 +913,20 @@ int keepfiles_status(struct disk_keep_status *out, const struct cred *who)
     return 0;
 }
 
+void keepfiles_test_set_finished(const char *key)
+{
+    mutex_lock(&lock);
+    secure_zero(&status, sizeof status);
+    if (key != NULL) {
+        status.state = DISK_KEEP_FINISHED;
+        status.step = 3;
+        strlcpy(status.message, "The homes are encrypted (a test's setup).",
+                sizeof status.message);
+        strlcpy(status.recovery_key, key, sizeof status.recovery_key);
+    }
+    mutex_unlock(&lock);
+}
+
 /*
  * The recovery key is handed over once - but only once it HAS been
  * (G8): until then a status whose copy to the program failed (a bad

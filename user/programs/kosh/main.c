@@ -21,6 +21,7 @@
  * program has the keyboard (run.c).
  */
 #include "kosh.h"
+#include "command.h"          /* command_run_capture (the selftest) */
 #include "security/shell_names.h"
 #include "lib/line_edit.h"
 
@@ -37,11 +38,16 @@ void kosh_error(const char *format, ...)
     va_end(args);
     if (n > sizeof text - 2)
         n = sizeof text - 2;
-    text[n++] = '\n';
+    text[n] = '\0';
+    /* A name inside the message is shown as text (K1445, audit 16 L3): no
+     * control byte of a hostile name reaches the terminal. */
+    char safe[SAFE_NAME_SIZE(sizeof text)];
+    n = safe_text(text, safe, sizeof safe - 1);
+    safe[n++] = '\n';
     /* Handle 2 when it was redirected (abi/pipe.h): the errors go where
      * whoever started kosh asked. Otherwise the console, like the rest. */
-    if (file_write(2, text, n) < 0)
-        console_write(text, n);
+    if (file_write(2, safe, n) < 0)
+        console_write(safe, n);
 }
 
 void kosh_refresh_cwd(void)
@@ -53,7 +59,8 @@ void kosh_refresh_cwd(void)
 /* ------------------------------------------------------------ prompt -- */
 
 /* The folder for the Terminal's codes: ' ', '%' and control bytes as %XX
- * in the URL; control bytes as '?' in the title (they would end it). */
+ * in the URL; control bytes, C1 controls and bytes that aren't UTF-8 as
+ * '?' in the title (they would end it, or start another code: K1445). */
 static void tell_terminal_where(void)
 {
     char url[FILE_PATH_MAX * 3 + 1], title[FILE_PATH_MAX];
@@ -73,6 +80,7 @@ static void tell_terminal_where(void)
     }
     url[n] = '\0';
     title[t] = '\0';
+    safe_text_in_place(title);          /* the C1 controls too (K1445) */
     printf("\x1b]7;file://kovalen%s\x07\x1b]0;%s\x07", url, title);
 }
 
@@ -81,8 +89,12 @@ static void prompt(void)
     if (kosh.in_terminal)
         tell_terminal_where();
     bool root = kosh.me.uid == 0;
+    /* The folder's name as text (K1445): a folder named with terminal
+     * codes would otherwise run them at every prompt. */
+    static char cwd[SAFE_NAME_SIZE(FILE_PATH_MAX)];
+    safe_name(kosh.cwd, cwd, sizeof cwd);
     printf("%s%s@kovalen:%s%s \x1b[97m", root ? "\x1b[91m" : "\x1b[92m", kosh.me.name,
-           kosh.cwd, root ? "#" : ">");
+           cwd, root ? "#" : ">");
 }
 
 static void prompt_again(void *context)
@@ -125,6 +137,11 @@ static void offer_folder(struct line_completion *c, const char *word, size_t nam
             continue;                   /* hidden unless asked for */
         bool folder = entry.type == FILE_TYPE_DIR;
         if (programs_only && folder)
+            continue;
+        /* A name with terminal codes in it is never typed into the line
+         * (the editor would echo its bytes raw; K1445): type it by hand
+         * if it is really wanted - `ls` shows it escaped. */
+        if (!safe_name_is_plain(entry.name))
             continue;
         if (snprintf(text, sizeof text, "%.*s%s", (int)name_from, word, entry.name) >=
             sizeof text)
@@ -338,6 +355,16 @@ static int selftest(void)
     CHECK(run_line("cd -") == 0 && strcmp(kosh.cwd, start) == 0);
     CHECK(run_line("cd /bin/kosh") == 1 && strcmp(kosh.cwd, start) == 0);
     CHECK(run_line("cd /kosh-nowhere") == 1);
+    /* K1445 (audit 16, L3): a name in kosh's own message is text - the
+     * terminal never gets its codes (ESC, BEL, a C1 CSI). */
+    {
+        static char out[1024];
+        const char *argv[] = { "kosh", "-c", "cd '/kosh-\x1b]0;kt\x07\xc2\x9b" "2J'" };
+        CHECK(command_run_capture(argv, 3, out, sizeof out) == 1);
+        CHECK(strchr(out, 0x1b) == NULL && strchr(out, 0x07) == NULL &&
+              strstr(out, "\xc2\x9b") == NULL);
+        CHECK(strstr(out, "cd: /kosh-\\x1b]0;kt\\x07\\u009b2J: there is no such folder") != NULL);
+    }
     /* Redirection: into a file, then from it (kosh itself reads it). */
     CHECK(run_line("kosh -c 'KOSH_G=1' > /tmp/kosh-selftest.out") == 0);
     CHECK(run_line("kosh < /tmp/kosh-selftest.out") == 0);

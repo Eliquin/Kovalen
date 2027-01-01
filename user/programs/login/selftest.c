@@ -26,6 +26,13 @@
  *     backdrop at 800 x 600: tests/host/login_test.c draws the same with
  *     the same code on the host and checks the same numbers.
  *
+ *   - THE SECURE SCREEN (securedraw.c): the sign-in's and the menu's
+ *     golden images, normal and in the locked person's high contrast
+ *     (K1424; the host check draws the same); no stage shows the version
+ *     (K1443: the bottom-right corner is the bare ground, the curtain is
+ *     face.c's alone); a change of the sign-in's field and lines, or the
+ *     menu's items, drawn into its damage box alone gives exactly the
+ *     whole new frame (K1441).
  *   - THE ROOT PROMPT (K1400; rootprompt.c): its golden images at 800 x
  *     600 on the gradient in the dark theme, the light theme read from
  *     /res/themes/light.theme (as the secure screen reads it) and High
@@ -654,6 +661,157 @@ static void test_stages(bool root)
     gfx_surface_free(&s);
 }
 
+/* THE SECURE SCREEN (securedraw.c; K1424, K1441, K1443). */
+
+/* Are the two pictures the same inside `r`? */
+static bool same_in(const struct gfx_surface *a, const struct gfx_surface *b, struct gfx_rect r)
+{
+    for (int32_t y = r.y; y < r.y + r.h; y++)
+        for (int32_t x = r.x; x < r.x + r.w; x++)
+            if (a->pixels[(size_t)y * (size_t)a->stride + (size_t)x] !=
+                b->pixels[(size_t)y * (size_t)b->stride + (size_t)x])
+                return false;
+    return true;
+}
+
+static void copy_surface(struct gfx_surface *to, const struct gfx_surface *from)
+{
+    for (int32_t y = 0; y < from->height; y++)
+        memcpy(to->pixels + (size_t)y * (size_t)to->stride,
+               from->pixels + (size_t)y * (size_t)from->stride, (size_t)from->width * 4);
+}
+
+static void test_secure(void)
+{
+    struct gfx_surface s, t, u;
+    struct login_backdrop b = { 0 };
+    if (gfx_surface_alloc(&s, 800, 600) < 0 || gfx_surface_alloc(&t, 800, 600) < 0 ||
+        gfx_surface_alloc(&u, 800, 600) < 0 || !login_backdrop_set(&b, NULL, 800, 600)) {
+        CHECK(!"pictures in memory");
+        return;
+    }
+    /* The golden pictures: the sign-in and the menu, normal and in the
+     * locked person's high contrast (K1424). */
+    static const struct { int stage; bool hc; uint64_t golden; const char *what; } goldens[] = {
+        { LOGIN_SECURE_DRAW_SIGN_IN, false, LOGIN_GOLDEN_SECURE_SIGN_IN, "the secure sign-in" },
+        { LOGIN_SECURE_DRAW_SIGN_IN, true, LOGIN_GOLDEN_SECURE_SIGN_IN_HC,
+          "the secure sign-in in high contrast" },
+        { LOGIN_SECURE_DRAW_MENU, false, LOGIN_GOLDEN_SECURE_MENU, "the secure menu" },
+        { LOGIN_SECURE_DRAW_MENU, true, LOGIN_GOLDEN_SECURE_MENU_HC,
+          "the secure menu in high contrast" },
+    };
+    struct login_secure_view v;
+    for (size_t i = 0; i < sizeof goldens / sizeof goldens[0]; i++) {
+        login_secure_golden_view(&v, 800, 600, goldens[i].stage);
+        v.high_contrast = goldens[i].hc;
+        login_draw_secure(&s, &b, &v, NULL, NULL);
+        check_golden(&s, goldens[i].golden, goldens[i].what);
+    }
+    /* High contrast: no picture behind (the plain black ground), and not
+     * the normal picture. */
+    struct login_palette hc;
+    login_palette_get(&hc, true);
+    for (int stage = LOGIN_SECURE_DRAW_SIGN_IN; stage <= LOGIN_SECURE_DRAW_LEAVING; stage++) {
+        login_secure_golden_view(&v, 800, 600, stage);
+        login_draw_secure(&t, &b, &v, NULL, NULL);
+        v.high_contrast = true;
+        login_draw_secure(&s, &b, &v, NULL, NULL);
+        CHECK(gfx_get_pixel(&s, 4, 4) == gfx_get_pixel(&s, 795, 595));
+        CHECK(hash_surface(&s) != hash_surface(&t));
+        login_draw_ground(&u, &b, &hc, true);
+        CHECK(gfx_get_pixel(&s, 4, 4) == gfx_get_pixel(&u, 4, 4));
+    }
+
+    /* K1443: no version or commit in any stage - the bottom-right corner
+     * (where the login screen shows it) is the bare ground, normal and
+     * high contrast; the curtain is exactly face.c's, nothing over it. */
+    struct gfx_rect corner = gfx_rect_make(800 - 320, 600 - 80, 320, 80);
+    for (int hcv = 0; hcv < 2; hcv++) {
+        struct login_palette p;
+        login_palette_get(&p, hcv != 0);
+        for (int stage = LOGIN_SECURE_DRAW_SIGN_IN; stage <= LOGIN_SECURE_DRAW_LEAVING; stage++) {
+            login_secure_golden_view(&v, 800, 600, stage);
+            v.high_contrast = hcv != 0;
+            login_draw_secure(&s, &b, &v, NULL, NULL);
+            login_draw_ground(&u, &b, &p, true);
+            CHECK(same_in(&s, &u, corner));
+        }
+        struct login_curtain cv;
+        struct login_face f;
+        login_curtain_golden_view(&cv, 800, 600);
+        cv.look.high_contrast = hcv != 0;
+        login_face_layout(&cv.look, &cv.time, cv.width, cv.height, &f);
+        login_secure_golden_view(&v, 800, 600, LOGIN_SECURE_DRAW_CURTAIN);
+        login_draw_secure(&s, &b, &v, &cv, &f);
+        login_draw_curtain(&u, &b, &cv, &f);
+        CHECK(hash_surface(&s) == hash_surface(&u));
+    }
+
+    /* K1441: a change inside the sign-in's moving part (the dots, the
+     * wait, the caps warning, a message, the shake, the randomness line)
+     * drawn into its box alone over the old frame gives exactly the new
+     * frame drawn whole; so does the menu's. And the boxes are a strip,
+     * not the screen. */
+    for (int hcv = 0; hcv < 2; hcv++) {
+        struct login_secure_view before, after;
+        login_secure_golden_view(&before, 800, 600, LOGIN_SECURE_DRAW_SIGN_IN);
+        before.high_contrast = hcv != 0;
+        for (int change = 0; change < 7; change++) {
+            after = before;
+            switch (change) {
+            case 0: after.typed = 11; break;
+            case 1: after.wait_s = 17; break;
+            case 2: after.caps_lock = true; break;
+            case 3: strlcpy(after.message, "Wrong password", sizeof after.message); break;
+            case 4: after.shake = -9; break;
+            case 5: after.randomness.ready = false; after.randomness.bits = 96; break;
+            case 6: after.typed = 0; after.checking = true; break;
+            }
+            struct gfx_rect area = login_secure_sign_in_damage(&after);
+            CHECK(area.w == 800 && area.h > 0 && area.h < 600 / 3);
+            login_draw_secure(&t, &b, &before, NULL, NULL);
+            login_draw_secure(&s, &b, &after, NULL, NULL);      /* whole */
+            CHECK(hash_surface(&s) != hash_surface(&t));
+            copy_surface(&u, &t);
+            gfx_set_clip(&u, area);
+            login_draw_secure(&u, &b, &after, NULL, NULL);      /* the box alone */
+            gfx_reset_clip(&u);
+            CHECK(hash_surface(&u) == hash_surface(&s));
+            /* ... and back. */
+            copy_surface(&u, &s);
+            gfx_set_clip(&u, area);
+            login_draw_secure(&u, &b, &before, NULL, NULL);
+            gfx_reset_clip(&u);
+            CHECK(hash_surface(&u) == hash_surface(&t));
+        }
+        login_secure_golden_view(&before, 800, 600, LOGIN_SECURE_DRAW_MENU);
+        before.high_contrast = hcv != 0;
+        for (int change = 0; change < 3; change++) {
+            after = before;
+            if (change == 0)
+                after.selected = 2;
+            else if (change == 1)
+                after.hover = -1;
+            else
+                strlcpy(after.message, "Can't lock: EIO", sizeof after.message);
+            struct gfx_rect area = login_secure_menu_damage(&after);
+            CHECK(area.w == 800 && area.h > 0 && area.h < 600 / 2);
+            login_draw_secure(&t, &b, &before, NULL, NULL);
+            login_draw_secure(&s, &b, &after, NULL, NULL);
+            CHECK(hash_surface(&s) != hash_surface(&t));
+            copy_surface(&u, &t);
+            gfx_set_clip(&u, area);
+            login_draw_secure(&u, &b, &after, NULL, NULL);
+            gfx_reset_clip(&u);
+            CHECK(hash_surface(&u) == hash_surface(&s));
+        }
+    }
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+    gfx_surface_free(&t);
+    gfx_surface_free(&u);
+}
+
 int login_selftest(void)
 {
     test_rules();
@@ -662,6 +820,7 @@ int login_selftest(void)
     test_first_golden();
     test_curtain_golden();
     test_root_golden();
+    test_secure();
     struct account_entry me;
     memset(&me, 0, sizeof me);
     CHECK(identity(&me) == 0);

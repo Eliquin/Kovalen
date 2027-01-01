@@ -1047,6 +1047,51 @@ static void test_safe_name(void)
     CHECK(safe_name(worst_in, worst_out, sizeof worst_out) == 63 * 4);
 }
 
+/* K1445 (audit 16, L3): a message with a name in it. The same escapes,
+ * but its own line breaks, carriage returns and tabs stay, and a
+ * backslash stays single. And safe_name_is_plain says when a name needs
+ * none at all (kosh's completion offers only those). */
+static bool safe_text_is(const char *in, const char *want)
+{
+    char out[256];
+    size_t n = safe_text(in, out, sizeof out);
+    if (strcmp(out, want) != 0 || n != strlen(want)) {
+        printf("  safe_text: got \"%s\", want \"%s\"\n", out, want);
+        return false;
+    }
+    return true;
+}
+
+static void test_safe_text(void)
+{
+    CHECK(safe_text_is("Deleted /tmp/a\n", "Deleted /tmp/a\n"));
+    CHECK(safe_text_is("rm: can't delete /x\x1b[2J\x1b]0;evil\x07: gone\n",
+                       "rm: can't delete /x\\x1b[2J\\x1b]0;evil\\x07: gone\n"));
+    CHECK(safe_text_is("a\tb\rc\nd", "a\tb\rc\nd"));
+    CHECK(safe_text_is("C:\\path", "C:\\path"));          /* one backslash stays one */
+    CHECK(safe_text_is("\xc2\x9b" "2J \x9b \x7f \x08", "\\u009b2J \\x9b \\x7f \\x08"));
+    CHECK(safe_text_is("caf\xc3\xa9 \xe2\x94\x80", "caf\xc3\xa9 \xe2\x94\x80"));
+    /* No byte a terminal acts on survives, but the three kept. */
+    for (int b = 1; b < 256; b++) {
+        char in[2] = { (char)b, 0 }, out[16];
+        safe_text(in, out, sizeof out);
+        for (const unsigned char *q = (const unsigned char *)out; *q; q++)
+            CHECK((*q >= 0x20 && *q != 0x7f && *q < 0x80) || *q == '\n' || *q == '\r' ||
+                  *q == '\t');
+    }
+    char small[4];
+    CHECK(safe_text("ab\x1b", small, sizeof small) == 2 && strcmp(small, "ab") == 0);
+
+    CHECK(safe_name_is_plain("notes.txt"));
+    CHECK(safe_name_is_plain("caf\xc3\xa9 a\\b"));
+    CHECK(safe_name_is_plain(""));
+    CHECK(!safe_name_is_plain("a\x1b"));
+    CHECK(!safe_name_is_plain("a\tb"));
+    CHECK(!safe_name_is_plain("\xc2\x9b"));
+    CHECK(!safe_name_is_plain("\x9b"));
+    CHECK(!safe_name_is_plain("\xe6\x97"));
+}
+
 /* Review r3, finding 11: the security log's fields, cleaned in place by
  * the same rule (C1 in UTF-8 and stray 0x80-0x9F included). */
 static bool safe_in_place_is(const char *in, const char *want)
@@ -1184,6 +1229,7 @@ int main(void)
     test_crc32();
     test_json_text();
     test_safe_name();
+    test_safe_text();
     test_safe_text_in_place();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);

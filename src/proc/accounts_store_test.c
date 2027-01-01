@@ -40,6 +40,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "lib/sha256.h"           /* secure_zero */
 
 #define TOP         "/tmp/ktacct"
 #define FOLDER      TOP "/Kovalen/System"
@@ -448,4 +449,60 @@ KTEST(keepfiles_recovery_key_is_wiped_only_once_handed_over)
     KCHECK_EQ(keepfiles_status(&s, &root), 0);
     KCHECK(strcmp(s.recovery_key, "NEW-KEY") == 0);
     keepfiles_test_set_recovery_key(NULL);
+}
+
+/* What a root shell wrote into `path` (up to size - 1 bytes), or "". */
+static void read_small_file(const char *path, char *out, size_t size)
+{
+    struct vfs_file *f;
+    out[0] = '\0';
+    if (vfs_open(path, FILE_READ, &f) < 0)
+        return;
+    long n = vfs_read(f, out, size - 1);
+    vfs_close(f);
+    out[n > 0 ? n : 0] = '\0';
+}
+
+static int root_shell(const char *line)
+{
+    const char *argv[] = { "kosh", "-c", line };
+    struct process *p;
+    if (process_spawn_as("kosh", argv, 3, NULL, "/", 0, NULL, &p) < 0)
+        return -1;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+/* K1447 (audit 16, L10): a setup that finished while nothing followed it
+ * (its window closed) left its recovery key, shown only once, in the
+ * kernel for good. Plain `homes` hands it out now - but only where it can
+ * be shown: `homes > FILE` without --json never takes it (the kernel
+ * wipes it once handed over), `homes --json` into a file does. */
+KTEST(homes_hands_out_a_recovery_key_no_one_was_shown)
+{
+    struct cred root = CRED_ROOT;
+    struct disk_keep_status s;
+    static char out[4096];
+    keepfiles_test_set_finished("KT1447-ABCD-EFGH");
+    /* Redirected without --json: not taken, not written. */
+    KCHECK_EQ(root_shell("homes > /tmp/kt1447.txt"), 0);
+    read_small_file("/tmp/kt1447.txt", out, sizeof out);
+    KCHECK(out[0] != '\0' && strstr(out, "KT1447") == NULL);
+    KCHECK_EQ(keepfiles_status(&s, &root), 0);
+    KCHECK(strcmp(s.recovery_key, "KT1447-ABCD-EFGH") == 0);
+    /* --json into a file: handed out there, once, under its own name. */
+    KCHECK_EQ(root_shell("homes --json > /tmp/kt1447.txt"), 0);
+    read_small_file("/tmp/kt1447.txt", out, sizeof out);
+    KCHECK(strstr(out, "\"pending_recovery_key\":\"KT1447-ABCD-EFGH\"") != NULL);
+    KCHECK_EQ(keepfiles_status(&s, &root), 0);
+    KCHECK_EQ(s.recovery_key[0], '\0');
+    /* Handed out: the next `homes --json` has none. */
+    KCHECK_EQ(root_shell("homes --json > /tmp/kt1447.txt"), 0);
+    read_small_file("/tmp/kt1447.txt", out, sizeof out);
+    KCHECK(out[0] == '{' && strstr(out, "pending_recovery_key") == NULL);
+    secure_zero(out, sizeof out);
+    vfs_unlink("/tmp/kt1447.txt");
+    keepfiles_test_set_finished(NULL);
 }
