@@ -696,3 +696,41 @@ Risks left open:
   app ends when the desktop restarts (r4 X1): each its own step.
 - Debt: K1341-K1344 (kui), K1350-K1353 (desktop), K1360-K1364 (pictures in
   a sandbox, file work on the main thread, polls, saves).
+
+## 16. The services and the shell (31 December 2026 - 1 January 2027)
+
+Four fresh reviews: the core services (initk, sessionk, accountk, diskk,
+keepfiles; 1 high, 5 medium), the trust surfaces (portalk, login; 1
+high, 1 medium), Transfers (7 medium) and kosh with the commands (1
+high, 5 medium), plus about 40 lows. Every claim was checked against the
+code; the verdicts are in PLAN.md's rows K1430-K1459. A fresh review of
+all the fixes (K1530) found 1 medium and 5 lows, all confirmed.
+
+Bugs fixed, each with a test that fails without its fix:
+- One oversized message to "init" wedged process 1 at 100 % CPU; agents
+  could stop services with the person's or root's rights through initk.
+- The kernel's out-of-memory kill of the desktop read as a logout and
+  ended the session; initk never retried a refused power-off.
+- A disk rule for one serial gave rights [all] withheld; rules can now
+  name a disk's full identity, and leave-outs follow [all].
+- Passwords: 200 000 PBKDF2 rounds with an upgrade at login; new
+  passwords need 8 characters and no common password.
+- AltGr could not be typed on the login, lock or root screens; the
+  secure screen is started only from the boot image.
+- The engine's copies and cross-volume cp/mv made private files
+  world-readable; delete jobs and self-paused jobs waited for ever;
+  agents could take every transferk slot and list every job.
+- `mv` across volumes deleted the destination when the source stayed;
+  write errors on redirected output were swallowed; `mkdir -p` could
+  succeed without making anything; JSON previews were invalid; the
+  recovery key went to the serial log.
+- From the fix review: a message with attachments could get a limited
+  service ended; hostile names could fake lines in command output.
+
+Risks left open:
+- No service has limits yet: each needs a figure measured on the Legion
+  (K1529).
+- initk replies as process 1 to any port a request carries (K1532); the
+  foreground check is made when initk reads a power request (K1531).
+- Debt: the open parts of K1433-K1459, K1540 (a test for K1440's L14).
+
