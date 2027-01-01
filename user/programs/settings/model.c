@@ -836,18 +836,18 @@ void transcript_answer(const char *text, size_t length, char *out, size_t size)
 /*
  * The Apps page (page_apps.c) removes an app the way a person would in
  * the Terminal: `uninstall NAME --yes` (Kondensar's program, as root;
- * `sudo` in front for anyone else, which asks root's password). What
+ * anyone else asks the root dialog, rootwork.c). What
  * Kondensar and the shell print is read here, line by line - the echoed
  * command line left out, since it holds the app's name too.
  */
 
-bool uninstall_command(const char *name, bool delete_data, bool root, char *out, size_t size)
+bool uninstall_command(const char *name, bool delete_data, char *out, size_t size)
 {
     if (size > 0)
         out[0] = '\0';
     if (name == NULL || !appconf_name_ok(name))
         return false;
-    int n = snprintf(out, size, "%suninstall %s --yes%s", root ? "" : "sudo ", name,
+    int n = snprintf(out, size, "uninstall %s --yes%s", name,
                      delete_data ? " --delete-data" : "");
     if (n < 0 || (size_t)n >= size) {
         if (size > 0)
@@ -947,7 +947,7 @@ static bool path_file_char(char c)
            c == '/' || c == '.' || c == '_' || c == '-';
 }
 
-bool install_command(const char *path_file, const char *name, const char *sha256, bool root,
+bool install_command(const char *path_file, const char *name, const char *sha256,
                      char *out, size_t size)
 {
     if (size > 0)
@@ -961,8 +961,8 @@ bool install_command(const char *path_file, const char *name, const char *sha256
     for (const char *p = sha256; *p != '\0'; p++)
         if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')))
             return false;
-    int n = snprintf(out, size, "%sinstall --path-file %s --expect %s --sha256 %s --progress --yes",
-                     root ? "" : "sudo ", path_file, name, sha256);
+    int n = snprintf(out, size, "install --path-file %s --expect %s --sha256 %s --progress --yes",
+                     path_file, name, sha256);
     if (n < 0 || (size_t)n >= size) {
         if (size > 0)
             out[0] = '\0';
@@ -1155,12 +1155,15 @@ static bool licence_complete(const struct licence_entry *e)
     return e->name[0] != '\0' && e->text[0] != '\0';
 }
 
-int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max)
+int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max,
+                        int *more)
 {
-    int count = 0;
-    bool open = false;              /* out[count] is being filled         */
+    int count = 0, past = 0;
+    bool open = false;              /* *e is being filled                  */
+    struct licence_entry spare;     /* past max: read only to be counted   */
+    struct licence_entry *e = count < max ? &out[count] : &spare;
     size_t at = 0;
-    while (at < length && count < max) {
+    while (at < length) {
         size_t end = at;
         while (end < length && text[end] != '\n')
             end++;
@@ -1171,16 +1174,21 @@ int licence_index_parse(const char *text, size_t length, struct licence_entry *o
         at = end + 1;
         if (n == 0) {
             /* A blank line: the entry so far is done. */
-            if (open && licence_complete(&out[count]))
-                count++;
+            if (open && licence_complete(e)) {
+                if (count < max)
+                    count++;
+                else
+                    past++;
+            }
             open = false;
+            e = count < max ? &out[count] : &spare;
             continue;
         }
         const char *colon = memchr(line, ':', n);
         if (line[0] == '#' || colon == NULL)
             continue;
         if (!open) {
-            memset(&out[count], 0, sizeof out[count]);
+            memset(e, 0, sizeof *e);
             open = true;
         }
         size_t key = (size_t)(colon - line);
@@ -1190,7 +1198,6 @@ int licence_index_parse(const char *text, size_t length, struct licence_entry *o
             value++;
             left--;
         }
-        struct licence_entry *e = &out[count];
         if (key == 4 && memcmp(line, "name", 4) == 0)
             copy_value(e->name, sizeof e->name, value, left);
         else if (key == 7 && memcmp(line, "version", 7) == 0)
@@ -1201,8 +1208,14 @@ int licence_index_parse(const char *text, size_t length, struct licence_entry *o
             copy_value(e->text, sizeof e->text, value, left);
     }
     /* The last entry, when no blank line follows it. */
-    if (open && count < max && licence_complete(&out[count]))
-        count++;
+    if (open && licence_complete(e)) {
+        if (count < max)
+            count++;
+        else
+            past++;
+    }
+    if (more != NULL)
+        *more = past;
     return count;
 }
 
@@ -1427,8 +1440,31 @@ int fw_explain_question(int direction, int kind, const char *port, const char *a
             *why = "An app's name has no spaces or control characters.";
             return -EINVAL;
         }
+    /* The kernel's own rule (net_fw_app_name_ok), in its words here
+     * rather than a bare "invalid" from the call (audit 17, L5). */
+    if (length > 0 && !net_fw_app_name_ok(app)) {
+        *why = "An app's name is small letters and digits, with - or _ after the first.";
+        return -EINVAL;
+    }
     memcpy(out->app, app, length);
     return 0;
+}
+
+/* ------------------------------------------------ the security log -- */
+
+void security_log_words(const char *kind, const char *subject, size_t subject_size,
+                        const char *when, const char *detail, size_t detail_size,
+                        char *title, size_t title_size, char *line, size_t line_size)
+{
+    char safe_subject[GFX_TEXT_SAFE_SIZE(32)], safe_detail[GFX_TEXT_SAFE_SIZE(92)];
+    if (subject_size > 32)
+        subject_size = 32;
+    if (detail_size > 92)
+        detail_size = 92;
+    gfx_text_safe(subject, subject_size, safe_subject, sizeof safe_subject);
+    gfx_text_safe(detail, detail_size, safe_detail, sizeof safe_detail);
+    snprintf(title, title_size, "%s%s%s", kind, safe_subject[0] ? " - " : "", safe_subject);
+    snprintf(line, line_size, "%s%s%s", when, when[0] ? "  " : "", safe_detail);
 }
 
 /* ------------------------------------ the router's MAC (K920, K807) -- */

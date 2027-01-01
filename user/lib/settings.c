@@ -1153,6 +1153,34 @@ bool settings_refresh(struct settings *s)
     return changed;
 }
 
+int settings_discard(struct settings *s)
+{
+    if (s == NULL)
+        return -EINVAL;
+    for (size_t i = 0; i < s->op_count; i++)
+        op_free(&s->ops[i]);
+    s->op_count = 0;
+    /* Forget what was last read, so load_user parses the file again
+     * instead of finding it "unchanged" and keeping s->user, which still
+     * has the dropped changes applied. user_error 1 matches no load's. */
+    free(s->seen);
+    s->seen = NULL;
+    s->seen_size = 0;
+    s->user_broken = false;
+    s->user_error = 1;
+    bool changed;
+    int err = load_user(s, &changed);
+    if (err < 0) {
+        /* Not read now (-ENOMEM; -EAGAIN while someone saves): show the
+         * defaults rather than the dropped changes; the next
+         * settings_refresh reads the file (user_error still matches
+         * nothing). */
+        settings_doc_free(&s->user);
+        return err;
+    }
+    return 0;
+}
+
 bool settings_persistent(void)
 {
     struct fs_info info;

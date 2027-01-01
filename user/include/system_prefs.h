@@ -370,9 +370,13 @@ struct settings;
  * an unknown name or a number out of range is the default. */
 void system_prefs_read(struct settings *s, struct system_prefs *p);
 
-/* Every key of `p` into an open "system" domain (not saved: the caller
- * calls settings_save). 0; -EINVAL (no domain, or a field out of range:
- * nothing is written); else the first error of the settings library. */
+/* The keys of `p` that differ from what the open "system" domain holds
+ * now into it (not saved: the caller calls settings_save). Only those:
+ * a change of one field never writes the others back as last read, so a
+ * change another program saved meanwhile survives the merge, and a
+ * default stays a default (audit 17, M3). 0; -EINVAL (no domain, or a
+ * field out of range: nothing is written); else the first error of the
+ * settings library. */
 int system_prefs_write(struct settings *s, const struct system_prefs *p);
 
 /* The choices programs follow now, read from the files (no desktop):

@@ -23,7 +23,14 @@
 
 #define DEPTH_MAX    24
 #define ANCHORS_MAX  160
-#define KEYS_MAX     256
+/* Keys given in one frame, remembered to hand out each once. The
+ * firewall page alone may show 256 rules of two keyed parts each, so
+ * room for 2048 (it was 256: past it keys were not remembered, and two
+ * parts could get one id - kui refused the frame's duplicate ids; audit
+ * 17, L6). An open-addressing set, so a frame costs O(keys), not
+ * O(keys^2), when the page is long. */
+#define KEYS_MAX     2048
+#define KEY_SLOTS    4096               /* a power of 2, twice KEYS_MAX     */
 #define ICON_CACHE   48
 
 static struct {
@@ -35,8 +42,9 @@ static struct {
     /* the anchors of the frame just described */
     struct { uint64_t hash; kui_id id; } anchors[ANCHORS_MAX];
     int      anchor_count;
-    uint64_t keys[KEYS_MAX];            /* keys given this frame (dedupe)  */
+    uint64_t keys[KEY_SLOTS];           /* keys given this frame, 0 empty  */
     int      key_count;
+    bool     keys_full;                 /* more than KEYS_MAX: said once   */
 } p;
 
 static struct {
@@ -70,6 +78,8 @@ void parts_begin(kui_ui *ui, kui_id column, const char *flash)
     p.stack[0] = column;
     p.cards = 0;
     p.anchor_count = 0;
+    if (p.key_count > 0)
+        memset(p.keys, 0, sizeof p.keys);
     p.key_count = 0;
     strlcpy(p.flash, flash != NULL ? flash : "", sizeof p.flash);
 }
@@ -79,6 +89,30 @@ void parts_end(void)
     p.depth = 0;
 }
 
+/* Is `key` free this frame? Then it is taken now, and true. Key 0 is
+ * never stored (it marks a free slot). */
+static bool key_take(uint64_t key)
+{
+    if (key == 0)
+        return true;
+    size_t i = (size_t)(key ^ (key >> 29)) & (KEY_SLOTS - 1);
+    while (p.keys[i] != 0) {
+        if (p.keys[i] == key)
+            return false;
+        i = (i + 1) & (KEY_SLOTS - 1);
+    }
+    if (p.key_count < KEYS_MAX) {
+        p.keys[i] = key;
+        p.key_count++;
+    } else if (!p.keys_full) {
+        /* Past the set's room a key may be given twice (kui then refuses
+         * the frame's duplicate). No page comes near it; said once. */
+        p.keys_full = true;
+        printf("settings: more than %d keyed parts on one page\n", KEYS_MAX);
+    }
+    return true;
+}
+
 /* A key for `name` not used yet in this frame (the n-th of that name). */
 static uint64_t fresh_key(const char *kind, const char *name)
 {
@@ -86,14 +120,8 @@ static uint64_t fresh_key(const char *kind, const char *name)
     snprintf(text, sizeof text, "%s:%s", kind, name != NULL ? name : "");
     for (uint64_t n = 0;; n++) {
         uint64_t key = n == 0 ? kui_key(text) : kui_key_n(text, n);
-        bool used = false;
-        for (int i = 0; i < p.key_count && !used; i++)
-            used = p.keys[i] == key;
-        if (!used) {
-            if (p.key_count < KEYS_MAX)
-                p.keys[p.key_count++] = key;
+        if (key_take(key))
             return key;
-        }
     }
 }
 

@@ -191,40 +191,63 @@ int system_prefs_write(struct settings *s, const struct system_prefs *p)
     if (memchr(p->name, '\0', sizeof p->name) == NULL || system_name_check(p->name, name) != NULL ||
         strcmp(name, p->name) != 0)
         return -EINVAL;                 /* only a checked name is written */
+    /* Only what differs from what `s` holds now is written (audit 17,
+     * M3): a click on one control must not write every other key back
+     * as this program last read it - that would undo a change another
+     * program (`config set`, the desktop, a second Settings) saved since,
+     * as the save merges key by key - nor pin every default into the
+     * person's file, where a later change of the default never reaches. */
+    struct system_prefs now;
+    system_prefs_read(s, &now);
     int err = 0;
-#define PUT(call) do { int e_ = (call); if (e_ < 0 && err == 0) err = e_; } while (0)
-    PUT(settings_set_string(s, "appearance", "theme", system_theme_names[p->theme]));
-    PUT(settings_set_int(s, "appearance", "light_from", p->light_from));
-    PUT(settings_set_int(s, "appearance", "dark_from", p->dark_from));
-    PUT(settings_set_string(s, "appearance", "accent", system_accent_names[p->accent]));
-    PUT(settings_set_int(s, "appearance", "scale", p->scale));
-    PUT(settings_set_int(s, "accessibility", "text_size", p->text_size));
-    PUT(settings_set_bool(s, "accessibility", "reduce_motion", p->reduce_motion));
-    PUT(settings_set_bool(s, "accessibility", "focus_always", p->focus_always));
-    PUT(settings_set_bool(s, "accessibility", "high_contrast", p->high_contrast));
-    PUT(settings_set_string(s, "regional", "week_start",
-                            system_week_start_names[week_start_index(p->week_start)]));
-    PUT(settings_set_string(s, "regional", "date_format",
-                            system_date_format_names[p->date_format]));
-    PUT(settings_set_string(s, "regional", "temperature",
-                            system_temperature_names[p->temperature]));
-    PUT(settings_set_string(s, "agents", "requests",
-                            system_agent_requests_names[p->agent_requests]));
-    PUT(settings_set_string(s, "files", "name_clash", system_name_clash_names[p->name_clash]));
-    PUT(settings_set_bool(s, "files", "verify_copies", p->verify_copies));
-    PUT(settings_set_bool(s, "files", "notify_done", p->notify_done));
-    PUT(settings_set_string(s, "files", "trash_auto_delete",
-                            system_trash_age_names[p->trash_auto_delete]));
-    PUT(settings_set_string(s, "files", "trash_when_low",
-                            system_trash_low_names[p->trash_when_low]));
-    PUT(settings_set_string(s, "files", "trash_max_size",
-                            system_trash_max_names[p->trash_max_size]));
-    PUT(settings_set_bool(s, "clipboard", "history", p->clip_history));
-    PUT(settings_set_int(s, "clipboard", "history_size", p->clip_history_size));
-    PUT(settings_set_bool(s, "clipboard", "clear_at_logout", p->clip_clear_at_logout));
-    PUT(p->name[0] != '\0' ? settings_set_string(s, "about", "name", p->name)
-                           : settings_remove(s, "about", "name"));
+#define PUT(field, call)                                                       \
+    do {                                                                       \
+        if (p->field != now.field) {                                           \
+            int e_ = (call);                                                   \
+            if (e_ < 0 && err == 0)                                            \
+                err = e_;                                                      \
+        }                                                                      \
+    } while (0)
+    PUT(theme, settings_set_string(s, "appearance", "theme", system_theme_names[p->theme]));
+    PUT(light_from, settings_set_int(s, "appearance", "light_from", p->light_from));
+    PUT(dark_from, settings_set_int(s, "appearance", "dark_from", p->dark_from));
+    PUT(accent, settings_set_string(s, "appearance", "accent", system_accent_names[p->accent]));
+    PUT(scale, settings_set_int(s, "appearance", "scale", p->scale));
+    PUT(text_size, settings_set_int(s, "accessibility", "text_size", p->text_size));
+    PUT(reduce_motion, settings_set_bool(s, "accessibility", "reduce_motion", p->reduce_motion));
+    PUT(focus_always, settings_set_bool(s, "accessibility", "focus_always", p->focus_always));
+    PUT(high_contrast, settings_set_bool(s, "accessibility", "high_contrast", p->high_contrast));
+    PUT(week_start, settings_set_string(s, "regional", "week_start",
+                                        system_week_start_names[week_start_index(p->week_start)]));
+    PUT(date_format, settings_set_string(s, "regional", "date_format",
+                                         system_date_format_names[p->date_format]));
+    PUT(temperature, settings_set_string(s, "regional", "temperature",
+                                         system_temperature_names[p->temperature]));
+    PUT(agent_requests, settings_set_string(s, "agents", "requests",
+                                            system_agent_requests_names[p->agent_requests]));
+    PUT(name_clash, settings_set_string(s, "files", "name_clash",
+                                        system_name_clash_names[p->name_clash]));
+    PUT(verify_copies, settings_set_bool(s, "files", "verify_copies", p->verify_copies));
+    PUT(notify_done, settings_set_bool(s, "files", "notify_done", p->notify_done));
+    PUT(trash_auto_delete, settings_set_string(s, "files", "trash_auto_delete",
+                                               system_trash_age_names[p->trash_auto_delete]));
+    PUT(trash_when_low, settings_set_string(s, "files", "trash_when_low",
+                                            system_trash_low_names[p->trash_when_low]));
+    PUT(trash_max_size, settings_set_string(s, "files", "trash_max_size",
+                                            system_trash_max_names[p->trash_max_size]));
+    PUT(clip_history, settings_set_bool(s, "clipboard", "history", p->clip_history));
+    PUT(clip_history_size, settings_set_int(s, "clipboard", "history_size", p->clip_history_size));
+    PUT(clip_clear_at_logout, settings_set_bool(s, "clipboard", "clear_at_logout",
+                                                p->clip_clear_at_logout));
 #undef PUT
+    /* The name against the text as held, not as read: a hand-edited name
+     * that breaks the rule reads as none, and writing none removes it. */
+    if (strcmp(settings_get_string(s, "about", "name", ""), p->name) != 0) {
+        int e = p->name[0] != '\0' ? settings_set_string(s, "about", "name", p->name)
+                                   : settings_remove(s, "about", "name");
+        if (e < 0 && err == 0)
+            err = e;
+    }
     return err;
 }
 

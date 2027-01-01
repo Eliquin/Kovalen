@@ -1029,7 +1029,21 @@ static void test_anchors(void)
         { "security/firewall", "Answer pings", -EACCES },
         { "security/agents", "Agents may ask you", -EACCES },
         { "accounts/lock", "Lock Now", -EACCES },
-        { "notifications", "Do Not Disturb", 0 },
+        /* audit 17, M2: Do Not Disturb and the pop-ups silence every
+         * app, so they are the person's like the per-app switches; the
+         * layout, lid, pointer and desktop layout too (owner questions
+         * decided: each takes the machine from the person) */
+        { "notifications", "Do Not Disturb", -EACCES },
+        { "notifications", "Show pop-up notifications", -EACCES },
+        { "notifications", "Send Test Notification", 0 },
+        { "devices/keyboard", "English (United States)", -EACCES },
+        { "devices/keyboard", "Delay until repeat", 0 },
+        { "devices/mouse", "Left-handed", -EACCES },
+        { "power", "When the lid closes", -EACCES },
+        { "power", "Use Power saver on battery", 0 },
+        { "personalisation", "Open apps", -EACCES },
+        { "personalisation", "Pinned apps beside the apps", -EACCES },
+        { "personalisation", "Theme", 0 },
         { "apps/defaults", "Pictures", -EACCES },
         { "apps/defaults", "Reset to Kovalen's apps", -EACCES },
         { "storage/trash", "Delete items in the Trash after", -EACCES },
@@ -1072,7 +1086,12 @@ static void test_anchors(void)
          * person's answer on an ordinary page and -EACCES on a
          * person-only one. */
         int person = kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
-        CHECK(person != -EACCES && person != -ENOENT);
+        checks++;
+        if (person == -EACCES || person == -ENOENT) {
+            failures++;
+            printf("settings selftest: FAILED: the person on %s's \"%s\": %d\n", gates[i].page,
+                   gates[i].row, person);
+        }
         int got = kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_AGENT, 7);
         int want = gates[i].expected == -EACCES ? -EACCES : person;
         checks++;
@@ -1318,7 +1337,7 @@ static void test_licences(void)
                     "name:    SQLite\r\n"
                     "licence: Public domain\r\n"
                     "text:    /res/licenses/sqlite.txt";      /* no blank line at the end */
-    int n = licence_index_parse(t, strlen(t), e, LICENCE_MAX);
+    int n = licence_index_parse(t, strlen(t), e, LICENCE_MAX, NULL);
     CHECK_EQ(n, 2);
     CHECK_STR(e[0].name, "musl");
     CHECK_STR(e[0].version, "1.2.5");
@@ -1328,13 +1347,26 @@ static void test_licences(void)
     CHECK_STR(e[1].version, "");
     CHECK_STR(e[1].licence, "Public domain");
     CHECK_STR(e[1].text, "/res/licenses/sqlite.txt");
-    CHECK_EQ(licence_index_parse(t, strlen(t), e, 1), 1);          /* only room for one */
-    CHECK_EQ(licence_index_parse("", 0, e, LICENCE_MAX), 0);
-    CHECK_EQ(licence_index_parse("# only a comment\n", 17, e, LICENCE_MAX), 0);
+    int more = -1;
+    CHECK_EQ(licence_index_parse(t, strlen(t), e, 1, &more), 1);   /* only room for one */
+    CHECK_EQ(more, 1);                                              /* ... and it says so */
+    CHECK_EQ(licence_index_parse(t, strlen(t), e, LICENCE_MAX, &more), 2);
+    CHECK_EQ(more, 0);
+    /* audit 17, L10: 30 entries, room for 24 - 6 more, none lost quietly */
+    static char many[30 * 48];
+    size_t mlen = 0;
+    for (int i = 0; i < 30; i++)
+        mlen += (size_t)snprintf(many + mlen, sizeof many - mlen, "name: part%d\ntext: /x%d\n\n",
+                                 i, i);
+    CHECK_EQ(licence_index_parse(many, mlen, e, 24, &more), 24);
+    CHECK_EQ(more, 6);
+    CHECK_STR(e[23].name, "part23");
+    CHECK_EQ(licence_index_parse("", 0, e, LICENCE_MAX, NULL), 0);
+    CHECK_EQ(licence_index_parse("# only a comment\n", 17, e, LICENCE_MAX, NULL), 0);
     /* A value longer than its field is cut, not spilled. */
     const char *longer = "name: a name longer than the forty bytes the field has room for\n"
                          "text: /x\n";
-    CHECK_EQ(licence_index_parse(longer, strlen(longer), e, LICENCE_MAX), 1);
+    CHECK_EQ(licence_index_parse(longer, strlen(longer), e, LICENCE_MAX, NULL), 1);
     CHECK_EQ(strlen(e[0].name), sizeof e[0].name - 1);
 
     /* The stick's own index (tools/make_licenses.sh): every entry read. */
@@ -1344,7 +1376,7 @@ static void test_licences(void)
                error_name(h));
         return;
     }
-    static char index[16384];
+    static char index[LICENCE_INDEX_MAX];
     long got = 0, part;
     while (got < (long)sizeof index &&
            (part = file_read(h, index + got, sizeof index - (size_t)got)) > 0)
@@ -1353,7 +1385,8 @@ static void test_licences(void)
     CHECK(got > 0 && got < (long)sizeof index);
     if (got <= 0)
         return;
-    n = licence_index_parse(index, (size_t)got, e, LICENCE_MAX);
+    n = licence_index_parse(index, (size_t)got, e, LICENCE_MAX, &more);
+    CHECK_EQ(more, 0);                  /* the stick's index fits whole */
     CHECK(n >= 12);
     int names = 0;
     for (size_t i = 0; i + 6 <= (size_t)got; i++)
@@ -1368,18 +1401,18 @@ static void test_licences(void)
 static void test_apps(void)
 {
     char command[96];
-    CHECK(uninstall_command("hello-window", false, true, command, sizeof command));
+    CHECK(uninstall_command("hello-window", false, command, sizeof command));
     CHECK_STR(command, "uninstall hello-window --yes");
-    CHECK(uninstall_command("hello-window", true, false, command, sizeof command));
-    CHECK_STR(command, "sudo uninstall hello-window --yes --delete-data");
+    CHECK(uninstall_command("hello-window", true, command, sizeof command));
+    CHECK_STR(command, "uninstall hello-window --yes --delete-data");
     /* Nothing but an app's name ever reaches the shell. */
-    CHECK(!uninstall_command("hello; format sata1", false, true, command, sizeof command));
+    CHECK(!uninstall_command("hello; format sata1", false, command, sizeof command));
     CHECK_STR(command, "");
-    CHECK(!uninstall_command("", false, true, command, sizeof command));
-    CHECK(!uninstall_command("../etc", false, true, command, sizeof command));
-    CHECK(!uninstall_command("Hello", false, true, command, sizeof command));
-    CHECK(!uninstall_command("hello-window", true, false, command, 20));    /* doesn't fit */
-    CHECK(!uninstall_command(NULL, false, true, command, sizeof command));
+    CHECK(!uninstall_command("", false, command, sizeof command));
+    CHECK(!uninstall_command("../etc", false, command, sizeof command));
+    CHECK(!uninstall_command("Hello", false, command, sizeof command));
+    CHECK(!uninstall_command("hello-window", true, command, 20));    /* doesn't fit */
+    CHECK(!uninstall_command(NULL, false, command, sizeof command));
 
 #define VERDICT(t, name, d) uninstall_verdict((t), strlen(t), (name), (d))
     int deleted = -1;
@@ -1472,38 +1505,52 @@ static void test_install(void)
      * file name as long as the window keeps (63 bytes) - fits what the
      * shell job types (it once didn't: "name too long", K487). */
     CHECK(install_command("/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.path",
-                          "abcdefghijklmnopqrstuvwxyz012345", sha, false, command,
+                          "abcdefghijklmnopqrstuvwxyz012345", sha, command,
                           sizeof command));
     CHECK_EQ(strlen("/tmp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.path"), 63);
-    CHECK(install_command("/tmp/settings-install-12-345-0.path", "hello-window", sha, true,
+    CHECK(install_command("/tmp/settings-install-12-345-0.path", "hello-window", sha,
                           command, sizeof command));
     CHECK_STR(command, "install --path-file /tmp/settings-install-12-345-0.path --expect "
                        "hello-window --sha256 00112233445566778899aabbccddeeff0011223344556677"
                        "8899aabbccddeeff --progress --yes");
-    CHECK(install_command("/tmp/x.path", "hello-window", sha, false, command, sizeof command));
-    CHECK(strncmp(command, "sudo install --path-file /tmp/x.path --expect hello-window "
-                           "--sha256 ", 68) == 0);
+    /* audit 17, L7: the path file's name is random (another program
+     * can't make it first), the file private and made new */
+    char pf1[64], pf2[64];
+    CHECK_EQ(install_path_file_write("/home/a/b c.kapp", pf1, sizeof pf1), 0);
+    CHECK_EQ(install_path_file_write("/home/a/b c.kapp", pf2, sizeof pf2), 0);
+    CHECK(strcmp(pf1, pf2) != 0);
+    CHECK(strlen(pf1) == strlen("/tmp/settings-install-") + 16 + strlen(".path") &&
+          strncmp(pf1, "/tmp/settings-install-", 22) == 0);
+    for (size_t i = 22; i < 38 && i < strlen(pf1); i++)
+        CHECK((pf1[i] >= '0' && pf1[i] <= '9') || (pf1[i] >= 'a' && pf1[i] <= 'f'));
+    struct file_info pfi;
+    CHECK_EQ(file_stat(pf1, &pfi), 0);
+    CHECK_EQ(pfi.mode & 0777, 0600);
+    CHECK_EQ((long)pfi.size, (long)strlen("/home/a/b c.kapp"));
+    CHECK(install_command(pf1, "hello-window", sha, command, sizeof command));
+    file_delete(pf1);
+    file_delete(pf2);
     /* Nothing the shell could read differently gets in: no quote, space,
      * semicolon, control character - and only an app's name and a
      * SHA-256 (K487). */
-    CHECK(!install_command("/tmp/a\"b.path", "x", sha, true, command, sizeof command));
+    CHECK(!install_command("/tmp/a\"b.path", "x", sha, command, sizeof command));
     CHECK_STR(command, "");
-    CHECK(!install_command("/tmp/a b.path", "x", sha, true, command, sizeof command));
-    CHECK(!install_command("/tmp/a;reboot", "x", sha, true, command, sizeof command));
-    CHECK(!install_command("/tmp/a\nb", "x", sha, true, command, sizeof command));
-    CHECK(!install_command("tmp/relative", "x", sha, true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "x;reboot", sha, true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "Hello", sha, true, command, sizeof command));
-    CHECK(!install_command(NULL, "x", sha, true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "hello-window", sha, false, command, 60));
-    CHECK(!install_command("/tmp/x.path", "x", NULL, true, command, sizeof command));
-    CHECK(!install_command("/tmp/x.path", "x", "00ff", true, command, sizeof command));
+    CHECK(!install_command("/tmp/a b.path", "x", sha, command, sizeof command));
+    CHECK(!install_command("/tmp/a;reboot", "x", sha, command, sizeof command));
+    CHECK(!install_command("/tmp/a\nb", "x", sha, command, sizeof command));
+    CHECK(!install_command("tmp/relative", "x", sha, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x;reboot", sha, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "Hello", sha, command, sizeof command));
+    CHECK(!install_command(NULL, "x", sha, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "hello-window", sha, command, 60));
+    CHECK(!install_command("/tmp/x.path", "x", NULL, command, sizeof command));
+    CHECK(!install_command("/tmp/x.path", "x", "00ff", command, sizeof command));
     CHECK(!install_command("/tmp/x.path", "x",
                            "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff",
-                           true, command, sizeof command));
+                           command, sizeof command));
     CHECK(!install_command("/tmp/x.path", "x",
                            "0011223344556677 8899aabbccddeeff00112233445566778899aabbccddeef",
-                           true, command, sizeof command));
+                           command, sizeof command));
 
     /* Progress: the last WHOLE "Progress:" line. */
     char stage[24];
@@ -2038,6 +2085,49 @@ static void test_popups(void)
     CHECK_EQ(settings_get_int(app.desktop, sec, "toast_seconds", 0), 30);
     page_notifications.update(2, PREFS_TOAST_CHOICE_COUNT + 1, NULL);   /* no such choice */
     CHECK(!settings_get_bool(app.desktop, sec, "toast_until_closed", true));
+    /* audit 17, M2: an agent's message that got past kui changes none of
+     * the person's controls (the page's second lock) */
+    struct kui_msg agent = { .size = sizeof agent, .source = KUI_SOURCE_AGENT, .agent = 7,
+                             .value = 1 };
+    bool quiet = settings_get_bool(app.desktop, sec, "do_not_disturb", false);
+    agent.value = !quiet;
+    page_notifications.update(1, 0, &agent);                /* ID_DND */
+    CHECK(settings_get_bool(app.desktop, sec, "do_not_disturb", false) == quiet);
+    agent.value = 0;
+    page_notifications.update(200, 0, &agent);              /* ID_POPUPS */
+    CHECK(settings_get_bool(app.desktop, sec, "popups", false));
+    page_notifications.update(201, 1, &agent);              /* ID_EDGE */
+    CHECK(strcmp(settings_get_string(app.desktop, sec, "popup_position", ""), "taskbar") == 0);
+    CHECK(!settings_dirty(app.desktop));
+    /* the lid, the desktop's layout and the keyboard layout likewise */
+    const char *lid = settings_get_string(app.desktop, "power", "lid", "shutdown");
+    bool lid_nothing = strcmp(lid, "nothing") == 0;
+    page_power.update(1, lid_nothing ? 0 : 1, &agent);      /* ID_LID */
+    CHECK((strcmp(settings_get_string(app.desktop, "power", "lid", "shutdown"), "nothing") ==
+           0) == lid_nothing);
+    const char *style = settings_get_string(app.desktop, "layout", "style", "pantheon");
+    bool classic = strcmp(style, "classic") == 0;
+    page_appearance.update(1, classic ? 0 : 1, &agent);     /* ID_STYLE */
+    CHECK((strcmp(settings_get_string(app.desktop, "layout", "style", "pantheon"), "classic") ==
+           0) == classic);
+    struct input_state before_keys;
+    bool keys = input_state(&before_keys) == 0;
+    page_keyboard.update(1, 1, &agent);                     /* ID_LAYOUT: not the first */
+    struct input_state after_keys;
+    if (keys && input_state(&after_keys) == 0)
+        CHECK(memcmp(before_keys.layout, after_keys.layout, sizeof before_keys.layout) == 0);
+    CHECK(!settings_dirty(app.desktop));
+    /* the launcher's Pinned switch reaches the desktop's file (it once
+     * went to the window choices and was dropped) - the person's press */
+    if (!classic) {
+        bool pinned = settings_get_bool(app.desktop, "launcher", "show_pinned", true);
+        struct kui_msg person = { .size = sizeof person, .value = !pinned };
+        page_appearance.update(8, 0, &person);              /* ID_PINNED */
+        CHECK(settings_get_bool(app.desktop, "launcher", "show_pinned", true) == !pinned);
+        person.value = pinned;
+        page_appearance.update(8, 0, &person);
+        CHECK(settings_get_bool(app.desktop, "launcher", "show_pinned", true) == pinned);
+    }
     /* hostile values read as the defaults (desktop_prefs.h) */
     settings_set_string(app.desktop, sec, "popup_position", "middle-ish");
     settings_set_int(app.desktop, sec, "popup_distance", 4000);
@@ -2761,6 +2851,138 @@ static void test_storage_switches(void)
     (void)delete_tree(folder, &rep, NULL);
 }
 
+/* audit 17, L6: a page of more than 256 keyed parts (the firewall's 256
+ * rules, a line between each) gets no id twice: kui takes the frame. */
+static int long_rows;
+static void long_page_scene(kui_ui *ui, const void *state, void *user)
+{
+    (void)state;
+    (void)user;
+    kui_column(ui, .key = kui_key("column"), .width = KUI_GROW, .height = KUI_GROW) {
+        parts_begin(ui, kui_child_id(kui_child_id(0, kui_key("kui-root")), kui_key("column")),
+                    "");
+        part_card_open(ui, "rules");
+        for (int i = 0; i < long_rows; i++) {
+            char label[32];
+            snprintf(label, sizeof label, "Rule %d", i);
+            if (i > 0)
+                part_line(ui);
+            part_value(ui, label, NULL, "allow");
+        }
+        part_close(ui);
+        parts_end();
+    }
+}
+
+static void test_long_page_keys(void)
+{
+    long_rows = 300;
+    struct kui_app_def def = { .size = sizeof def, .title = "long", .width = 600,
+                               .height = 800, .view = long_page_scene,
+                               .update = randomness_update, .max_elements = 8192 };
+    kui_app *a = NULL;
+    int r = kui_app_create(&def, &a);
+    CHECK_EQ(r, 0);
+    if (r < 0)
+        return;
+    CHECK_EQ(kui_app_frame(a, 600, 800), 0);
+    CHECK_EQ(kui_app_frame(a, 600, 800), 0);    /* the next frame: the set was emptied */
+    kui_app_destroy(a);
+}
+
+/* audit 17, M4: minimized, Settings stops its once-a-second timer (page
+ * ticks and the settings files re-read); back in front, it starts again. */
+static void test_idle_when_minimized(void)
+{
+    kui_app *a = NULL;
+    int r = settings_headless_start("about", 900, 1600, &a);
+    CHECK_EQ(r, 0);
+    if (r < 0)
+        return;
+    CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+    CHECK(settings_headless_ticking());
+    settings_headless_visible(a, false);
+    CHECK(!settings_headless_ticking());
+    CHECK_EQ(settings_headless_settle(a, 900, 1600, 2500), 0);
+    CHECK(!settings_headless_ticking());
+    settings_headless_visible(a, true);
+    CHECK(settings_headless_ticking());
+    settings_headless_visible(a, true);     /* twice: still one timer */
+    CHECK(settings_headless_ticking());
+    CHECK_EQ(settings_headless_settle(a, 900, 1600, 4), 0);
+    settings_headless_end(a);
+}
+
+/* audit 17, M1 and M3: a change that could not be saved is not shown
+ * (nor written by the next save), and a change of one system choice
+ * writes only that key - another program's change saved meanwhile stays,
+ * and the defaults are not pinned into the person's file. */
+static void test_save_failure_and_merge(void)
+{
+    struct settings *saved = app.system;
+    /* M1: no such folder - every save fails */
+    app.system = settings_open_in("/selftest-no-such-folder-m1", SYSTEM_PREFS_DOMAIN);
+    CHECK(app.system != NULL);
+    if (app.system != NULL) {
+        struct system_prefs p, back;
+        app_system_prefs(&p);
+        CHECK(p.agent_requests == SYSTEM_AGENTS_ASK);
+        p.agent_requests = SYSTEM_AGENTS_NEVER;
+        CHECK(!app_save_system(&p));
+        app_system_prefs(&back);
+        CHECK(back.agent_requests == SYSTEM_AGENTS_ASK);   /* not shown as set */
+        CHECK(!settings_dirty(app.system));                 /* nor kept to write later */
+        settings_close(app.system);
+    }
+    /* the desktop domain likewise */
+    struct settings *saved_desktop = app.desktop;
+    app.desktop = settings_open_in("/selftest-no-such-folder-m1", "desktop");
+    CHECK(app.desktop != NULL);
+    if (app.desktop != NULL) {
+        bool before = settings_get_bool(app.desktop, "notifications", "do_not_disturb", false);
+        CHECK_EQ(settings_set_bool(app.desktop, "notifications", "do_not_disturb", !before), 0);
+        CHECK(!app_save_desktop());
+        CHECK(settings_get_bool(app.desktop, "notifications", "do_not_disturb", false) == before);
+        CHECK(!settings_dirty(app.desktop));
+        settings_close(app.desktop);
+    }
+    app.desktop = saved_desktop;
+
+    /* M3: two writers on one folder */
+    char folder[64];
+    snprintf(folder, sizeof folder, "/tmp/settings-merge-%ld", (long)getpid());
+    struct op_report rep = { 0 };
+    (void)delete_tree(folder, &rep, NULL);
+    CHECK_EQ(dir_create(folder), 0);
+    app.system = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+    struct settings *other = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+    CHECK(app.system != NULL && other != NULL);
+    if (app.system != NULL && other != NULL) {
+        struct system_prefs p;
+        app_system_prefs(&p);                       /* read before the other saves */
+        CHECK_EQ(settings_set_string(other, "agents", "requests", "never"), 0);
+        CHECK_EQ(settings_save(other), 0);
+        p.verify_copies = true;                     /* Settings' one change */
+        CHECK(app_save_system(&p));
+        struct settings *fresh = settings_open_in(folder, SYSTEM_PREFS_DOMAIN);
+        CHECK(fresh != NULL);
+        if (fresh != NULL) {
+            CHECK_STR(settings_get_string(fresh, "agents", "requests", ""), "never");
+            CHECK(settings_get_bool(fresh, "files", "verify_copies", false));
+            enum settings_source from = SETTINGS_FROM_USER;
+            (void)settings_type_of(fresh, "appearance", "theme", &from);
+            CHECK(from == SETTINGS_FROM_DEFAULTS);  /* not pinned */
+            (void)settings_type_of(fresh, "clipboard", "history_size", &from);
+            CHECK(from == SETTINGS_FROM_DEFAULTS);
+            settings_close(fresh);
+        }
+    }
+    settings_close(other);
+    settings_close(app.system);
+    app.system = saved;
+    (void)delete_tree(folder, &rep, NULL);
+}
+
 /* ------------------------------------------- the firewall and router -- */
 
 /*
@@ -2945,6 +3167,29 @@ static void test_firewall_view(void)
     CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "a b", &q, &why), -EINVAL);
     CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "abcdefghijklmnopqrstuvwxyzabcdefg",
                                  &q, &why), -EINVAL);      /* 33 characters */
+    /* audit 17, L4: a security log line shows no character that turns
+     * text around or breaks the line */
+    char log_title[192], log_line[320];
+    static const char evil_subject[32] = "evil\xE2\x80\xAEtxt.exe\nroot";
+    security_log_words("Login failed", evil_subject, sizeof evil_subject, "2027-01-01 10:00",
+                       "tried \x1b[2J\xE2\x80\x8Bhidden", 92, log_title, sizeof log_title,
+                       log_line, sizeof log_line);
+    CHECK(strstr(log_title, "\xE2\x80\xAE") == NULL && strchr(log_title, '\n') == NULL);
+    CHECK(strncmp(log_title, "Login failed - evil", 19) == 0);
+    CHECK(strstr(log_line, "\xE2\x80\x8B") == NULL && strchr(log_line, 0x1b) == NULL);
+    CHECK(strncmp(log_line, "2027-01-01 10:00  tried ", 24) == 0);
+    security_log_words("Boot", "", 32, "", "plain", 92, log_title, sizeof log_title, log_line,
+                       sizeof log_line);
+    CHECK_STR(log_title, "Boot");
+    CHECK_STR(log_line, "plain");
+    /* audit 17, L5: 32 is the kernel's most (NET_FW_APP_NAME_MAX, the NUL
+     * besides); a name its rule refuses gets the page's words */
+    CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "abcdefghijklmnopqrstuvwxyzabcdef",
+                                 &q, &why), 0);
+    CHECK(strlen(q.app) == 32 && net_fw_app_name_ok(q.app));
+    CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "Mail", &q, &why), -EINVAL);
+    CHECK(why != NULL && strstr(why, "small letters") != NULL);
+    CHECK_EQ(fw_explain_question(0, 0, "22", "10.0.0.1", "-mail", &q, &why), -EINVAL);
     CHECK_EQ(fw_explain_question(2, 0, "22", "10.0.0.1", "", &q, &why), -EINVAL);
     CHECK_EQ(fw_explain_question(0, 3, "22", "10.0.0.1", "", &q, &why), -EINVAL);
 
@@ -3094,6 +3339,9 @@ int selftest_run(void)
     test_sidebar();
     test_launcher_section();
     test_storage_switches();
+    test_save_failure_and_merge();
+    test_idle_when_minimized();
+    test_long_page_keys();
     test_defaults();
     test_trash();
     test_clipboard();
