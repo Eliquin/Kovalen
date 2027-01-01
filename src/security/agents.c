@@ -2488,8 +2488,43 @@ static const char *escalation(uint64_t op)
     case AGENT_STOP:     return "AGENT_STOP";
     case AGENT_ANSWER:   return "AGENT_ANSWER (answering a question)";
     case AGENT_STOP_KEY: return "AGENT_STOP_KEY (the person's stop key)";
+    case AGENT_SERVICE_REFUSED: return "AGENT_SERVICE_REFUSED (a service's refusal record)";
     default:             return NULL;
     }
+}
+
+/*
+ * AGENT_SERVICE_REFUSED (K1433, abi/agent.h): a system service's refusal
+ * of an agent's request, into that agent's action record. Who may: only
+ * the kernel's idea of a system service (process_may_record_service_
+ * refusals); for whom: only an agent whose message, as the kernel stamped
+ * it, the caller took off a port and hasn't used for a record yet. The
+ * service's name is the kernel's (the program's), never the caller's
+ * words; its words are only what was asked and which rule decided, both
+ * checked as text a person reads.
+ */
+static int64_t service_refused(uint64_t user)
+{
+    struct process *me = process_current();
+    if (me == NULL || !process_may_record_service_refusals(me))
+        return -EPERM;
+    struct agent_service_refusal r;
+    if (copy_from_user(&r, (const void *)user, sizeof r) < 0)
+        return -EFAULT;
+    if (r.version != AGENT_REFUSAL_VERSION || r.reserved != 0 || r.result >= 0 ||
+        r.result < -4095 || !agent_shown_text_ok(r.what, sizeof r.what) ||
+        !agent_shown_text_ok(r.rule, sizeof r.rule))
+        return -EINVAL;
+    if (!process_agent_message_use(me, r.agent, r.pid))
+        return -ENOENT;
+    uint32_t owner = 0;
+    if (!agent_owner(r.agent, &owner))
+        return -ESRCH;
+    char target[sizeof ((struct agent_record *)0)->target];
+    ksnprintf(target, sizeof target, "%s: %s", me->name, r.what);
+    record_for(r.agent, AGENT_RECORD_SERVICE, AGENT_RIGHT_CALL, r.result, AGENT_RULE_SERVICE, 0,
+               r.pid, owner, target, r.rule);
+    return 0;
 }
 
 int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
@@ -2507,6 +2542,8 @@ int64_t agent_syscall(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t 
                               "refused: an agent never makes, changes or answers for agents");
         return -EPERM;
     }
+    if (op == AGENT_SERVICE_REFUSED)
+        return service_refused(a);
     if (op != AGENT_CREATE && op != AGENT_LIST && op != AGENT_SELF && op != AGENT_ASK &&
         op != AGENT_QUESTIONS && op != AGENT_STOP_KEY && a > UINT32_MAX)
         return -ESRCH;

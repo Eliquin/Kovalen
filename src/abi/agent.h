@@ -71,6 +71,27 @@
  *                 count moves. For root and the person logged in (who
  *                 pressed it); -EPERM for anyone else and for an agent.
  *
+ *   AGENT_SERVICE_REFUSED (const struct agent_service_refusal *r) -> 0
+ *                 (K1433)                           the system's services
+ *                 A service refused an agent's request: the refusal goes
+ *                 into the agent's action record (kind
+ *                 AGENT_RECORD_SERVICE, rule AGENT_RULE_SERVICE), as the
+ *                 kernel's own refusals do. Only process 1, a boot image
+ *                 program initk started as a service, and the person's
+ *                 transfer service (/bin/transferk); never an agent's
+ *                 program (-EPERM, recorded as AGENT_RULE_NOT_AN_AGENTS),
+ *                 -EPERM for every other caller. The agent and pid must be
+ *                 those the kernel stamped on a message the caller took
+ *                 off a port (SYS_PORT_RECEIVE_WHO), one record per
+ *                 message, among its last 16 agents' messages: else
+ *                 -ENOENT - a service can't write into the record of an
+ *                 agent that asked it nothing. The record's target is
+ *                 "SERVICE: what" with the caller's program name from the
+ *                 kernel, its detail the rule text. -EINVAL: a wrong
+ *                 version, reserved not 0, a result not -4095..-1, or a
+ *                 text empty, not '\0'-ended or not plain to read
+ *                 (agent_shown_text_ok). -ESRCH: the agent is gone.
+ *
  * ASKING THE PERSON (TK5b, docs/AGENTS.md section 2.4). An agent that
  * needs a right it lacks asks for it; the person answers in a system
  * dialog (the desktop starts /bin/portalk for it), or with `agents
@@ -144,8 +165,9 @@
 #define AGENT_QUESTIONS 77u
 #define AGENT_ANSWER    78u
 #define AGENT_STOP_KEY  79u             /* K434 */
+#define AGENT_SERVICE_REFUSED 80u       /* K1433 */
 #define AGENT_FIRST     AGENT_CREATE
-#define AGENT_LAST      79u
+#define AGENT_LAST      80u
 
 #define AGENT_REASON_MAX     200        /* with the '\0'                          */
 #define AGENT_ASK_WAIT_MS    120000u    /* a question ends unanswered after this  */
@@ -255,6 +277,22 @@ struct agent_spawn {
 
 /* ---- action records (FR-12, FR-18) ---------------------------------------- */
 
+/* AGENT_SERVICE_REFUSED (K1433). */
+#define AGENT_REFUSAL_VERSION  1u
+#define AGENT_REFUSAL_WHAT_MAX 84       /* with the '\0'                          */
+#define AGENT_REFUSAL_RULE_MAX 60       /* with the '\0' (= agent_record.detail)  */
+struct agent_service_refusal {
+    uint32_t version;           /* AGENT_REFUSAL_VERSION                        */
+    uint32_t agent;             /* as the kernel stamped the message            */
+    int64_t  pid;               /* the message's sender_pid                     */
+    int32_t  result;            /* what the service answered (-EACCES...)       */
+    uint32_t reserved;          /* 0                                            */
+    char     what[AGENT_REFUSAL_WHAT_MAX];  /* what was asked, in words         */
+    char     rule[AGENT_REFUSAL_RULE_MAX];  /* the rule that decided, in words  */
+};
+_Static_assert(sizeof(struct agent_service_refusal) == 168,
+               "struct agent_service_refusal is ABI");
+
 /* `kind` */
 #define AGENT_RECORD_CREATED   1u   /* made (target: its owner)                 */
 #define AGENT_RECORD_STARTED   2u   /* a program started as it (target: path)   */
@@ -276,6 +314,8 @@ struct agent_spawn {
                                        -EACCES denied, -ETIMEDOUT nobody
                                        answered, -ECANCELED withdrawn;
                                        approval GRANTED, DENIED or REQUIRED) */
+#define AGENT_RECORD_SERVICE   16u  /* a system service refused a request
+                                       (target: "SERVICE: what"; K1433)      */
 
 /* `approval`: whether a person was asked, and what they said (TK5b:
  * AGENT_ASK; a grant given through an answer says GRANTED). */
@@ -327,6 +367,8 @@ _Static_assert(__builtin_offsetof(struct agent_record, rule) == 252,
 #define AGENT_RULE_OTHER_PROGRAM    13u /* a signal, priority or end for a program
                                            that is not the same agent's        */
 #define AGENT_RULE_GRANT_GONE       14u /* closed: no grant covers it any more   */
+#define AGENT_RULE_SERVICE          15u /* a system service's own rule (detail
+                                           says which; K1433)                  */
 
 static inline const char *agent_rule_name(uint32_t rule)
 {
@@ -346,6 +388,7 @@ static inline const char *agent_rule_name(uint32_t rule)
     case AGENT_RULE_NOT_AN_AGENTS:      return "not-an-agents";
     case AGENT_RULE_OTHER_PROGRAM:      return "other-program";
     case AGENT_RULE_GRANT_GONE:         return "grant-gone";
+    case AGENT_RULE_SERVICE:            return "service";
     default:                            return "?";
     }
 }
@@ -535,6 +578,7 @@ static inline const char *agent_record_kind_name(uint32_t kind)
     case AGENT_RECORD_CALL:    return "call";
     case AGENT_RECORD_ASKED:   return "asked";
     case AGENT_RECORD_ANSWERED: return "answered";
+    case AGENT_RECORD_SERVICE: return "service";
     default:                   return "record";
     }
 }

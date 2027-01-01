@@ -44,6 +44,7 @@
 #include "proc/syscall_stats.h"     /* SYS_STATS */
 #include "proc/syscall_thread.h"    /* SYS_THREAD, SYS_FUTEX, SYS_SCHED */
 #include "proc/syscall_spawn.h"     /* SYS_SPAWN */
+#include "proc/syscall_test_fault.h" /* K1448: test kernels only */
 #include "proc/pipe.h"              /* SYS_PIPE */
 #include "proc/signal.h"            /* SYS_SIGNAL */
 #include "proc/syscall_memory.h"    /* SYS_MEMORY */
@@ -996,6 +997,10 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
      * panicked on the recursive lock and every revocation hung). */
     if (agent)
         mutex_unlock(&me->agent_map_lock);
+    /* K1433: a service that took an agent's message may record one
+     * refusal of it in the agent's action record (AGENT_SERVICE_REFUSED). */
+    if (result >= 0 && message->sender_agent != 0 && process_may_record_service_refusals(me))
+        process_agent_message_taken(me, message->sender_agent, message->sender_pid);
     port_message_free(message);
     kobject_put(object);
     return result;
@@ -1140,6 +1145,91 @@ __attribute__((noreturn)) static void syscall_from_the_edge(void)
 }
 
 /* Called by syscall_entry (user_entry.asm) with interrupts enabled. */
+#ifndef KOVALEN_RELEASE
+/* ------------------------------------ the user-space fault switch -- */
+/* K1448, proc/syscall_test_fault.h. Test kernels only. */
+static struct {
+    struct spinlock lock;
+    char     program[PROGRAM_NAME_MAX];
+    uint64_t number, op;
+    int      error;
+    unsigned left, hits, poison_arg;
+    size_t   poison_bytes;
+} test_fault = { .lock = SPINLOCK_INIT("syscall test fault") };
+static bool test_fault_armed;           /* the one load every call pays */
+
+void syscall_test_fault_arm(const char *program, uint64_t number, uint64_t op, int error,
+                            unsigned count, unsigned poison_arg, size_t poison_bytes)
+{
+    KASSERT(error < 0 && count > 0 && poison_arg <= 5 && poison_bytes <= PAGE_SIZE);
+    uint64_t flags = spin_lock_irqsave(&test_fault.lock);
+    strlcpy(test_fault.program, program, sizeof test_fault.program);
+    test_fault.number = number;
+    test_fault.op = op;
+    test_fault.error = error;
+    test_fault.left = count;
+    test_fault.hits = 0;
+    test_fault.poison_arg = poison_arg;
+    test_fault.poison_bytes = poison_arg != 0 ? poison_bytes : 0;
+    __atomic_store_n(&test_fault_armed, true, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&test_fault.lock, flags);
+}
+
+unsigned syscall_test_fault_hits(void)
+{
+    uint64_t flags = spin_lock_irqsave(&test_fault.lock);
+    unsigned hits = test_fault.hits;
+    spin_unlock_irqrestore(&test_fault.lock, flags);
+    return hits;
+}
+
+bool syscall_test_fault_disarm(void)
+{
+    uint64_t flags = spin_lock_irqsave(&test_fault.lock);
+    bool was = test_fault.left > 0;
+    test_fault.left = 0;
+    __atomic_store_n(&test_fault_armed, false, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&test_fault.lock, flags);
+    return was;
+}
+
+/* Is this call one to fail? Then *result is its error (the output
+ * poisoned first, if asked). */
+static bool test_fault_take(uint64_t number, const struct interrupt_frame *frame,
+                            int64_t *result)
+{
+    const uint64_t args[5] = { frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8 };
+    struct process *me = process_current();
+    if (me == NULL)
+        return false;
+    uint64_t flags = spin_lock_irqsave(&test_fault.lock);
+    bool take = test_fault.left > 0 && number == test_fault.number &&
+                (test_fault.op == SYSCALL_TEST_FAULT_ANY_OP || args[0] == test_fault.op) &&
+                strcmp(me->name, test_fault.program) == 0;
+    unsigned poison_arg = 0;
+    size_t poison_bytes = 0;
+    if (take) {
+        *result = test_fault.error;
+        test_fault.hits++;
+        poison_arg = test_fault.poison_arg;
+        poison_bytes = test_fault.poison_bytes;
+        if (--test_fault.left == 0)
+            __atomic_store_n(&test_fault_armed, false, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&test_fault.lock, flags);
+    if (take && poison_arg != 0 && poison_bytes > 0) {
+        static const uint8_t poison[256] = { [0 ... 255] = 0xA5 };
+        uint64_t at = args[poison_arg - 1];
+        for (size_t done = 0; done < poison_bytes; done += sizeof poison) {
+            size_t n = poison_bytes - done < sizeof poison ? poison_bytes - done : sizeof poison;
+            if (copy_to_user((void *)(at + done), poison, n) < 0)
+                break;                  /* a bad address: the error alone */
+        }
+    }
+    return take;
+}
+#endif
+
 void syscall_dispatch(struct interrupt_frame *frame)
 {
     /* The return address first (K872, above): one compare. */
@@ -1159,6 +1249,11 @@ void syscall_dispatch(struct interrupt_frame *frame)
         result = -ENOSYS;
     else if (agent != 0 && (result = agent_syscall_gate(agent, slot, frame->rdi)) < 0)
         ;                               /* refused, and recorded */
+#ifndef KOVALEN_RELEASE
+    else if (__builtin_expect(__atomic_load_n(&test_fault_armed, __ATOMIC_ACQUIRE), 0) &&
+             test_fault_take(slot, frame, &result))
+        ;                               /* the test kernel's fault switch (K1448) */
+#endif
     else
         result = syscall_table[slot](frame->rdi, frame->rsi, frame->rdx,
                                        frame->r10, frame->r8);

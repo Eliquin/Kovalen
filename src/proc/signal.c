@@ -271,6 +271,18 @@ void signal_thread_init(struct thread *t, const struct thread *creator)
     t->signals.alt_size = 0;
 }
 
+void signal_spawn_apply(struct process *p, struct thread *t, uint64_t blocked, uint64_t ignored)
+{
+    KASSERT((ignored & KILL_BIT) == 0);
+    /* Under the lock all the same: the fields' rule (signal_state.h). */
+    uint64_t flags = spin_lock_irqsave(&p->signals.lock);
+    t->signals.blocked = blocked & ~KILL_BIT;
+    for (int n = 1; n <= SIGNAL_MAX; n++)
+        if (ignored & SIGNAL_BIT(n))
+            p->signals.actions[n].handler = SIGNAL_IGNORE;  /* mask, flags: 0 */
+    spin_unlock_irqrestore(&p->signals.lock, flags);
+}
+
 /* ------------------------------------------------------------- sending -- */
 
 struct send_request {

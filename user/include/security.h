@@ -106,6 +106,37 @@ static inline long agent_questions(struct agent_question *out, size_t max)
 static inline int64_t agent_answer(uint32_t question, uint32_t answer, uint32_t duration_s)
 { return syscall4(SYS_SECURITY, AGENT_ANSWER, question, answer, duration_s); }
 
+/* K1433: a system service's refusal of agent `agent`'s request (the agent
+ * and pid as SYS_PORT_RECEIVE_WHO gave them for that message) into the
+ * agent's action record: `what` was asked, `rule` decided, `result` is
+ * what the service answered. Texts are cut to fit and made plain ASCII
+ * (anything else a '?'), so the kernel's text rule always passes. 0, or
+ * the kernel's refusal (abi/agent.h) - a service goes on either way. */
+static inline void agent_refusal_text(char *out, size_t size, const char *in)
+{
+    size_t n = 0;
+    for (; in != NULL && in[n] != '\0' && n + 1 < size; n++) {
+        unsigned char c = (unsigned char)in[n];
+        out[n] = c < 0x20 || c >= 0x7f ? '?' : (char)c;
+    }
+    if (n == 0)
+        out[n++] = '?';
+    out[n] = '\0';
+}
+static inline int agent_service_refused(uint32_t agent, int64_t pid, int32_t result,
+                                        const char *what, const char *rule)
+{
+    struct agent_service_refusal r;
+    memset(&r, 0, sizeof r);
+    r.version = AGENT_REFUSAL_VERSION;
+    r.agent = agent;
+    r.pid = pid;
+    r.result = result;
+    agent_refusal_text(r.what, sizeof r.what, what);
+    agent_refusal_text(r.rule, sizeof r.rule, rule);
+    return (int)syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r);
+}
+
 static inline int login_change(const char *name, const char *old_password,
                                const char *new_password)
 { return (int)syscall4(SYS_LOGIN, LOGIN_CHANGE, name, old_password, new_password); }

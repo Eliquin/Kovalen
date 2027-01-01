@@ -164,8 +164,31 @@ static const char *shell_path(const char *path)
 	return "/bin/kosh";
 }
 
+/* musl's internal signals (SIGTIMER, SIGCANCEL, SIGSYNCCALL): never
+ * passed on blocked or ignored - the child's own library needs them. */
+#define KV_INTERNAL_SIGNALS (SIGNAL_BIT(32) | SIGNAL_BIT(33) | SIGNAL_BIT(34))
+
+hidden void __kv_spawn_signals_now(struct kv_spawn_signals *out)
+{
+	uint64_t mask = 0;
+	if (KV4(SYS_SIGNAL, SIGNAL_MASK, SIGNAL_BLOCK, 0, &mask) < 0)
+		mask = 0;
+	uint64_t ignored = 0;
+	for (int sig = 1; sig <= SIGNAL_MAX; sig++) {
+		struct signal_action a;
+		if (sig != SIGKILL && KV4(SYS_SIGNAL, SIGNAL_ACTION, sig, 0, &a) == 0 &&
+		    a.handler == SIGNAL_IGNORE)
+			ignored |= SIGNAL_BIT(sig);
+	}
+	out->blocked = mask & ~(KV_INTERNAL_SIGNALS | SIGNAL_BIT(SIGKILL));
+	out->ignored = ignored & ~KV_INTERNAL_SIGNALS;
+}
+
+/* PROCESS_SPAWN. `signals`: the child's mask and ignored signals
+ * (PROCESS_SPAWN_SIGNALS, K1242), or NULL for none. */
 hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
-                       const int *std_fds, const char *cwd, int new_group)
+                       const int *std_fds, const char *cwd, int new_group,
+                       const struct kv_spawn_signals *signals)
 {
 	if (!path)
 		return -KE_FAULT;
@@ -178,19 +201,25 @@ hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
 		envc++;
 	if (argc > SPAWN_MAX_ARGS || envc > SPAWN_MAX_ENV)
 		return -KE_2BIG;
-	struct process_spawn_env request;
+	struct process_spawn_sig request;
 	__builtin_memset(&request, 0, sizeof request);
-	request.spawn.program = (uint64_t)(unsigned long)path;
-	request.spawn.argv = (uint64_t)(unsigned long)argv;
-	request.spawn.argc = (uint64_t)argc;
-	request.spawn.cwd = (uint64_t)(unsigned long)cwd;
+	request.env.spawn.program = (uint64_t)(unsigned long)path;
+	request.env.spawn.argv = (uint64_t)(unsigned long)argv;
+	request.env.spawn.argc = (uint64_t)argc;
+	request.env.spawn.cwd = (uint64_t)(unsigned long)cwd;
 	for (int i = 0; i < 3; i++)
-		request.spawn.std[i] = std_handle(std_fds ? std_fds[i] : i);
-	request.spawn.flags = PROCESS_SPAWN_ENVIRONMENT | (new_group ? PROCESS_SPAWN_NEW_GROUP : 0);
-	request.spawn.uid = PROCESS_SPAWN_SAME_ACCOUNT;
-	request.spawn.gid = PROCESS_SPAWN_SAME_ACCOUNT;
-	request.envp = (uint64_t)(unsigned long)envp;
-	request.envc = (uint64_t)envc;
+		request.env.spawn.std[i] = std_handle(std_fds ? std_fds[i] : i);
+	request.env.spawn.flags = PROCESS_SPAWN_ENVIRONMENT |
+	                          (new_group ? PROCESS_SPAWN_NEW_GROUP : 0) |
+	                          (signals ? PROCESS_SPAWN_SIGNALS : 0);
+	request.env.spawn.uid = PROCESS_SPAWN_SAME_ACCOUNT;
+	request.env.spawn.gid = PROCESS_SPAWN_SAME_ACCOUNT;
+	request.env.envp = (uint64_t)(unsigned long)envp;
+	request.env.envc = (uint64_t)envc;
+	if (signals) {
+		request.blocked = signals->blocked;
+		request.ignored = signals->ignored & ~SIGNAL_BIT(SIGKILL);
+	}
 	struct process_spawned out;
 	long pid = KV3(SYS_PROCESS, PROCESS_SPAWN, &request, &out);
 	if (pid < 0)
@@ -288,8 +317,12 @@ static void standin_remove(void)
 
 hidden long __kv_execve(const char *path, char *const *argv, char *const *envp)
 {
+	/* exec keeps the mask and the ignored signals (K1242): read before
+	 * the forwarders change the actions. */
+	struct kv_spawn_signals signals;
+	__kv_spawn_signals_now(&signals);
 	standin_install();
-	long pid = __kv_spawn(path, argv, envp, 0, 0, 0);
+	long pid = __kv_spawn(path, argv, envp, 0, 0, 0, &signals);
 	if (pid < 0) {
 		standin_remove();
 		return pid;
@@ -595,6 +628,8 @@ struct kv_fdop {
 #define FDOP_CHDIR  4
 #define FDOP_FCHDIR 5
 #define L_POSIX_SPAWN_SETPGROUP 2
+#define L_POSIX_SPAWN_SETSIGDEF 4
+#define L_POSIX_SPAWN_SETSIGMASK 8
 
 /* Join folder and path into out (FILE_PATH_MAX); -ENAMETOOLONG rather
  * than a cut path that would name another file (audit 14). */
@@ -740,8 +775,22 @@ static long spawn_set(struct spawn_fds *s, int fd, int ours)
  * from `first` (along ->prev), as the child's descriptors 0-2 and
  * working folder; then the spawn. The pid, or -errno. */
 hidden long __kv_posix_spawn(const char *path, const struct kv_fdop *first, int flags, int pgrp,
+                             const unsigned long *sigdef, const unsigned long *sigmask,
                              char *const argv[], char *const envp[])
 {
+	/* The child's signals (K1242), as POSIX has them after the fork and
+	 * exec musl's own posix_spawn does: the caller's mask, or the
+	 * attribute's with POSIX_SPAWN_SETSIGMASK; the signals the caller
+	 * ignores stay ignored, but those POSIX_SPAWN_SETSIGDEF names go back
+	 * to their default (a caught one is at its default anyway). Signals
+	 * 1-64 are the first word of musl's sigset_t (bit n - 1). */
+	struct kv_spawn_signals signals;
+	__kv_spawn_signals_now(&signals);
+	if (flags & L_POSIX_SPAWN_SETSIGMASK)
+		signals.blocked = (unsigned long long)sigmask[0] &
+		                  ~(KV_INTERNAL_SIGNALS | SIGNAL_BIT(SIGKILL));
+	if (flags & L_POSIX_SPAWN_SETSIGDEF)
+		signals.ignored &= ~(unsigned long long)sigdef[0];
 	struct spawn_fds s;
 	s.std[0] = 0;
 	s.std[1] = 1;
@@ -815,7 +864,7 @@ hidden long __kv_posix_spawn(const char *path, const struct kv_fdop *first, int 
 	}
 	if (r >= 0)
 		r = __kv_spawn(path, argv, envp, s.std, have_cwd ? cwd : 0,
-		               (flags & L_POSIX_SPAWN_SETPGROUP) && pgrp == 0);
+		               (flags & L_POSIX_SPAWN_SETPGROUP) && pgrp == 0, &signals);
 	for (int i = 0; i < s.opened_count; i++)
 		__kv_close(s.opened[i]);
 	return r;

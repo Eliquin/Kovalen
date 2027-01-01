@@ -67,6 +67,7 @@
 #include "initk.h"
 #include "abi/init.h"
 #include "settings.h"
+#include "security.h"       /* agent_service_refused (K1433) */
 
 #define OUTPUT_BURST        50          /* log lines per service...       */
 #define OUTPUT_WINDOW_MS    10000       /* ...in this long                */
@@ -775,6 +776,20 @@ static void handle_request(const struct init_request *rq, size_t size,
          * reader) can see - at most one line a second, so an agent that
          * keeps asking can't flood the log (the rest are counted). */
         result = -EACCES;
+        /* Into the agent's own action record too (K1433): `agents
+         * records NAME` shows it beside the kernel's refusals. The
+         * kernel holds it to one record per message the agent sent, so
+         * this is never a way to write into an agent's record unasked. */
+        {
+            char what[AGENT_REFUSAL_WHAT_MAX];
+            char shown_name[INIT_SERVICE_NAME_SIZE];
+            memcpy(shown_name, rq->name, sizeof shown_name);
+            shown_name[sizeof shown_name - 1] = '\0';
+            snprintf(what, sizeof what, "%s%s%s", op_name(rq->op),
+                     shown_name[0] != '\0' ? " of " : "", shown_name);
+            agent_service_refused(info->sender_agent, info->sender_pid, -EACCES, what,
+                                  "services are the person's: only list, status");
+        }
         static uint64_t said_ms;
         static unsigned quiet;
         if (said_ms != 0 && now - said_ms < 1000) {

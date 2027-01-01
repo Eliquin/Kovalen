@@ -25,7 +25,9 @@
  *       caller's handle table is full) the child is killed at once -
  *       it may have run for a moment, so a program that must not run
  *       at all should check its handle room first - and it still has
- *       to be collected.
+ *       to be collected. With PROCESS_SPAWN_SIGNALS the request is a
+ *       struct process_spawn_sig: the child's first mask and its ignored
+ *       signals (K1242); otherwise it blocks and ignores nothing.
  *   PROCESS_GROUP_SIGNAL (int64_t group, int signal) -> processes signalled
  *       `signal` (abi/signal.h; SIGKILL kills) to every running process
  *       of the group. Root only. Process 1 and the protected security
@@ -52,6 +54,7 @@
  *                         int handle, struct process_spawned *out) -> pid
  *       PROCESS_SPAWN, the child in the group (RIGHT_WRITE). Without
  *       PROCESS_SPAWN_ENVIRONMENT, request's envp and envc must be 0.
+ *       With PROCESS_SPAWN_SIGNALS, request is a struct process_spawn_sig.
  *   PROCESS_RGROUP_MORE_LIMITS (int handle,
  *                               const struct process_rgroup_more_limits *in)
  *       -> 0 (K1430; RIGHT_WRITE). A process limit (members at once; a
@@ -233,8 +236,17 @@
  * new) sets exactly that bit to check the reserved rule, so giving it a
  * meaning would change what an old binary sees. */
 #define PROCESS_SPAWN_BACKGROUND      (1u << 9)
+/* K1242: the request is a struct process_spawn_sig - the child's first
+ * thread starts with `blocked` as its mask and the signals in `ignored`
+ * at SIGNAL_IGNORE (every other at SIGNAL_DEFAULT, as always), set before
+ * its first instruction: posix_spawn's POSIX_SPAWN_SETSIGMASK and
+ * SETSIGDEF, and the parent's ignored signals that POSIX keeps across
+ * exec. Anyone (it only shapes the caller's own child). Without the flag
+ * the child blocks nothing and ignores nothing, as before. */
+#define PROCESS_SPAWN_SIGNALS         (1u << 10)
 /* Every flag this kernel knows: any other bit is refused (-EINVAL). */
-#define PROCESS_SPAWN_ALL_FLAGS       (PROCESS_SPAWN_FLAGS | PROCESS_SPAWN_BACKGROUND)
+#define PROCESS_SPAWN_ALL_FLAGS       (PROCESS_SPAWN_FLAGS | PROCESS_SPAWN_BACKGROUND | \
+                                       PROCESS_SPAWN_SIGNALS)
 
 /* process_spawn.uid / .gid: run as the caller does. Another account is
  * root's choice only. */
@@ -262,6 +274,19 @@ struct process_spawn_env {
     uint64_t envc;
 };
 _Static_assert(sizeof(struct process_spawn_env) == 72, "struct process_spawn_env is ABI");
+
+/* PROCESS_SPAWN (and PROCESS_RGROUP_SPAWN) with PROCESS_SPAWN_SIGNALS
+ * (K1242, an app interface addition: the flag tells it from the older,
+ * shorter requests, which work as they did). Without
+ * PROCESS_SPAWN_ENVIRONMENT, env.envp and env.envc must be 0. SIGKILL
+ * is never blocked (dropped from `blocked`, as SIGNAL_MASK does) and
+ * can't be ignored (in `ignored`: -EINVAL). */
+struct process_spawn_sig {
+    struct process_spawn_env env;
+    uint64_t blocked;       /* SIGNAL_BIT(n) set: n blocked in the child       */
+    uint64_t ignored;       /* SIGNAL_BIT(n) set: n starts at SIGNAL_IGNORE    */
+};
+_Static_assert(sizeof(struct process_spawn_sig) == 88, "struct process_spawn_sig is ABI");
 
 /* PROCESS_SPAWN_AS: the spawn and whose account, by name and password. */
 #define PROCESS_SPAWN_AS_NAME_MAX      32       /* = ACCOUNT_NAME_MAX           */

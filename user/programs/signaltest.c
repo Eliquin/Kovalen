@@ -23,10 +23,17 @@
  *   - SYS_HANDLE_WAIT with signals (K239, K245): the mask set with the
  *     wait (a signal pending before it ends it), the old mask back, a
  *     watched blocked signal ending the wait without being taken
+ *   - PROCESS_SPAWN_SIGNALS (K1242): the child's first mask and ignored
+ *     signals as asked; older requests (56 bytes at a page's end, with an
+ *     environment, SYS_SPAWN) still start a child blocking and ignoring
+ *     nothing; SIGKILL ignored and an unused environment refused
  *
  * With no argument it runs all of these; exit code = failed checks. The
  * other modes are helpers for the tests above and for the kernel tests
  * (proc/signal_test.c) and termtest:
+ *   sigstate0   exit 0 if nothing is blocked or ignored (K1242)
+ *   sigstate1   exit 0 if only SIGUSR2 is blocked and only SIGUSR1 and
+ *               SIGTERM are ignored (K1242)
  *   killme      catch and block SIGKILL (both refused), say "ready", wait
  *   selfusr1    send itself SIGUSR1 with no handler (ends the program)
  *   exit N      exit with code N at once
@@ -957,9 +964,137 @@ static int print_at_release(void)
     return print_handler_ran == 1 ? 0 : 1;
 }
 
+/* ---- PROCESS_SPAWN_SIGNALS (K1242) ------------------------------------- */
+
+/* "sigstate0": nothing blocked, nothing ignored (an older request, which
+ * knows nothing of the new flag). "sigstate1": SIGUSR2 blocked only, and
+ * SIGUSR1 and SIGTERM ignored only. Exit 0 when it holds. */
+static int sigstate_main(int which)
+{
+    uint64_t want_blocked = which == 1 ? SIGNAL_BIT(SIGUSR2) : 0;
+    uint64_t want_ignored = which == 1 ? SIGNAL_BIT(SIGUSR1) | SIGNAL_BIT(SIGTERM) : 0;
+    uint64_t blocked = ~0ull;
+    if (signal_mask(SIGNAL_BLOCK, 0, &blocked) != 0 || blocked != want_blocked) {
+        printf("signaltest sigstate%d: blocked %llx\n", which, (unsigned long long)blocked);
+        return 1;
+    }
+    for (int sig = 1; sig <= SIGNAL_MAX; sig++) {
+        struct signal_action a;
+        if (signal_action(sig, NULL, &a) != 0)
+            return 2;
+        bool is_ignored = a.handler == SIGNAL_IGNORE;
+        if (is_ignored != ((want_ignored & SIGNAL_BIT(sig)) != 0) ||
+            (a.handler != SIGNAL_IGNORE && a.handler != SIGNAL_DEFAULT) || a.mask != 0 ||
+            a.flags != 0) {
+            printf("signaltest sigstate%d: signal %d's action %llx\n", which, sig,
+                   (unsigned long long)a.handler);
+            return 3;
+        }
+    }
+    return 0;
+}
+
+/* One PROCESS_SPAWN of `signaltest MODE` from the request at `request`
+ * (flags already set); the child's exit code, or the refusal. */
+static int64_t spawn_raw(void *request, struct process_spawn *spawn, const char *mode)
+{
+    static const char *argv[3];
+    argv[0] = "signaltest";
+    argv[1] = mode;
+    argv[2] = NULL;
+    spawn->program = (uint64_t)(uintptr_t)"signaltest";
+    spawn->argv = (uint64_t)(uintptr_t)argv;
+    spawn->argc = 2;
+    spawn->cwd = 0;
+    for (int i = 0; i < 3; i++)
+        spawn->std[i] = PIPE_SPAWN_INHERIT;
+    spawn->uid = PROCESS_SPAWN_SAME_ACCOUNT;
+    spawn->gid = PROCESS_SPAWN_SAME_ACCOUNT;
+    struct process_spawned out;
+    int64_t pid = syscall3(SYS_PROCESS, PROCESS_SPAWN, request, &out);
+    if (pid < 0)
+        return pid;
+    handle_close(out.handle);
+    int code = -1;
+    if (wait_child(pid, &code) < 0)
+        return -1000;
+    return code;
+}
+
+static void test_spawn_signals(void)
+{
+    /* The parent ignores SIGUSR1 and blocks SIGUSR2: an older request
+     * (no PROCESS_SPAWN_SIGNALS) still gets a child with neither. */
+    CHECK(signal_ignore(SIGUSR1) == 0, "ignore SIGUSR1");
+    uint64_t old_mask = 0;
+    CHECK(signal_mask(SIGNAL_BLOCK, SIGNAL_BIT(SIGUSR2), &old_mask) == 0, "block SIGUSR2");
+
+    /* An older request, 56 bytes at the very end of a page whose next
+     * page isn't there: nothing past it is read. */
+    int error = 0;
+    uint8_t *pages = memory_map(2 * 4096, &error);
+    CHECK(pages != NULL, "map two pages");
+    if (pages != NULL) {
+        CHECK(memory_unmap_range(pages + 4096, 4096) == 0, "unmap the second");
+        struct process_spawn *old = (struct process_spawn *)(pages + 4096 - sizeof *old);
+        memset(old, 0, sizeof *old);
+        old->flags = 0;
+        int64_t r = spawn_raw(old, old, "sigstate0");
+        CHECK(r == 0, "an older 56-byte request: %ld", (long)r);
+        /* The new flag on the same bytes: its request is longer, so the
+         * missing page is a fault, nothing started. */
+        struct process_spawn_sig *cut = (struct process_spawn_sig *)(pages + 4096 - 72);
+        memset(cut, 0, 72);
+        cut->env.spawn.flags = PROCESS_SPAWN_SIGNALS;
+        r = spawn_raw(cut, &cut->env.spawn, "sigstate1");
+        CHECK(r == -EFAULT, "a request cut short: %ld", (long)r);
+        memory_unmap_range(pages, 4096);
+    }
+    /* An older request with an environment (what every program built
+     * before K1242 sends): still nothing blocked or ignored. */
+    struct process_spawn_env env;
+    memset(&env, 0, sizeof env);
+    env.spawn.flags = PROCESS_SPAWN_ENVIRONMENT;
+    int64_t r = spawn_raw(&env, &env.spawn, "sigstate0");
+    CHECK(r == 0, "an older request with an environment: %ld", (long)r);
+    /* SYS_SPAWN too. */
+    static const char *const s0[] = { "signaltest", "sigstate0" };
+    int64_t pid = spawn("signaltest", s0, 2);
+    int code = -1;
+    CHECK(pid > 0 && wait_child(pid, &code) >= 0 && code == 0, "SYS_SPAWN: %d", code);
+
+    /* The new request: the mask and the ignored set given, SIGKILL in the
+     * mask dropped; every other signal at its default. */
+    struct process_spawn_sig sig;
+    memset(&sig, 0, sizeof sig);
+    sig.env.spawn.flags = PROCESS_SPAWN_SIGNALS;
+    sig.blocked = SIGNAL_BIT(SIGUSR2) | SIGNAL_BIT(SIGKILL);
+    sig.ignored = SIGNAL_BIT(SIGUSR1) | SIGNAL_BIT(SIGTERM);
+    r = spawn_raw(&sig, &sig.env.spawn, "sigstate1");
+    CHECK(r == 0, "PROCESS_SPAWN_SIGNALS: %ld", (long)r);
+    /* With an environment as well. */
+    sig.env.spawn.flags = PROCESS_SPAWN_SIGNALS | PROCESS_SPAWN_ENVIRONMENT;
+    r = spawn_raw(&sig, &sig.env.spawn, "sigstate1");
+    CHECK(r == 0, "PROCESS_SPAWN_SIGNALS with an environment: %ld", (long)r);
+    /* Refusals: SIGKILL can't be ignored; an unused environment is 0. */
+    sig.env.spawn.flags = PROCESS_SPAWN_SIGNALS;
+    sig.ignored = SIGNAL_BIT(SIGKILL);
+    CHECK(spawn_raw(&sig, &sig.env.spawn, "sigstate1") == -EINVAL, "SIGKILL ignored");
+    sig.ignored = 0;
+    sig.env.envc = 1;
+    CHECK(spawn_raw(&sig, &sig.env.spawn, "sigstate1") == -EINVAL, "an unused environment");
+
+    signal_mask(SIGNAL_SETMASK, old_mask, NULL);
+    signal_default(SIGUSR1);
+}
+
 static int helper(int argc, char **argv)
 {
     const char *mode = argv[1];
+    if (strcmp(mode, "sigstate0") == 0)
+        return sigstate_main(0);
+    if (strcmp(mode, "sigstate1") == 0)
+        return sigstate_main(1);
     if (strcmp(mode, "printrelease") == 0)
         return print_at_release();
     if (strcmp(mode, "fgchild") == 0) {
@@ -1323,6 +1458,7 @@ int main(int argc, char **argv)
     test_queue();
     test_alt_stack();
     test_handle_wait_signals();
+    test_spawn_signals();
 
     if (failures == 0)
         printf("signaltest: all passed\n");

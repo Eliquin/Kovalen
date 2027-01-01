@@ -156,7 +156,7 @@ static int64_t status_op(uint64_t handle, uint64_t out)
 static int64_t spawn_request(const struct process_spawn *request_in,
                              const struct process_spawn_env *request_env,
                              uint64_t out_user, struct rgroup *group, const struct cred *as,
-                             const struct spawn_log *log);
+                             const struct spawn_log *log, const struct spawn_signals *signals);
 
 _Static_assert(PROCESS_SPAWN_AS_NAME_MAX == ACCOUNT_NAME_MAX, "abi/process.h: a name's size");
 _Static_assert(PROCESS_SPAWN_AS_PASSWORD_MAX == ACCOUNT_PASSWORD_MAX + 1,
@@ -167,20 +167,40 @@ _Static_assert(PROCESS_SPAWN_AS_PASSWORD_MAX == ACCOUNT_PASSWORD_MAX + 1,
  * is checked is what is used (G4 review: it was read twice). */
 static int64_t spawn_op(uint64_t request_user, uint64_t out_user, struct rgroup *group)
 {
-    struct process_spawn_env request_env;
-    struct process_spawn request;
-    if (copy_from_user(&request, (const void *)request_user, sizeof request) < 0)
+    /* The longest request there is; its prefix is each shorter one. The
+     * flags read from the first copy only pick how much to copy: every
+     * field used - the flags too - comes from the one whole copy. */
+    struct process_spawn_sig whole;
+    if (copy_from_user(&whole.env.spawn, (const void *)request_user,
+                       sizeof whole.env.spawn) < 0)
         return -EFAULT;
-    bool with_env = (request.flags & PROCESS_SPAWN_ENVIRONMENT) != 0;
-    if ((with_env || group != NULL) &&
-        copy_from_user(&request_env, (const void *)request_user, sizeof request_env) < 0)
+    uint32_t first_flags = whole.env.spawn.flags;
+    size_t size = (first_flags & PROCESS_SPAWN_SIGNALS) ? sizeof whole
+                : ((first_flags & PROCESS_SPAWN_ENVIRONMENT) || group != NULL)
+                    ? sizeof whole.env : sizeof whole.env.spawn;
+    if (size > sizeof whole.env.spawn &&
+        copy_from_user(&whole, (const void *)request_user, size) < 0)
         return -EFAULT;
-    if (with_env || group != NULL)
-        request = request_env.spawn;    /* the same bytes, from the one copy */
-    if (group != NULL && !with_env && (request_env.envp != 0 || request_env.envc != 0))
+    /* Another thread may have changed the flags in between: the copy
+     * used must be as long as its own flags say. */
+    if (whole.env.spawn.flags != first_flags)
+        return -EINVAL;
+    bool with_env = (first_flags & PROCESS_SPAWN_ENVIRONMENT) != 0;
+    bool with_signals = (first_flags & PROCESS_SPAWN_SIGNALS) != 0;
+    if (size > sizeof whole.env.spawn && !with_env &&
+        (whole.env.envp != 0 || whole.env.envc != 0))
         return -EINVAL;                 /* the ABI's rule: unused means 0 */
-    return spawn_request(&request, with_env ? &request_env : NULL, out_user, group, NULL,
-                         NULL);
+    struct spawn_signals signals = { 0, 0 };
+    if (with_signals) {
+        /* SIGKILL can't be ignored (SIGNAL_ACTION refuses it too); a
+         * blocked SIGKILL is simply never blocked (SIGNAL_MASK's rule). */
+        if (whole.ignored & SIGNAL_BIT(SIGKILL))
+            return -EINVAL;
+        signals.blocked = whole.blocked;
+        signals.ignored = whole.ignored;
+    }
+    return spawn_request(&whole.env.spawn, with_env ? &whole.env : NULL, out_user, group, NULL,
+                         NULL, with_signals ? &signals : NULL);
 }
 
 /*
@@ -287,7 +307,7 @@ static int64_t spawn_as_op(uint64_t request_user, uint64_t out_user)
      * argument it really started with (audit 13: what ran as the account
      * was not recorded, only the program). */
     const struct spawn_log log = { SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account };
-    result = spawn_request(&r.spawn, NULL, out_user, NULL, &target, &log);
+    result = spawn_request(&r.spawn, NULL, out_user, NULL, &target, &log, NULL);
     if (result < 0) {
         security_event(SECURITY_EVENT_RUN_AS, caller.uid, pid, r.account,
                        "could not start %s as %s: %ld", program, r.account, (long)result);
@@ -312,7 +332,7 @@ out:
 static int64_t spawn_request(const struct process_spawn *request_in,
                              const struct process_spawn_env *request_env,
                              uint64_t out_user, struct rgroup *group, const struct cred *as,
-                             const struct spawn_log *log)
+                             const struct spawn_log *log, const struct spawn_signals *signals)
 {
     const struct process_spawn request = *request_in;
     bool with_env = request_env != NULL;
@@ -432,7 +452,7 @@ static int64_t spawn_request(const struct process_spawn *request_in,
         result = spawn_from_user_with(request.program, request.argv, request.argc, &std, cwd,
                                       &cred, flags,
                                       with_env || as != NULL ? &env : NULL, group, log,
-                                      &child);
+                                      signals, &child);
     env_free(&env);
     pipe_spawn_std_put(&std);
     if (result < 0) {

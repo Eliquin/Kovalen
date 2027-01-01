@@ -19,13 +19,12 @@
  * Descriptors 3 and up are never passed on (Kovalen gives a program only
  * its standard handles), which is what close-on-exec would do to most of
  * them anyway. Attributes: POSIX_SPAWN_SETPGROUP with group 0 starts a
- * new group; a new Kovalen program blocks nothing and has every signal
- * at its default - so POSIX_SPAWN_SETSIGDEF always holds, and
- * POSIX_SPAWN_SETSIGMASK holds for an empty mask (what Rust's Command
- * asks for). A mask that blocks something, and signals the parent
- * ignores (POSIX keeps them ignored across exec), are not given to the
- * child: PROCESS_SPAWN has no way to say them (debt K1242, docs/MUSL.md
- * 4.6). Not refused: musl's system() passes the caller's own mask.
+ * new group. The signals (K1242, PROCESS_SPAWN_SIGNALS): the child's
+ * mask is the caller's, or POSIX_SPAWN_SETSIGMASK's; the signals the
+ * caller ignores stay ignored in the child (POSIX keeps them across
+ * exec) except those POSIX_SPAWN_SETSIGDEF puts back to the default;
+ * every other signal starts at its default. The kernel sets both before
+ * the child's first instruction.
  */
 #define _GNU_SOURCE
 #include <spawn.h>
@@ -35,6 +34,7 @@
 #include "fdop.h"
 
 hidden long __kv_posix_spawn(const char *path, const struct fdop *first, int flags, int pgrp,
+                             const unsigned long *sigdef, const unsigned long *sigmask,
                              char *const argv[], char *const envp[]);
 
 int posix_spawn(pid_t *restrict res, const char *restrict path,
@@ -48,7 +48,10 @@ int posix_spawn(pid_t *restrict res, const char *restrict path,
 		op = op->next;
 	int flags = attr ? attr->__flags : 0;
 	int pgrp = attr ? attr->__pgrp : 0;
-	long pid = __kv_posix_spawn(path, op, flags, pgrp, argv, envp);
+	static const unsigned long none[1];
+	const unsigned long *sigdef = attr ? (const unsigned long *)&attr->__def : none;
+	const unsigned long *sigmask = attr ? (const unsigned long *)&attr->__mask : none;
+	long pid = __kv_posix_spawn(path, op, flags, pgrp, sigdef, sigmask, argv, envp);
 	if (pid < 0)
 		return (int)-pid;
 	if (res)
