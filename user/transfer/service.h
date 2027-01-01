@@ -134,6 +134,15 @@ struct ts_service {
      * (TR5): the last one read, by number (0: none). */
     uint64_t sums_job;
     struct tj_job sums;
+    /* K1452: what an agent may see. `round` counts messages and ticks;
+     * the grants of agent `sight_agent` read in round `sight_round`
+     * (`sight_ok` false: it isn't running), with their fingerprint. */
+    uint64_t round, sight_round;
+    uint32_t sight_agent;
+    bool     sight_ok;
+    size_t   sight_count;
+    uint64_t sight_print;
+    struct ts_grant sight[TS_GRANTS_MAX];
 };
 
 /* Ready the service for account `uid`, whose Trash keeps its items in

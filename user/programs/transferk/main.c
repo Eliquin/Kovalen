@@ -13,7 +13,8 @@
  * only, to programs that ask (WM_TRANSFER_CONNECT). No name is published:
  * a name is first come, first served. Every message is then checked here
  * by who the KERNEL says sent it (SYS_PORT_RECEIVE_WHO): the person's own
- * account only. An agent of the person may look, ask for a job inside
+ * account only. An agent of the person may look at its own jobs and at
+ * those wholly inside its folder grants (K1452), ask for a job inside
  * its folder grants (it waits for the person's yes in the Transfers
  * window), and pause or cancel its own (TR6; docs/TRANSFERS.md 16).
  *
@@ -1246,6 +1247,18 @@ static int selftest(void)
     ts_message(&s, &forget, sizeof forget, &agent, -1);
     CHECK(pump(&s, svc, mine, 5, 2000) && last_reply.status == -EPERM &&
           last_reply.rule == TX_RULE_AGENT, "an agent can't forget a job");
+    /* K1452: an agent sees only its own jobs and those inside its folder
+     * grants (agent 7 isn't running: none): the person's job is left out
+     * of its list, and asked about by number it is refused. */
+    struct tx_header alist = { .type = TX_LIST, .version = TX_VERSION, .request = 50 };
+    ts_message(&s, &alist, sizeof alist, &agent, -1);
+    CHECK(pump(&s, svc, mine, 50, 2000) && last_reply.status == 0 && last_reply.count == 0,
+          "an agent's list leaves the person's jobs out");
+    struct tx_job_ref apaths = { .header = { .type = TX_PATHS, .version = TX_VERSION,
+                                             .request = 51 }, .job = job };
+    ts_message(&s, &apaths, sizeof apaths, &agent, -1);
+    CHECK(pump(&s, svc, mine, 51, 2000) && last_reply.status == -EPERM &&
+          last_reply.rule == TX_RULE_GRANTS, "an agent can't read the person's job's paths");
     /* Another account is refused. */
     struct ts_who other = { .pid = getpid(), .uid = me.uid + 1 };
     forget.header.request = 6;

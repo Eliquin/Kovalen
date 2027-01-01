@@ -832,7 +832,8 @@ KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
 
 /* A new account's password on the secure screen (owner, 31 December
  * 2026, K1401): the rules (the same twice, at least
- * LOGIN_NEW_PASSWORD_MIN, ended inside its field); a request that creates
+ * PASSWORD_MIN_CHARACTERS characters, not a most common one, ended
+ * inside its field); a request that creates
  * an account must bring it with root's and any other must not; a grant
  * hands it to the job's starter once, and nothing of it stays after. */
 KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
@@ -851,6 +852,8 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
     static const char *const refused[] = {
         "\xC3\xA9\xC3\xA9",                 /* two characters in four bytes */
         "toor",                             /* root's built-in password */
+        "\xC3\xA9t\xC3\xA9s\xC3\xA9t\xC3\xA9", /* 7 characters in 11 bytes (K1435) */
+        "Password", "12345678",             /* most common ones (K1435) */
         "tab\there", "line\nbreak",          /* control bytes: a newline would
                                              * cut the job's input line */
     };
@@ -859,7 +862,7 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
         strlcpy(n.again, refused[i], sizeof n.again);
         KCHECK_EQ(rootprompt_new_password_ok(&n), -ERANGE);
     }
-    strlcpy(n.password, "\xC3\xA9t\xC3\xA9s", sizeof n.password);   /* 4 characters */
+    strlcpy(n.password, "\xC3\xA9t\xC3\xA9s\xC3\xA9t\xC3\xA9s", sizeof n.password); /* 8 characters */
     strlcpy(n.again, n.password, sizeof n.again);
     KCHECK_EQ(rootprompt_new_password_ok(&n), 0);
     memset(n.password, 'a', sizeof n.password);            /* not ended */

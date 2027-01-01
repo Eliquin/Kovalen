@@ -110,9 +110,9 @@ static int volume_up(void)
     account_delete("ktalice");
     account_delete("ktbob");
     account_delete("ktalexandra");
-    if (account_create("ktalice", "a", &alice) < 0 ||
-        account_create("ktbob", "b", &bob) < 0 ||
-        account_create("ktalexandra", "c", &alexandra) < 0)
+    if (account_create("ktalice", "alice pw 1", &alice) < 0 ||
+        account_create("ktbob", "bob pw 1", &bob) < 0 ||
+        account_create("ktalexandra", "alexandra 1", &alexandra) < 0)
         return -EIO;
     as_alice = (struct cred){ alice, alice, 0 };
     as_bob = (struct cred){ bob, bob, 0 };

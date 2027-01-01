@@ -43,6 +43,7 @@
  */
 #include "accountk.h"
 #include "lib/sha256.h"
+#include "lib/password_rule.h"      /* K1435: the rule for new passwords */
 
 #define MIN_ITERATIONS  1
 #define MAX_ITERATIONS  10000000u
@@ -108,12 +109,17 @@ bool accounts_password_valid(const char *password)
     return true;
 }
 
+/* K1435: a NEW password (change, create, set, recovery) meets the rule
+ * of lib/password_rule.h - at least PASSWORD_MIN_CHARACTERS (8) characters,
+ * not bytes, and not one of the most common - and isn't root's built-in
+ * one. The kernel checks the same before it asks; this is the check
+ * that holds whoever asks. Passwords in the file stay valid until their
+ * next change. */
 bool accounts_new_password_acceptable(const char *password)
 {
-    size_t n = strlen(password);
-    size_t d = sizeof ACCOUNTK_DEFAULT_ROOT_PASSWORD - 1;
-    return accounts_password_valid(password) && n >= LOGIN_NEW_PASSWORD_MIN &&
-           !(n == d && memcmp(password, ACCOUNTK_DEFAULT_ROOT_PASSWORD, d) == 0);
+    return accounts_password_valid(password) &&
+           password_rule_met(password) &&
+           strcmp(password, ACCOUNTK_DEFAULT_ROOT_PASSWORD) != 0;
 }
 
 /* ------------------------------------------------------------- the file -- */
@@ -951,8 +957,6 @@ static int check(const struct account_svc_request *r, struct account_svc_answer 
 
 static int set(const struct account_svc_request *r, const char *password)
 {
-    if (!accounts_password_valid(password))
-        return -EINVAL;
     struct accountk_account copy[ACCOUNT_LIST_MAX];
     memcpy(copy, table, sizeof copy);
     struct accountk_account *a = find(copy, r->name);
@@ -960,10 +964,13 @@ static int set(const struct account_svc_request *r, const char *password)
     /* Root given the built-in password back (audit 16 L6; a test or a
      * person putting it back): stored as the built-in one, so it must be
      * changed again at the next login - never a well-known password
-     * without the mark. */
-    size_t d = sizeof ACCOUNTK_DEFAULT_ROOT_PASSWORD - 1;
-    bool built_in = a != NULL && a->uid == 0 && strlen(password) == d &&
-                    memcmp(password, ACCOUNTK_DEFAULT_ROOT_PASSWORD, d) == 0;
+     * without the mark. Any other new password meets the rule (K1435). */
+    bool built_in = a != NULL && a->uid == 0 &&
+                    strcmp(password, ACCOUNTK_DEFAULT_ROOT_PASSWORD) == 0;
+    if (!built_in && !accounts_new_password_acceptable(password)) {
+        secure_zero(copy, sizeof copy);
+        return -EINVAL;
+    }
     if (built_in) {
         make_root(a);
         err = commit(copy, next_uid);
@@ -992,8 +999,8 @@ static int change(const struct account_svc_request *r, struct account_svc_answer
 
 static int create(const struct account_svc_request *r, struct account_svc_answer *out)
 {
-    if (!accounts_name_valid(r->name) || !accounts_password_valid(r->secret))
-        return -EINVAL;
+    if (!accounts_name_valid(r->name) || !accounts_new_password_acceptable(r->secret))
+        return -EINVAL;                 /* (K1435: a new account's password too) */
     struct accountk_account copy[ACCOUNT_LIST_MAX];
     memcpy(copy, table, sizeof copy);
     struct accountk_account *slot = NULL;

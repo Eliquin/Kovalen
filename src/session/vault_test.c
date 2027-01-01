@@ -278,7 +278,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     account_delete("ktvcarol");
     KCHECK(!vault_scan());
     KCHECK_EQ(account_create("ktvalice", "alice pw", &alice), 0);
-    KCHECK_EQ(account_create("ktvbob", "bob pw", &bob), 0);
+    KCHECK_EQ(account_create("ktvbob", "bob pw 1", &bob), 0);
     as_alice = (struct cred){ alice, alice, 0 };
     as_bob = (struct cred){ bob, bob, 0 };
     KCHECK_EQ(homes_create("ktvalice", alice), 0);
@@ -362,7 +362,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     /* Her login now gives her a slot; after a restart it opens it. */
     KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), 0);
     KCHECK(vault_has_slot("ktvalice"));
-    KCHECK_EQ(account_check_password("ktvbob", "bob pw", NULL), 0);
+    KCHECK_EQ(account_check_password("ktvbob", "bob pw 1", NULL), 0);
     KCHECK(vault_has_slot("ktvbob"));
     KCHECK_EQ(restart(), 0);
     KCHECK_EQ(account_check_password("ktvalice", "alice pw", NULL), 0);
@@ -385,7 +385,7 @@ KTEST(vault_setup_moves_the_homes_and_logins_open_them)
     KCHECK_EQ(account_delete("ktvalice"), -EBUSY);
     /* (-ENOKEY when the "restart" put /home back on a FAT32 disk whose
      * accounts file still has him: no key, and his password - true.) */
-    int bob_err = account_check_password("ktvbob", "bob pw", NULL);
+    int bob_err = account_check_password("ktvbob", "bob pw 1", NULL);
     KCHECK(bob_err == -EACCES || bob_err == -ENOKEY);
     KCHECK(!vault_is_open());
 
@@ -631,7 +631,7 @@ KTEST(vault_setup_keeps_the_accounts_when_home_must_wait)
         KCHECK_EQ(homes_to_memory(), 0);
     KCHECK(!homes_where(where, sizeof where));
     uint32_t uid = 0;
-    KCHECK_EQ(account_create("ktvkeep", "keep pw", &uid), 0);
+    KCHECK_EQ(account_create("ktvkeep", "keep pw 1", &uid), 0);
     KCHECK_EQ(homes_create("ktvkeep", uid), 0);
     KCHECK_EQ(put(HOME_PATH "/ktvkeep/open.txt", "left open"), 0);
     struct vfs_file *held = NULL;
@@ -667,7 +667,7 @@ KTEST(vault_setup_keeps_the_accounts_when_home_must_wait)
     }
     kfree(text);
     /* A change while /home waits goes onto the volume too. */
-    KCHECK_EQ(account_change_password("ktvkeep", "keep pw", "keep pw 2"), 0);
+    KCHECK_EQ(account_change_password("ktvkeep", "keep pw 1", "keep pw 2"), 0);
     KCHECK_EQ(security_store_read(ACCOUNTS_FILE, ACCOUNT_SVC_FILE_MAX, &after, &after_size), 0);
     KCHECK(before != NULL && after != NULL &&
            (before_size != after_size || memcmp(before, after, before_size) != 0));
@@ -1377,7 +1377,7 @@ KTEST(vault_account_without_a_key_gets_one_from_root)
     accounts_test_mode(true);
     account_delete("ktvdave");
     uint32_t dave = 0;
-    KCHECK_EQ(account_create("ktvdave", "dave pw", &dave), 0);
+    KCHECK_EQ(account_create("ktvdave", "dave pw 1", &dave), 0);
     KCHECK_EQ(homes_create("ktvdave", dave), 0);
     char recovery[CRYPT_RECOVERY_TEXT];
     struct block_device *disk = vault_on("ktvault", recovery);
@@ -1396,9 +1396,9 @@ KTEST(vault_account_without_a_key_gets_one_from_root)
     /* Locked: told he has no key - with his password only. */
     homes_session_end();
     KCHECK(!vault_is_open());
-    KCHECK_EQ(account_check_password("ktvdave", "dave pw", NULL), -ENOKEY);
+    KCHECK_EQ(account_check_password("ktvdave", "dave pw 1", NULL), -ENOKEY);
     KCHECK_EQ(account_check_password("ktvdave", "a guess", NULL), -EACCES);
-    KCHECK_EQ(account_check_password("ktvnobody", "dave pw", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("ktvnobody", "dave pw 1", NULL), -EACCES);
     KCHECK(!vault_is_open());
 
     /* Root logs in and sets his password: his key is made. */

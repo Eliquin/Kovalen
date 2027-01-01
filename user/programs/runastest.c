@@ -110,7 +110,7 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "raw") == 0) {
         const char *child[] = { "true" };
         struct process_spawn_as r;
-        fill(&r, "ktuser", "ktuser", child, 1);
+        fill(&r, "ktuser", "ktuser password", child, 1);  /* KTUSER_PASSWORD */
         if (strcmp(argv[2], "uid") == 0)
             r.spawn.uid = r.spawn.gid = 0;              /* numbers: never */
         else if (strcmp(argv[2], "env") == 0)

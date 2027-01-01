@@ -22,8 +22,13 @@
  * jobs (TR6, docs/TRANSFERS.md section 16; a job the person paused only
  * the person resumes). Deciding, undoing, forgetting and acting on a file
  * are the person's: -EPERM, TX_RULE_AGENT. What an agent may read is
- * every job of the person's today, paths included (K1452: an owner
- * decision on narrowing it to its grants).
+ * narrow (K1452, the owner's rule): the jobs it asked for itself (not
+ * one read back after a restart) and those whose every source and
+ * destination is inside its folder read grants, looked up as the kernel
+ * judges a grant. Other jobs are left out of its TX_LIST and TX_WATCH
+ * (and the watch's counts); asked about by number (TX_ITEMS, TX_PATHS,
+ * TX_FILES, TX_SUMS, TX_LEFT, a control) they are refused: -EPERM,
+ * TX_RULE_GRANTS.
  *
  * THE SHAPE. Every message is at most PORT_MESSAGE_MAX (256) bytes and
  * starts with struct tx_header. A program first sends TX_HELLO with a
@@ -93,7 +98,8 @@ enum tx_request {
     TX_WATCH,           /* struct tx_watch: TX_EV_PROGRESS for every job's
                            change, at most TX_PROGRESS_HZ a second a job
                            (or its state changes only); on: every job's
-                           progress once first                          */
+                           progress once first (an agent: only the jobs
+                           in its sight, K1452)                         */
     TX_GOODBYE,         /* struct tx_header: the program is done; its
                            place goes at once. No answer.               */
     TX_FILES,           /* struct tx_files (job, from, filter): the job's
@@ -280,7 +286,9 @@ enum tx_rule {
                                        undo jobs (TR5)                   */
     TX_RULE_GRANTS,                 /* an agent's job outside its folder
                                        grants, or a path through a link
-                                       (TR6; docs/AGENTS.md section 2) */
+                                       (TR6; docs/AGENTS.md section 2);
+                                       a job outside an agent's sight
+                                       (K1452)                          */
     TX_RULE_LAST = TX_RULE_GRANTS,
 };
 

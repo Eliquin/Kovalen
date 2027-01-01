@@ -105,7 +105,7 @@ KTEST(run_as_needs_the_foreground_and_no_agent)
     KCHECK_EQ(RUN(&ktuser, false, "probe"), CODE_EPERM);
     /* With a request, from the background: refused before the password
      * is read (the right one changes nothing). */
-    KCHECK_EQ(RUN(&ktuser, false, "as", "ktuser", "ktuser", "true"), CODE_EPERM);
+    KCHECK_EQ(RUN(&ktuser, false, "as", "ktuser", KTUSER_PASSWORD, "true"), CODE_EPERM);
 
     /* An agent of ktuser, even in the foreground. */
     uint32_t agent = 0;
@@ -114,7 +114,7 @@ KTEST(run_as_needs_the_foreground_and_no_agent)
     if (agent_create("ktrunas-agent", e.uid, UID_ROOT, &agent) == 0) {
         const char *probe[] = { "probe" };
         KCHECK_EQ(run(&ktuser, agent, true, probe, 1), CODE_EACCES);
-        const char *as[] = { "as", "ktuser", "ktuser", "true" };
+        const char *as[] = { "as", "ktuser", KTUSER_PASSWORD, "true" };
         KCHECK_EQ(run(&ktuser, agent, true, as, 4), CODE_EACCES);
         agent_remove(agent, UID_ROOT);
     } else {
@@ -188,7 +188,7 @@ KTEST(account_call_is_roots_and_never_an_agents)
     KCHECK_EQ(RUN(&ktuser, true, "account", "create", MADE, "made pw 1"), CODE_EPERM);
     struct account_entry e;
     KCHECK(!account_by_name(MADE, &e));
-    KCHECK_EQ(RUN(&ktuser, true, "account", "password", "ktuser", "x y z"), CODE_EPERM);
+    KCHECK_EQ(RUN(&ktuser, true, "account", "password", "ktuser", "x y z w v u"), CODE_EPERM);
     KCHECK_EQ(RUN(&ktuser, true, "account", "delete", "ktuser"), CODE_EPERM);
     /* The status anyone may read; root's built-in password only root. */
     int as_root = RUN(&root, false, "account", "status");
@@ -219,7 +219,7 @@ KTEST(account_call_creates_changes_and_deletes_an_account)
     /* Its password, set by root without the old one. */
     KCHECK_EQ(RUN(&root, false, "account", "password", MADE, "made pw 2"), 0);
     KCHECK_EQ(account_check_password(MADE, "made pw 2", NULL), 0);
-    KCHECK_EQ(RUN(&root, false, "account", "password", "ktnosuchacct", "x"), CODE_ENOENT);
+    KCHECK_EQ(RUN(&root, false, "account", "password", "ktnosuchacct", "valid password"), CODE_ENOENT);
     /* Root and the person logged in can't be deleted. */
     KCHECK_EQ(RUN(&root, false, "account", "delete", "root"), CODE_EPERM);
     session_test_forget();

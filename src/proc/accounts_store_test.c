@@ -125,11 +125,11 @@ static void check_locked(struct ktest_context *ktest_ctx, uint32_t why)
     KCHECK(!account_must_change_password("root"));
     struct cred c;
     KCHECK_EQ(account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, &c), -EACCES);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", &c), -EACCES);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, &c), -EACCES);
     struct account_entry e;
     KCHECK(!account_by_name("ktuser", &e));
-    KCHECK_EQ(account_create("ktnew", "x", NULL), -EROFS);
-    KCHECK_EQ(account_set_password("root", "anything"), -EROFS);
+    KCHECK_EQ(account_create("ktnew", "ktnew password", NULL), -EROFS);
+    KCHECK_EQ(account_set_password("root", "anything else"), -EROFS);
 }
 
 static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *good,
@@ -181,7 +181,7 @@ static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *
         KCHECK(restart_accountk());
         check_locked(ktest_ctx, ACCOUNT_ENTRY_STORE_DAMAGED);
         KCHECK_EQ(account_recover_root("kt recovered 2", ACCOUNT_REQ_BY_RECOVERY_KEY), 0);
-        KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+        KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
         KCHECK_EQ(account_check_password("root", "kt recovered 2", NULL), 0);
     }
     kfree(broken);
@@ -200,13 +200,13 @@ static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *
     /* It reads again: unlocked, as it was. */
     KCHECK_EQ(accounts_reload(), 0);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
     /* An error that passes is tried again: nothing locked. */
     security_store_test_fail_reads(ACCOUNTS_FILE, -EBUSY, 2);
     KCHECK_EQ(accounts_reload(), 0);
     security_store_test_fail_reads(NULL, 0, 0);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
 
     /* Back to the file the test started with. */
     KCHECK_EQ(security_store_replace(ACCOUNTS_FILE, good, good_size), 0);
@@ -223,7 +223,7 @@ static void power_cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v)
     for (; cut < MAX_CUTS; cut++) {
         KCHECK_EQ(use_volume(v), 0);
         powercut_arm_writes(cut, POWERCUT_DROP);
-        int made = account_create("ktpower", "power pw", NULL);
+        int made = account_create("ktpower", "power password", NULL);
         bool lost = powercut_dropped();
         leave_volume(v);
         lost |= powercut_dropped();
@@ -238,10 +238,10 @@ static void power_cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v)
             kprintf("\n      cut after write %lu: the accounts are locked (%u)",
                     (unsigned long)cut, locked);
         KCHECK_EQ(locked, 0u);
-        KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+        KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
         struct account_entry e;
         if (account_by_name("ktpower", &e)) {
-            KCHECK_EQ(account_check_password("ktpower", "power pw", NULL), 0);
+            KCHECK_EQ(account_check_password("ktpower", "power password", NULL), 0);
             had++;
         } else {
             not++;
@@ -299,7 +299,7 @@ KTEST(accounts_fail_closed_when_the_file_is_damaged_or_unreadable)
     vfs_rmdir(TOP);
     restore(&saved);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
 }
 
 /*
@@ -373,7 +373,7 @@ KTEST(accounts_survive_a_power_cut_in_their_first_save)
                     kprintf("\n      cut after write %lu: the accounts are locked (%u)",
                             (unsigned long)cut, locked);
                 KCHECK_EQ(locked, 0u);
-                KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+                KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
                 KCHECK(exists(FILE_));
                 KCHECK(!aside);
             }
@@ -398,7 +398,7 @@ KTEST(accounts_survive_a_power_cut_in_their_first_save)
     vfs_rmdir(TOP);
     restore(&saved);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
 }
 
 /* ------------------------------------------------- su, sudo (item 4) -- */

@@ -757,8 +757,8 @@ int64_t rootprompt_answer(int64_t pid, const char *user_password, uint64_t reque
 /* A new account's password as typed twice on the screen (K1401): the
  * kernel's rules, before root's password is looked at. 0, -EINVAL (not
  * ended inside its field, or not the same twice), -ERANGE (fewer than
- * LOGIN_NEW_PASSWORD_MIN characters, a control byte, or root's built-in
- * password: account_new_password_acceptable). */
+ * PASSWORD_MIN_CHARACTERS characters, a most common one, a control byte,
+ * or root's built-in password: account_new_password_acceptable). */
 int rootprompt_new_password_ok(const struct login_root_new_password *n)
 {
     if (memchr(n->password, '\0', sizeof n->password) == NULL ||
@@ -767,15 +767,12 @@ int rootprompt_new_password_ok(const struct login_root_new_password *n)
     if (strcmp(n->password, n->again) != 0)
         return -EINVAL;
     /* The accounts' own rule (no control byte - a newline would cut the
-     * line `settings --create-account` reads - and not root's built-in
-     * password), and the minimum in characters, not bytes (second review
-     * N6): refused here, before root's grant is spent on a job that would
-     * fail. */
-    size_t characters = 0;
-    for (const char *c = n->password; *c != '\0'; c++)
-        if (((unsigned char)*c & 0xC0) != 0x80)
-            characters++;
-    if (characters < LOGIN_NEW_PASSWORD_MIN || !account_new_password_acceptable(n->password))
+     * line `settings --create-account` reads - not root's built-in
+     * password, and the rule for new passwords: the minimum in
+     * characters, not bytes (second review N6), and not a most common
+     * one, K1435): refused here, before root's grant is spent on a job
+     * that would fail. */
+    if (!account_new_password_acceptable(n->password))
         return -ERANGE;
     return 0;
 }

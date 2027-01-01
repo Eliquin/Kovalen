@@ -117,15 +117,19 @@ uint64_t account_wait_ms(const char *name);
 /* Must `name` choose a new password before logging in (root with the
  * built-in one; see the top)? From the directory. */
 bool account_must_change_password(const char *name);
-/* May `password` be someone's new password at a forced change: valid, at
- * least LOGIN_NEW_PASSWORD_MIN characters, not the built-in one? */
+/* May `password` be someone's new password (a change, create, set or
+ * recovery): valid, the rule of lib/password_rule.h (at least
+ * PASSWORD_MIN_CHARACTERS (8) characters, not a most common one; K1435), not
+ * the built-in one? */
 bool account_new_password_acceptable(const char *password);
 /* The forced change: check `old_password` (like account_check_password,
  * same errors), then set `new_password` (-EINVAL if not acceptable). */
 int  account_change_password(const char *name, const char *old_password,
                              const char *new_password);
 
-/* Root only (the callers check). 0 or -EINVAL (bad name or password),
+/* Root only (the callers check). 0 or -EINVAL (bad name, or a password
+ * that isn't acceptable: account_new_password_acceptable; set_password
+ * also takes root's built-in one back, which must be changed again),
  * -EEXIST, -ENOSPC (ACCOUNT_LIST_MAX accounts), -EHOSTDOWN; the store's
  * write error if the change could not be saved (then it didn't happen).
  * -EROFS while `homes release` has the homes in memory (K986): the change

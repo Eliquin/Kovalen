@@ -840,7 +840,8 @@ never from the caller (K1401). Every
 refusal, wrong password and start is a "root dialog" event in the
 security log.
 `LOGIN_PASSWORD` (10) changes the caller's own password: the old one,
-then the new one (at least 4 characters, not the built-in one),
+then the new one (the rule for new passwords, K1435: at least 8
+characters, not a most common one; not the built-in one),
 `account_change_password`'s checks and waits; agents can't.
 
 **Identity.** The kernel gives an identity only for a `CHECK` it sent
@@ -943,9 +944,23 @@ the old hash stays and the login goes on. Root set back to `toor` with
 `SET` is stored as the built-in password (`default`), so it must be
 changed again. A change the store refuses because the system disk went
 away (`-ENODEV`) is refused, never kept in memory only; memory-only
-accounts are for boots that never had a system disk. The minimum length
-of new passwords is still 4 (`LOGIN_NEW_PASSWORD_MIN`, for `CHANGE`
-only): raising it is the owner's decision (K997).
+accounts are for boots that never had a system disk.
+
+**The rule for new passwords** (K1435, decided 31 December 2026): every
+new password - `CHANGE`, `CREATE`, `SET` and `RECOVER` alike, in the
+kernel (`account_new_password_acceptable`) and in accountk
+(`accounts_new_password_acceptable`), one header for both
+(src/lib/password_rule.h) - has at least `PASSWORD_MIN_CHARACTERS` (8)
+characters (the app interface's `LOGIN_NEW_PASSWORD_MIN` is frozen at 4
+by v1.lock, so the rule has its own number), counted as characters (UTF-8), not bytes, and is not one of
+a short list of the most common passwords (password, 12345678,
+123456789, qwertyuiop, 11111111, 00000000, iloveyou, kovalen1 and a few
+more of that kind), compared with a-z case ignored; nor root's built-in
+`toor`. A refusal is -EINVAL, and the shells' and Settings' messages
+name the rule. Passwords already in the file stay valid until their next
+change. The one exception: root given `toor` back with `SET` (a test, a
+person) is stored as the built-in password and must be changed at the
+next login.
 
 **Tests.** `accountk --selftest`: the file parser against damaged files,
 FAIL CLOSED (damaged, unreadable, an error that passes, kept aside or
@@ -1098,7 +1113,8 @@ sees, and a screen only the kernel can call up.**
   clear message, the second field emptied) and answers with a `struct
   login_root_new_password` in `LOGIN_SECURE_ROOT_ANSWER`; the kernel
   checks it again before root's password (-EINVAL ended and the same,
-  -ERANGE fewer than 4 characters, a control byte or root's built-in
+  -ERANGE fewer than 8 characters or a most common one (K1435), a
+  control byte or root's built-in
   password - accountk's own rule, so the job never fails on it - neither
   counted against root), refuses a create
   answer without it and any other answer with it (-EINVAL), keeps it
