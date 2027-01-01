@@ -225,6 +225,8 @@ const char *tp_pause_text(int error)
                "Check the disk, then press Resume.";
     case ENODEV:
         return "The destination's disk is gone. Plug it in again and the job goes on.";
+    case ENOMEM:
+        return "Out of memory. Close some programs, then press Resume.";
     default:
         return "The job is paused.";
     }

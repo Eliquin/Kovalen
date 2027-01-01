@@ -26,6 +26,7 @@
  * (docs/MUSL.md, abi/signal.h).
  */
 #include "kovalen_impl.h"
+#include "abi/program.h"
 
 #define L_SA_SIGINFO   4u
 #define L_SA_ONSTACK   0x08000000u
@@ -429,8 +430,47 @@ hidden long __kv_pause(void)
 	return __kv_err(KVB2(SYS_SIGNAL, SIGNAL_SUSPEND, &mask));
 }
 
+/*
+ * The alternate stack's minimum (K1244). A handler on it needs the
+ * kernel's frame (AT_MINSIGSTKSZ: 200 bytes, the FPU image - 512, 832
+ * with AVX, 2688 with AVX-512 - and 64 of alignment), then the
+ * trampoline above (its frame holds the siginfo_t, 128 bytes, and the
+ * ucontext_t, 936: 1200 bytes at the handler's call, measured from the
+ * object code; KV_TRAMPOLINE_STACK leaves room for a compiler's change),
+ * then the handler's own frame (KV_HANDLER_ROOM, as Linux's MINSIGSTKSZ
+ * leaves about 1 KB past its frame). Never below MINSIGSTKSZ (6144, the
+ * most any processor Kovalen runs on takes today): musl's sigaltstack
+ * refuses less, and sysconf(_SC_MINSIGSTKSZ) says this.
+ */
+#define KV_TRAMPOLINE_STACK 1536
+#define KV_HANDLER_ROOM     1024
+#define KV_FRAME_WORST      (200 + 2688 + 64)   /* a kernel without AT_MINSIGSTKSZ */
+#define L_MINSIGSTKSZ       6144                /* arch/x86_64/bits/signal.h (patch 0013) */
+#define L_SS_DISABLE        2
+
+hidden unsigned long __getauxval(unsigned long);       /* (musl's own) */
+
+hidden long __kv_minsigstksz(void)
+{
+	unsigned long frame = __getauxval(AT_MINSIGSTKSZ);
+	if (frame == 0 || frame > (1ul << 20))
+		frame = KV_FRAME_WORST;         /* (an older kernel; nonsense) */
+	unsigned long need = (frame + KV_TRAMPOLINE_STACK + KV_HANDLER_ROOM + 63) & ~63ul;
+	return need < L_MINSIGSTKSZ ? L_MINSIGSTKSZ : (long)need;
+}
+
 hidden long __kv_sigaltstack(const void *ss, void *old)
 {
+	/* The same layout as the kernel's struct signal_stack (Linux's
+	 * stack_t). A stack smaller than a handler needs is refused here,
+	 * whatever the caller's headers said MINSIGSTKSZ was: the trampoline
+	 * would otherwise run below the stack it was given. */
+	if (ss != 0) {
+		struct signal_stack s;
+		__builtin_memcpy(&s, ss, sizeof s);
+		if (!(s.flags & L_SS_DISABLE) && s.size < (unsigned long)__kv_minsigstksz())
+			return -KE_NOMEM;
+	}
 	return __kv_err(KV3(SYS_SIGNAL, SIGNAL_ALTSTACK, ss, old));
 }
 

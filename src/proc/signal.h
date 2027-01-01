@@ -141,6 +141,11 @@ size_t signal_queued_user_count(uint32_t uid);
 /* On the way back to the program (process_return_to_user_check), with
  * interrupts on and nothing locked: deliver what is pending. May end the
  * program (a default action). */
+/* The bytes a handler's frame takes at the top of an alternate stack on
+ * this processor: the frame, the FPU image (fpu_state_size()) and the
+ * 64 bytes its alignment may cost (K1244). Programs learn it as
+ * AT_MINSIGSTKSZ (abi/program.h). */
+size_t signal_frame_size(void);
 void signal_deliver(struct interrupt_frame *frame);
 
 /*

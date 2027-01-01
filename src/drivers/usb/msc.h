@@ -38,7 +38,35 @@ struct msc_transport {
     /* Tests only: a new disk is not announced to storage (not mounted by
      * itself; the test mounts it by hand). */
     bool no_automount;
+    /* K1425: nonzero for a stick found in a controller's first port scan
+     * at boot - where it is (the controller's PCI address, then the root
+     * port), announced with msc_boot_expect before its thread starts. Its
+     * name waits for every such stick with a lower number (msc.c, THE
+     * NAMES). 0: plugged in later, the next free name at once. */
+    uint32_t boot_order;
 };
+
+/*
+ * Stable names for the sticks present at boot (K1425). A controller
+ * calls msc_boot_scan_begin before its first port scan (xhci_init, for
+ * every controller, before any thread starts) and msc_boot_scan_end
+ * after it; each stick that scan finds is announced with msc_boot_expect
+ * (its boot_order) before its thread starts. A stick's name then waits
+ * until no scan is still running and every stick with a lower boot_order
+ * has its name or gave up - at most MSC_BOOT_NAME_WAIT_MS, so a dead
+ * stick never holds up the others. False from msc_boot_expect: no room
+ * to track it (the stick is then named at once, as one plugged in later).
+ */
+#define MSC_BOOT_NAME_WAIT_MS 5000u
+void msc_boot_scan_begin(void);
+void msc_boot_scan_end(void);
+bool msc_boot_expect(uint32_t boot_order);
+/* The stick `boot_order` has its name or won't get one (msc_run calls it;
+ * a caller whose thread for it couldn't start, too). */
+void msc_boot_done(uint32_t boot_order);
+/* Tests: the wait's bound (ms; 0 puts MSC_BOOT_NAME_WAIT_MS back); the
+ * old value. */
+uint32_t msc_test_set_boot_wait_ms(uint32_t ms);
 
 /*
  * The life of one USB disk, run by a thread of its own: wait until the

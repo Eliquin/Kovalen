@@ -363,6 +363,12 @@ static void run_checks_as(struct ktest_context *ktest_ctx, const char *name,
     ksnprintf(passed, sizeof passed, "%s: all checks passed\n", name);
     if (code != 0 || strstr(text, passed) == NULL)
         kprintf("%s (exit %d) said:\n%s\n", name, code, text);
+    /* A line the program marks "measured:" goes to the log even when all
+     * passed: a number a PLAN row quotes (K1244's signal frame). */
+    for (const char *at = strstr(text, "measured:"); at != NULL; at = strstr(at + 1, "measured:")) {
+        const char *end = strchr(at, '\n');
+        kprintf("[ktest] %s %.*s\n", name, end != NULL ? (int)(end - at) : (int)strlen(at), at);
+    }
     KCHECK_EQ(code, 0);
     KCHECK(strstr(text, passed) != NULL);
     kfree(data);

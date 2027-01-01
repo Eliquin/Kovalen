@@ -25,6 +25,8 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/auxv.h>
+#include <unistd.h>
 #include <spawn.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -154,6 +156,67 @@ static void check_altstack_and_resethand(void)
 	ss.ss_flags = SS_DISABLE;
 	CHECK(sigaltstack(&ss, NULL) == 0);
 	CHECK(sigaltstack(NULL, &old) == 0 && (old.ss_flags & SS_DISABLE));
+}
+
+/* K1244: the alternate stack's minimum is what a handler needs - the
+ * kernel's frame (AT_MINSIGSTKSZ), the layer's trampoline and room for
+ * the handler - and is said by MINSIGSTKSZ and sysconf. Smaller is
+ * refused, by musl's own check and by the layer's (reached straight
+ * through syscall()). A handler on a stack of exactly the minimum runs
+ * inside it with room left, and nothing below the stack is written: the
+ * depth it reached is measured and printed. */
+static volatile uintptr_t deep_sp;
+
+static void on_deep(int sig, siginfo_t *si, void *ctx)
+{
+	(void)si;
+	(void)ctx;
+	volatile char local[64];
+	local[0] = (char)sig;
+	deep_sp = (uintptr_t)local;
+}
+
+static void check_altstack_minimum(void)
+{
+	long frame = (long)getauxval(AT_MINSIGSTKSZ);
+	CHECK(frame >= 200 + 512 + 64 && frame <= 200 + 2688 + 64);
+	long min = sysconf(_SC_MINSIGSTKSZ);
+	CHECK(MINSIGSTKSZ == 6144 && SIGSTKSZ == 16384);
+	CHECK(min >= MINSIGSTKSZ && min >= frame + 1536 + 1024 && min % 64 == 0);
+	CHECK(sysconf(_SC_SIGSTKSZ) == min + SIGSTKSZ - MINSIGSTKSZ);
+
+	static char buf[4096 + 16384] __attribute__((aligned(64)));
+	char *base = buf + 4096;                /* 4096 bytes below: a guard */
+	stack_t ss = { .ss_sp = base, .ss_size = MINSIGSTKSZ - 1, .ss_flags = 0 };
+	errno = 0;
+	CHECK(sigaltstack(&ss, NULL) == -1 && errno == ENOMEM);
+	ss.ss_size = (size_t)min - 1;
+	errno = 0;
+	CHECK(syscall(SYS_sigaltstack, &ss, NULL) == -1 && errno == ENOMEM);
+	stack_t now;
+	CHECK(sigaltstack(NULL, &now) == 0 && (now.ss_flags & SS_DISABLE));
+
+	memset(buf, 0xa5, sizeof buf);
+	ss.ss_size = (size_t)min;
+	CHECK(sigaltstack(&ss, NULL) == 0);
+	struct sigaction sa = { .sa_sigaction = on_deep, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	deep_sp = 0;
+	raise(SIGUSR1);
+	uintptr_t top = (uintptr_t)base + (uintptr_t)min;
+	CHECK(deep_sp > (uintptr_t)base && deep_sp < top);
+	long depth = (long)(top - deep_sp);
+	printf("muslsignals: measured: K1244: kernel frame %ld bytes, handler at %ld below the top, "
+	       "minimum %ld\n", frame, depth, min);
+	CHECK(depth <= frame + 1536);           /* the trampoline within its allowance */
+	CHECK(depth + 1024 <= min);             /* the handler's room left */
+	int below = 0;
+	for (int i = 0; i < 4096; i++)
+		below += buf[i] != (char)0xa5;
+	CHECK(below == 0);
+	signal(SIGUSR1, SIG_DFL);
+	ss.ss_flags = SS_DISABLE;
+	CHECK(sigaltstack(&ss, NULL) == 0);
 }
 
 /* A handler that skips the faulting instruction: ud2 is 2 bytes. */
@@ -1107,6 +1170,7 @@ int main(int argc, char **argv)
 	check_sigaction();
 	check_mask_pending_suspend();
 	check_altstack_and_resethand();
+	check_altstack_minimum();
 	check_context_change();
 	check_fault_codes();
 	check_eintr_and_restart();

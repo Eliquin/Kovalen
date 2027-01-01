@@ -1888,6 +1888,67 @@ static void test_crash_everywhere(void)
 }
 
 /*
+ * K1455: memory short at any journal write pauses the job (ENOMEM, the
+ * person resumes), never fails it for good - the last write (the `end`
+ * record) included, which resumes to the finished job. With `lost`, the
+ * record that met the shortage is taken as lost in memory
+ * (j->out.failed): the resume writes the journal whole, so what is on
+ * disk reads back as the same finished job.
+ */
+static void memory_case(enum tj_op op, bool lost, int times, unsigned *pauses)
+{
+    for (int n = 1; n < 400; n++) {
+        world(true);
+        struct run r;
+        add_fault(F_JOURNAL_WRITE, NULL, -ENOMEM, n, times);
+        if (start(&r, op, TJ_ASK, 0, both, &memfs) != 0) {
+            finish(&r);
+            continue;
+        }
+        enum te_result res = te_run(&r.e);
+        if (res == TE_FINISHED) {
+            finish(&r);
+            break;                      /* past the last write: done */
+        }
+        CHECK(res == TE_PAUSED && r.e.pause_error == ENOMEM);
+        CHECK(strstr(r.e.pause_text, "memory") != NULL);
+        (*pauses)++;
+        memset(faults, 0, sizeof faults);
+        if (lost)
+            r.job.out.failed = true;
+        res = te_run(&r.e);
+        if (res != TE_FINISHED)
+            fprintf(stderr, "  memory short at journal write %d (op %d, lost %d): %d\n", n, op,
+                    lost, res);
+        CHECK(res == TE_FINISHED && r.job.ended == TJ_END_FINISHED);
+        if (op == TJ_MOVE)
+            CHECK(!exists("/src/photos") && !exists("/src/x.txt"));
+        CHECK(text_of("/dst/photos/sub/b.jpg") &&
+              strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+        CHECK(text_of("/dst/x.txt") && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+        CHECK(count_temp() == 0);
+        struct tj_job back;
+        CHECK(replay(&back, journal_size) == 0);
+        CHECK(back.ended == TJ_END_FINISHED && back.done == back.count);
+        tj_free(&back);
+        finish(&r);
+    }
+}
+
+static void test_memory_short_pauses(void)
+{
+    unsigned pauses = 0;
+    memory_case(TJ_COPY, false, 1, &pauses);
+    memory_case(TJ_MOVE, false, 1, &pauses);
+    memory_case(TJ_COPY, true, 1, &pauses);
+    /* Twice: the pause's own flush fails too, so the resume writes what
+     * the pause couldn't (the `end` record included). */
+    memory_case(TJ_COPY, false, 2, &pauses);
+    memory_case(TJ_MOVE, true, 2, &pauses);
+    CHECK(pauses > 12);
+}
+
+/*
  * The resume that matters: a copy stopped in the middle (a paused job's
  * journal, replayed into a new engine as after a reboot) finishes with
  * every file once; a file the job tried and placed before the crash is
@@ -3298,6 +3359,38 @@ static void test_history(const struct te_fs *fs)
     finish(&u);
     finish(&r);
 
+    /* K1456: the folder the items came from was deleted since: the
+     * undo makes it again (the person asked for it) and moves them back.
+     * On another volume than they came from, nothing is made. */
+    for (int other = 0; other < 2; other++) {
+        world(other);
+        put_dir("/src/deep");
+        put_dir("/src/deep/er");
+        put_file("/src/deep/er/f.txt", "ffff", 1700000400);
+        const char *const deep[] = { "/src/deep/er/f.txt", NULL };
+        CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, deep, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED && text_is("/dst/f.txt", "ffff"));
+        drop(find("/src/deep/er"));
+        drop(find("/src/deep"));
+        CHECK(!exists("/src/deep"));
+        CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+        CHECK(strcmp(u.job.dest_volume, "A") == 0);
+        CHECK(te_run(&u.e) == TE_FINISHED);
+        CHECK(text_is("/src/deep/er/f.txt", "ffff") && !exists("/dst/f.txt"));
+        finish(&u);
+        drop(find("/src/deep/er/f.txt"));
+        drop(find("/src/deep/er"));
+        drop(find("/src/deep"));
+        put_file("/dst/f.txt", "ffff", 1700000400);
+        for (int i = 0; i < VOLUMES; i++)
+            if (strcmp(volumes[i].prefix, "/src") == 0)
+                snprintf(volumes[i].v.id, sizeof volumes[i].v.id, "Z");
+        CHECK(start_undo(&u, &r.job, "/src", fs) == -ENODEV);
+        CHECK(!exists("/src/deep") && text_is("/dst/f.txt", "ffff"));
+        tj_free(&u.job);
+        finish(&r);
+    }
+
     /* The fresh review (TR5, finding 2): a folder moved whole by one
      * rename is moved back file by file, each checked: one changed
      * inside it, and one put in since, stay where they are (the folder
@@ -3930,6 +4023,7 @@ int main(void)
     test_wrong_volume();
     test_resume();
     test_crash_everywhere();
+    test_memory_short_pauses();
     test_many();
     test_changed_source_kept();
     test_job_never_replaces_its_own();

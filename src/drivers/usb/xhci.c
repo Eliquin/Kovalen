@@ -513,6 +513,9 @@ struct xhci {
     uint32_t replugs_max, replug_window_ms, replug_quiet_ms;   /* (tests shorten) */
     uint64_t attaches;                  /* attach() calls from port scans  */
     bool     unsupported;               /* attach(): a device we can't use */
+    bool     boot_scan;                 /* in its first port scan at boot:
+                                         * sticks found get a boot_order
+                                         * (K1425, msc.c THE NAMES)        */
     struct usb_device devices[MAX_DEVICES];
     uint32_t keyboards, mice;
     /* Interrupts (pci_msi.h): the handler only wakes whoever waits. */
@@ -2054,9 +2057,18 @@ static void start_storage(struct xhci *x, struct usb_device *d)
         .gone = &s->gone, .vendor = d->vendor, .product = d->product,
     };
     s->transport.serial = d->serial;
+    /* Found at boot: named in root-port order (K1425) - the controller's
+     * PCI address, then the port, announced before its thread runs. */
+    if (x->boot_scan && x->pci != NULL) {
+        uint32_t order = (uint32_t)x->pci->bus << 16 | (uint32_t)(x->pci->slot & 31) << 11 |
+                         (uint32_t)(x->pci->function & 7) << 8 | d->port;
+        if (msc_boot_expect(order))
+            s->transport.boot_order = order;
+    }
     d->storage = s;
     struct thread *t = thread_create("usb-disk", storage_thread, s);
     if (t == NULL) {
+        msc_boot_done(s->transport.boot_order);
         d->storage = NULL;
         kfree(s);
         return;
@@ -3605,6 +3617,7 @@ static int xhci_thread(void *argument)
     if (!start(x)) {
         /* start() gave back what was safe. Nothing else knows x (no
          * device was attached, so no disk thread holds it). */
+        msc_boot_scan_end();            /* (no first scan: its sticks wait for none) */
         mutex_unlock(&x->lock);
         kfree(x);
         driver_fail(DRIVER_XHCI, where, "could not be started (the kernel log says why)");
@@ -3617,7 +3630,10 @@ static int xhci_thread(void *argument)
     uint32_t slot = __atomic_fetch_add(&running_count, 1, __ATOMIC_ACQ_REL);
     if (slot < CONTROLLERS_MAX)
         __atomic_store_n(&running[slot], x, __ATOMIC_RELEASE);
+    x->boot_scan = true;
     scan_ports(x);
+    x->boot_scan = false;
+    msc_boot_scan_end();                /* its boot sticks are all announced */
     if (first_controller == NULL)
         __atomic_store_n(&first_controller, x, __ATOMIC_RELEASE);
     mutex_unlock(&x->lock);
@@ -3710,8 +3726,13 @@ size_t xhci_init(void)
         x->pci = pci;
         xhci_defaults(x);
         mutex_init(&x->lock, "usb");
+        /* Its first scan counted before any controller's thread runs, so
+         * no boot stick takes a name before every controller has said
+         * which sticks it has (K1425). */
+        msc_boot_scan_begin();
         struct thread *t = thread_create("usb", xhci_thread, x);
         if (t == NULL) {
+            msc_boot_scan_end();
             kfree(x);
             break;
         }

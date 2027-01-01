@@ -3304,6 +3304,18 @@ static void test_never_runnable_job_fails_clearly(void)
           strstr(r.text, "into itself") != NULL);
     CHECK(exists("/a/src/one.txt"));            /* nothing moved */
     ts_stop(&s);
+    /* K1455: its end is in the journal, so a restart lists it as failed
+     * (with its error) and never queues it again. */
+    struct journal_file *f = jfile(12, false);
+    CHECK(f != NULL && f->data != NULL && memmem(f->data, f->size, "end 3 22\n", 9) != NULL);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, 12, &r) == TX_FAILED && r.pause_error == EINVAL);
+    ts_tick(&s);
+    CHECK(state_of(&p, 12, &r) == TX_FAILED);
+    CHECK(exists("/a/src/one.txt"));
+    ts_stop(&s);
 }
 
 int main(void)
