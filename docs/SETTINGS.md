@@ -53,7 +53,9 @@ Privacy & Security.
 ### The pages added on 29 December 2026 (wip/settings-up)
 
 - **Default apps** (`apps/defaults`, person-only): which app opens each
-  of nine types of file (pictures, music, video, text, documents, PDF,
+  of nine types of file (a file's name decides its type: "holiday.jpg"
+  holding a program opens as a picture, never runs; only a file whose
+  name gives no type runs when it starts like a program - K1458) (pictures, music, video, text, documents, PDF,
   archives, app packages, the rest). A choice is a built-in program
   (`bin:NAME`), an installed app (`app:NAME`) or a program chosen with
   the file chooser (`path:/...`): that one must be a regular ELF file,

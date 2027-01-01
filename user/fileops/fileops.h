@@ -595,9 +595,14 @@ struct open_command {
     bool              fell_back;                /* the person's choice couldn't
                                                    be used: the built-in one */
 };
+/* Does the file at `path` of `kind` run as a program when opened? In
+ * /bin (KIND_PROGRAM), or a plain file whose name gives no type and that
+ * starts like an ELF file; a name with a type ("holiday.jpg") opens by
+ * that type whatever the bytes (K1458). Reads the file's first bytes. */
+bool opens_as_program(const char *path, enum item_kind kind);
 /* How to open the file at `path` of `kind` (not a folder): the file
- * itself when it is a program (in /bin, or it starts like an ELF file),
- * else the person's default app for its type, else the built-in one. */
+ * itself when it is a program (opens_as_program), else the person's
+ * default app for its type, else the built-in one. */
 void open_command_for(const char *path, enum item_kind kind, struct open_command *out);
 /* The type of a file for "open it with" (DT_COUNT for a folder, a
  * shortcut or a program). */
@@ -630,8 +635,6 @@ int  default_apps_reset(void);
 /* For the self-tests: keep the domain in `folder` instead of /config
  * (NULL: /config again). */
 void default_apps_test_folder(const char *folder);
-/* Does the file start like an ELF program? */
-bool is_program_file(const char *path);
 /* The picture Files shows for an item of this kind, by its name in /res
  * ("folder" for /res/folder.bmp; "image", "app", "file"). */
 const char *kind_icon_name(enum item_kind kind);

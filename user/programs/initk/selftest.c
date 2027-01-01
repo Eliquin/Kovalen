@@ -1303,6 +1303,22 @@ static void test_overrides(void)
     CHECK(problem("services.conf", 3, "crit can't be turned off") &&
           problem("services.conf", 4, "acct needs it") &&
           problem("services.conf", 5, "no service 'ghost'"), "the same warnings as at boot");
+    /* K1432: both now left out and both still running - the one that
+     * needs the other is stopped first, whatever its exclusion (the plain
+     * may_stop skips services left out, so both would go at once). */
+    svc("net")->run.state = INITK_READY;
+    svc("web")->run.state = INITK_READY;
+    CHECK(!initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)),
+          "net waits: web, left out too, still needs it");
+    CHECK(initk_may_stop_leaving(&reg, (size_t)(svc("web") - reg.services)), "web goes first");
+    svc("web")->run.state = INITK_STOPPING;
+    CHECK(!initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)),
+          "net waits while web is ending");
+    svc("web")->run.state = INITK_STOPPED;
+    CHECK(initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)), "then net");
+    svc("net")->run.state = INITK_STOPPED;
+    CHECK(!initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)),
+          "nothing to stop once stopped");
     /* And nothing is turned back on by a later read. */
     initk_set_overrides(&reg, "services.conf", "", 0);
     initk_reread_overrides(&reg);

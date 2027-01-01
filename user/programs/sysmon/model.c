@@ -824,8 +824,6 @@ static const struct {
     { "idle=halt",       "the processor idles with HLT only (no deep sleep states)" },
     { "nohwp",           "the processor's frequency control left as the firmware set it" },
     { "noxsave",         "programs get SSE only, no AVX (registers saved with fxsave)" },
-    { "securityk=off",   "the security service off" },
-    { "securityd=off",   "the security service off" },
     { "service.securityk=off", "the security service off" },
     { "timer=pit",       "the old PIT timer" },
     { "timer=periodic",  "a periodic timer" },
@@ -867,7 +865,7 @@ void boot_options_text(const struct hwinfo_system *sy, char *out, size_t size)
         if (safe && (strcmp(w, "msi=off") == 0 || strcmp(w, "intremap=off") == 0 ||
                      strcmp(w, "timer=periodic") == 0))
             continue;
-        /* One meaning once (securityk=off and securityd=off say the same). */
+        /* One meaning once, should two words ever say the same. */
         bool said = false;
         for (size_t j = 0; j < i; j++)
             said |= strcmp(option_meanings[j].meaning, option_meanings[i].meaning) == 0 &&

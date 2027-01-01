@@ -37,10 +37,12 @@
  * app's program and a test switch ("/bin/files --selftest") are refused in
  * the window before anything is asked (-EPERM, exit 13; no secure screen),
  * nothing started. Each refusal (whole, with its rule, never as a password
- * try) and the start are in the security log. Last (K1363) an install of
+ * try) and the start are in the security log. First (K1363) an install of
  * a package that isn't there: the desktop doesn't open it itself; the
- * dialog shows its refusal, asks nothing, and the program hears -EIO. (Run
- * first, it left the next dialog unable to ask: PLAN.md K1520.)
+ * dialog shows its refusal, asks nothing, and the program hears -EIO. It
+ * is the fourth dialog in a row without the work done before the Run
+ * step, so that step's ask waits 16 s for the desktop's back-off first
+ * (dialog_up waits for it: K1520).
  *
  * Root's password: each test that sets its own puts "toor" back at the
  * end. Not only when root had the built-in one: putting "toor" back makes
@@ -167,10 +169,17 @@ static void follow_events(struct event_follow *f)
     }
 }
 
-/* The dialog is up and has had time to draw and give its field the keys. */
+/* The dialog is up and has had time to draw and give its field the keys.
+ * A dialog that ended without the work done makes the next ask wait (the
+ * desktop's back-off, portal.c ROOT_QUIET: 2 s, doubled for each one after
+ * it - 16 s after four in a row), which wmtest waits out for up to 20 s
+ * before the dialog can come; so the wait here is longer than that. Too
+ * short, and the test pressed Ctrl+Alt+Del before the dialog existed,
+ * which locked the screen instead (K1520: the "secure screen that never
+ * came" was this; K1363's refused install made the fourth no). */
 static bool dialog_up(void)
 {
-    for (int waited = 0; waited < 100 && portals_alive() == 0; waited++)
+    for (int waited = 0; waited < 250 && portals_alive() == 0; waited++)
         thread_sleep_ms(100);
     if (portals_alive() == 0)
         return false;
@@ -522,9 +531,25 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     struct process *desktop = start_desktop();
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
     int64_t pids[16];
-    bool missing_shown = false;         /* K1363's step, after the others */
+    bool missing_shown = false;         /* K1363's step, first (K1520) */
     int64_t missing_screen = 1;
     int missing_code = -1;
+
+    /* K1363, first (K1520): an install of a package the person can't
+     * read (none there) is not refused by the desktop at once (it no
+     * longer opens the file on its screen's thread): the dialog shows,
+     * reads it as the person, says why it can't be installed, asks
+     * nothing (no secure screen); Esc closes it and the program hears
+     * -EIO (exit 11). It is a no for the desktop's back-off, so the Run
+     * step below waits 16 s before its dialog comes (dialog_up). */
+    if (desktop != NULL) {
+        struct process *asking = ask("1", "/tmp/kt-no-such-package.kapp", false);
+        missing_shown = asking != NULL && dialog_up();
+        missing_screen = session_secure_test_screen_pid();
+        tap(KEY_ESCAPE);
+        missing_code = finish(asking, 10000);
+        follow_events(&followed);
+    }
 
     /* Refused in the window before anything is asked: a path trick, an
      * installed app's program, an allowed program with a test switch. No
@@ -587,19 +612,6 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     }
     kill_root_started();
 
-    /* K1363: an install of a package the person can't read (none there)
-     * is not refused by the desktop at once (it no longer opens the file
-     * on its screen's thread): the dialog shows, reads it as the person,
-     * says why it can't be installed, asks nothing (no secure screen);
-     * Esc closes it and the program hears -EIO (exit 11). */
-    if (desktop != NULL) {
-        follow_events(&followed);       /* the steps above; none from this one */
-        struct process *asking = ask("1", "/tmp/kt-no-such-package.kapp", false);
-        missing_shown = asking != NULL && dialog_up();
-        missing_screen = session_secure_test_screen_pid();
-        tap(KEY_ESCAPE);
-        missing_code = finish(asking, 10000);
-    }
     for (int i = 0; i < 50 && portals_alive() > 0; i++)
         thread_sleep_ms(100);
     int portals = portals_alive();

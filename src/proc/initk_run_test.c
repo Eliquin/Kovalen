@@ -22,10 +22,12 @@
 #include "sched/thread.h"
 #include "mm/kheap.h"
 #include "lib/klog.h"
+#include "lib/kprintf.h"
 #include "lib/string.h"
 #include "lib/format.h"
 #include "lib/errno.h"
 #include "abi/init.h"
+#include "abi/hwinfo.h"
 #include "security/security.h"
 #include "test/ktest.h"
 
@@ -906,6 +908,10 @@ KTEST(initk_reads_roots_list_again_when_it_comes_into_reach)
     const char *after_stop = strstr(log_since(), "initk: ktsvc: stopped: disabled at boot");
     bool no_restart = after_stop != NULL &&
                       strstr(after_stop, "initk: ktsvc: stopped -> starting") == NULL;
+    /* K1432: the one that needs it is stopped first, and ktsvc only once
+     * ktdep has ended - never both in the same pass. */
+    bool dep_first = before("initk: ktdep: ready -> stopping", "initk: ktsvc: ready -> stopping") &&
+                     before("initk: ktdep: stopping -> stopped", "initk: ktsvc: ready -> stopping");
 
     /* Someone holds the list's lock: a clear -EBUSY, quickly. */
     struct vfs_file *lock = NULL;
@@ -926,6 +932,7 @@ KTEST(initk_reads_roots_list_again_when_it_comes_into_reach)
     KCHECK(reread);
     KCHECK(svc_stopped);
     KCHECK(dep_stopped);                /* it needs a service turned off */
+    KCHECK(dep_first);
     KCHECK(warned_crit);
     KCHECK(warned_base);                /* the critical one needs it */
     KCHECK(core_kept);
@@ -1229,5 +1236,61 @@ KTEST(initk_restarts_a_service_that_goes_silent_past_its_watchdog)
     KCHECK(ended);
     KCHECK(restarted);
     KCHECK(pinger_kept);
+    KCHECK_EQ(code, 0);
+}
+
+/* initk's wake-ups so far (all its threads); false if it isn't listed. */
+static bool initk_wakeups(int64_t pid, uint64_t *wakeups)
+{
+    struct hwinfo_app_energy *e = kzalloc(sizeof *e);
+    if (e == NULL)
+        return false;
+    process_energy_snapshot(e, 0, true);
+    bool found = false;
+    for (uint32_t i = 0; i < e->count; i++)
+        if (e->apps[i].pid == pid) {
+            *wakeups = e->apps[i].wakeups;
+            found = true;
+        }
+    kfree(e);
+    return found;
+}
+
+/*
+ * Audit 16 L3 (K1431): once root's list is where it stays for the boot
+ * (here: in the test's folder from the start; on a machine, on a disk or
+ * the opened encrypted homes) initk stops looking for it every second: an
+ * idle initk sleeps until something happens. Before, it woke once a
+ * second for ever. Without a list yet it still looks (the two tests
+ * above: the list coming into reach is read).
+ */
+KTEST(initk_left_alone_stops_looking_for_roots_list_once_it_is_read)
+{
+    remove_boot_folder();
+    fresh_dir();
+    vfs_mkdir(BOOT_FOLDER);
+    put_file("settings/services.conf", "[boot]\n");
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktsvc: starting -> ready", 5000);
+    thread_sleep_ms(1500);              /* settled */
+    uint64_t w0 = 0, w1 = 0;
+    bool listed0 = initk_wakeups(process_pid(init), &w0);
+    uint64_t start = timer_uptime_ms();
+    thread_sleep_ms(5000);
+    uint64_t elapsed = timer_uptime_ms() - start;
+    bool listed1 = initk_wakeups(process_pid(init), &w1);
+    kprintf("    idle initk: %llu wake-ups in %llu ms\n", (unsigned long long)(w1 - w0),
+            (unsigned long long)elapsed);
+    int code = stop_initk(init, 20000);
+    remove_boot_folder();
+    remove_dir();
+
+    KCHECK(ready);
+    KCHECK(listed0 && listed1);
+    KCHECK(w1 - w0 <= 1);               /* was one a second: 5 */
     KCHECK_EQ(code, 0);
 }

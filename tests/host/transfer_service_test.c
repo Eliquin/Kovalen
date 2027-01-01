@@ -548,6 +548,8 @@ static void svc_world(void)
 
 /* ============================================================== tests */
 
+static void wait_gate(void);
+
 static void test_who_may_ask(void)
 {
     svc_world();
@@ -852,6 +854,19 @@ static void test_pause_resume_cancel(void)
     if (paused == 0) {
         CHECK(state_of(&p, second, NULL) == TX_PAUSED || state_of(&p, second, NULL) == TX_RUNNING);
         CHECK(reaches(&p, first, TX_FINISHED));
+        /* Paused while running (the first was done already), the pause
+         * is taken when its thread next looks: wait for it to be paused,
+         * or finished first (K1528: looked at once, a pause still on its
+         * way was missed, and the job then waited paused for ever). */
+        for (int i = 0; i < 5000; i++) {
+            uint8_t st = state_of(&p, second, NULL);
+            if (st == TX_PAUSED || st == TX_FINISHED)
+                break;
+            now += 50;
+            ts_tick(&s);
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
         if (state_of(&p, second, NULL) == TX_PAUSED) {
             CHECK(marked_paused(second));
             CHECK(control(&p, TX_PAUSE, second) == -EINVAL);    /* already */
@@ -865,9 +880,16 @@ static void test_pause_resume_cancel(void)
     /* Cancel a queued job: it ends CANCELLED, its journal says so. */
     put_dir("/b/src");
     put_file("/b/src/x.txt", "x", 1);
+    /* Its thread held before it runs (K1521): a one-file job can finish
+     * between the answer to JOB_NEW (which starts it at once on a free
+     * disk) and the cancel, which the test must not bet on. */
     uint64_t third;
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
     CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/b/src", &third) == 0);
+    wait_gate();
     CHECK(control(&p, TX_CANCEL, third) == 0);
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
     CHECK(reaches(&p, third, TX_CANCELLED));
     CHECK(control(&p, TX_CANCEL, third) == -EINVAL);
     ts_stop(&s);
@@ -895,9 +917,15 @@ static void test_restart_resumes(void)
     put_dir("/b/src");
     put_file("/b/src/y.txt", "y", 1);
     /* Jobs made, then transferk stops before they start (no tick). */
+    /* Its thread held before it runs (K1521): started at once on a free
+     * disk, a small job could finish before the pause came. */
     uint64_t a, b;
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
     CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &a) == 0);
-    CHECK(control(&p, TX_PAUSE, a) == 0);    /* running or queued: either pauses */
+    wait_gate();
+    CHECK(control(&p, TX_PAUSE, a) == 0);    /* running: the pause is taken when it starts */
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
     ts_stop(&s);
     /* b: written by hand as another account's job, in our folder. */
     struct tj_job other;

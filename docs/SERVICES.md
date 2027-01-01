@@ -211,9 +211,13 @@ does, and that decides when it is read:
 
 `initk` looks once a second whether the list came into reach (the volume
 of root's home changed, or the file appeared; its own writes don't
-count). Then it reads the list again, with the same rules and warnings,
-and stops each service it turns off now - and whatever needs one -
-logging `initk: NAME: stopped: disabled at boot in services.conf`. A
+count), until the list is where it stays for the boot - on a disk, or
+on the opened encrypted homes: then it stops looking, and an idle initk
+sleeps until something happens (K1431). Then it reads the list again, with the same rules and warnings,
+and stops each service it turns off now - and whatever needs one,
+dependants first: a service is stopped only once every service that
+needs it has ended (K1432) - logging `initk: NAME: stopped: disabled at
+boot in services.conf`. A
 service the system needs, or anything one needs, is never stopped this
 way, and nothing is started again. STATUS's `boot_list`
 (`INIT_BOOT_LIST_DISK`, `ENCRYPTED`, `MEMORY`, or `LOCKED` when root's
@@ -913,8 +917,9 @@ longest wait (30 s).
 
 **Boot options that weaken security.** A release kernel ignores
 `reset-root-password`, `test-keep-default-password`,
-`execpolicy=off`, `securityk=off` (`securityd=off`,
-`service.securityk=off`), `iommu=off`, `iommu=lax` and `intremap=off`
+`execpolicy=off`, `service.securityk=off` (and the old names
+`securityk=off`, `securityd=off`, which initk no longer takes since
+K1432: still left out, so an old boot entry stays harmless), `iommu=off`, `iommu=lax` and `intremap=off`
 (`boot_weakening_option`, the list `boot_policy_weakening`; said in the
 log, once each): typed at the boot menu by whoever holds the laptop,
 each would be root, a way around the execution control, or a protection
