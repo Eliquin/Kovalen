@@ -19,7 +19,13 @@
  *       freed one's, reused after a flush - always reads its own data;
  *   tlb_lazy_note_during_the_wake_up_flush_is_not_lost
  *       the lazy word's protocol step by step, with a note arriving during
- *       the waking CPU's flush: it must flush again (G3 review).
+ *       the waking CPU's flush: it must flush again (G3 review);
+ *   tlb_a_programs_space_changed_under_sleeping_and_moving_readers
+ *       a program's address space unmapped, moved, made read-only, unmapped
+ *       in a batch and emptied of its tables while readers on every CPU
+ *       (moving between them, some asleep with the space loaded) and a
+ *       second changer use it; destroyed at the end while CPUs hold it
+ *       (K1734).
  *
  * Like smp_test.c: every test joins its threads before it checks anything.
  */
@@ -36,6 +42,10 @@
 #include "mm/vmm.h"
 #include "mm/memory.h"
 #include "lib/kprintf.h"
+#include "arch/x86_64/user_mode.h"
+#include "mm/pmm.h"
+#include "lib/string.h"
+#include "lib/errno.h"
 #include "test/ktest.h"
 
 static uint32_t online_count(void)
@@ -440,4 +450,457 @@ KTEST(tlb_lazy_note_during_the_wake_up_flush_is_not_lost)
     KCHECK_EQ(tlb_lazy_settle(&word, flush_with_a_note_inside, &p), 6u);
     KCHECK_EQ(word, 0u);
     KCHECK_EQ(p.notes_refused, 0u);
+}
+
+/* ------------------------------ a program's space, changed under load -- */
+
+/*
+ * PLAN.md K1734 (the outside review's ARCH-02): the tests above change
+ * KERNEL memory. A program's memory goes through other paths - only the
+ * CPUs in its space's active_cpus are told, a CPU keeps the last space
+ * loaded while a kernel thread or its idle thread runs (sched.c, lazy
+ * switching) and so may sleep, lazily, holding a program's translations,
+ * and a space is left by every CPU before it is destroyed (vmm.c,
+ * smp_leave_space). This test drives all of that at once, on an address
+ * space of its own:
+ *
+ *   - readers (kernel threads, one more than the other CPUs, so the
+ *     scheduler keeps moving them) load the space on whatever CPU they are
+ *     on, read and write its pages (caching writable translations), and in
+ *     half the rounds sleep with the space still loaded (their CPU idles
+ *     lazily: tlb.h) while the pages change;
+ *   - the changer unmaps the pages (the tables stay: an anchor page holds
+ *     them), moves them to other frames (copy-on-write's replace), makes
+ *     them read-only, unmaps them in a batch (K830), or unmaps everything
+ *     so the page tables are freed too (never deferred to a lazy CPU);
+ *     then it writes POISON into the old frames through the direct map,
+ *     as their next owner would;
+ *   - a churner maps, checks and unmaps a page of its own in the next
+ *     2 MiB stretch of the same space without a break, so page tables of
+ *     the space are made and freed, and shootdowns for it sent, from
+ *     another CPU at the same moment;
+ *   - at the end the space is destroyed while CPUs still hold it.
+ *
+ * After each change a reader may see only the new state: a fault where the
+ * page went, the new frame's data where it moved, a fault on a write where
+ * it became read-only. The old data or POISON is a stale translation - a
+ * shootdown or a lazy CPU's note that did not arrive - and fails the test.
+ * (QEMU's emulator keeps a TLB per CPU that only invlpg, CR3 and CR4
+ * writes empty, so a missing invalidation is seen there as on hardware.
+ * What it does not model are the paging-structure caches, so a walk
+ * through a freed TABLE is only proven not to happen on real processors
+ * by the rule that table frees are never deferred, which the counts at the
+ * end check.)
+ */
+#define USPACE_VA       0x0000600000000000ull   /* a 2 MiB stretch of its own */
+#define USPACE_CHURN_VA (USPACE_VA + 0x200000ull)
+#define USPACE_PAGES    4                       /* changed every round        */
+#define USPACE_ROUNDS   250
+#define USPACE_READERS  8
+#define USPACE_MAGIC    0x55535041434554ull     /* "USPACET"                  */
+#define USPACE_POISON   0xDEADF00DDEADF00Dull
+
+enum uspace_kind { US_UNMAP, US_REPLACE, US_READ_ONLY, US_BATCHED, US_TABLES, US_KINDS };
+
+static struct {
+    struct address_space *space;
+    phys_addr_t frames[2][USPACE_PAGES];        /* two sets, used by turns */
+    phys_addr_t anchor;
+    uint64_t round;                             /* atomic: published last  */
+    uint64_t changed;                           /* atomic: round whose change is done */
+    uint32_t cached, checked;                   /* atomic                  */
+    bool stop;                                  /* atomic                  */
+    uint32_t kind;                              /* this round's change     */
+    uint64_t stale;                             /* atomic: THE failure     */
+    uint64_t bad_live;                          /* atomic: wrong data before the change */
+    uint64_t moves, loads;                      /* atomic                  */
+    uint64_t lazy_sleeps;                       /* atomic                  */
+    uint64_t churn_rounds, churn_bad;           /* the churner's           */
+    bool quiet;                                 /* atomic: every 4th round */
+    uint32_t churn_parked;                      /* atomic: churner asleep  */
+} us;
+
+/* Every 4th round is QUIET: every reader sleeps through the change and
+ * the churner parks, so the other CPUs really go idle (lazily) with the
+ * space still loaded - the only way a change meets a sleeping holder.
+ * (In the other even rounds half the readers sleep, but the rest spin in
+ * their waits and keep every CPU busy: no CPU idles there.) */
+static bool uspace_quiet_round(uint64_t round)
+{
+    return (round & 3) == 0;
+}
+
+static uint64_t uspace_value(uint64_t round, uint32_t page)
+{
+    return USPACE_MAGIC ^ (round << 8) ^ page;
+}
+
+/* Read (and with `write`, write back) the word at `va` with the space
+ * loaded on this CPU; interrupts off for the access so the CPU and its
+ * loaded space are the ones checked. 0 or the probe's error. */
+static int uspace_access(uintptr_t va, uint64_t *value, bool write, uint32_t *cpu)
+{
+    uint64_t flags = irq_save();
+    if (vmm_active_space() != us.space) {
+        vmm_activate(us.space);
+        __atomic_add_fetch(&us.loads, 1, __ATOMIC_RELAXED);
+    }
+    *cpu = this_cpu_index();
+    user_access_begin();
+    int err = probe_read_u64((const void *)va, value);
+    if (err == 0 && write)
+        err = probe_write_u64((void *)va, *value);
+    user_access_end();
+    irq_restore(flags);
+    return err;
+}
+
+/* Wait for *word >= want (yielding: on one CPU the other side must run);
+ * false after 10 s or when told to stop. */
+static bool uspace_wait64(const uint64_t *word, uint64_t want)
+{
+    uint64_t end = timer_uptime_ms() + 10000;
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) < want) {
+        if (__atomic_load_n(&us.stop, __ATOMIC_ACQUIRE) || timer_uptime_ms() > end)
+            return false;
+        thread_yield();
+    }
+    return true;
+}
+
+static bool uspace_wait32(const uint32_t *word, uint32_t want)
+{
+    uint64_t end = timer_uptime_ms() + 10000;
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) < want) {
+        if (timer_uptime_ms() > end)
+            return false;
+        thread_yield();
+    }
+    return true;
+}
+
+static int uspace_reader(void *argument)
+{
+    uint32_t id = (uint32_t)(uintptr_t)argument;
+    uint32_t last_cpu = UINT32_MAX;
+    for (uint64_t round = 1; ; round++) {
+        if (!uspace_wait64(&us.round, round))
+            break;
+        /* Live: this round's data, read and written back (so the CPU
+         * holds a writable, dirty translation of every page). */
+        for (uint32_t k = 0; k < USPACE_PAGES; k++) {
+            uint64_t v = 0;
+            uint32_t cpu;
+            int err = uspace_access(USPACE_VA + k * PAGE_SIZE, &v, true, &cpu);
+            if (err != 0 || v != uspace_value(round, k))
+                __atomic_add_fetch(&us.bad_live, 1, __ATOMIC_RELAXED);
+            if (last_cpu != UINT32_MAX && cpu != last_cpu)
+                __atomic_add_fetch(&us.moves, 1, __ATOMIC_RELAXED);
+            last_cpu = cpu;
+        }
+        __atomic_add_fetch(&us.cached, 1, __ATOMIC_ACQ_REL);
+        /* Half the readers, in even rounds: sleep through the change with
+         * the space loaded - the CPU idles lazily, with the translations
+         * in its TLB, and must catch up on waking. */
+        if ((round & 1) == 0 && ((id & 1) == 1 || uspace_quiet_round(round))) {
+            thread_sleep_ms(3);
+            __atomic_add_fetch(&us.lazy_sleeps, 1, __ATOMIC_RELAXED);
+        }
+        if (!uspace_wait64(&us.changed, round))
+            break;
+        uint32_t kind = __atomic_load_n(&us.kind, __ATOMIC_ACQUIRE);
+        for (uint32_t k = 0; k < USPACE_PAGES; k++) {
+            uint64_t v = 0;
+            uint32_t cpu;
+            bool stale;
+            int err = uspace_access(USPACE_VA + k * PAGE_SIZE, &v, false, &cpu);
+            switch (kind) {
+            case US_REPLACE:            /* the new frame's data, nothing else */
+                stale = err != 0 || v != ~uspace_value(round, k);
+                break;
+            case US_READ_ONLY: {        /* readable as it was; a write faults */
+                uint64_t w = v;
+                stale = err != 0 || v != uspace_value(round, k);
+                if (!stale) {
+                    uint64_t flags = irq_save();
+                    if (vmm_active_space() == us.space) {
+                        user_access_begin();
+                        stale = probe_write_u64((void *)(USPACE_VA + k * PAGE_SIZE), w) == 0;
+                        user_access_end();
+                    }
+                    irq_restore(flags);
+                }
+                break;
+            }
+            default:                    /* gone: every read faults */
+                stale = err == 0;
+                break;
+            }
+            if (stale)
+                __atomic_add_fetch(&us.stale, 1, __ATOMIC_RELAXED);
+        }
+        __atomic_add_fetch(&us.checked, 1, __ATOMIC_ACQ_REL);
+    }
+    return 0;
+}
+
+/* Map, check and unmap one page of the next 2 MiB stretch over and over:
+ * its page table is made and freed each time, with shootdowns for the
+ * same space from this CPU while the changer sends its own. */
+static int uspace_churner(void *argument)
+{
+    (void)argument;
+    phys_addr_t frame = pmm_alloc_page();
+    if (frame == PHYS_NULL) {
+        __atomic_add_fetch(&us.churn_bad, 1, __ATOMIC_RELAXED);
+        return 0;
+    }
+    volatile uint64_t *direct = phys_to_virt(frame);
+    for (uint64_t n = 1; !__atomic_load_n(&us.stop, __ATOMIC_ACQUIRE); n++) {
+        if (__atomic_load_n(&us.quiet, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&us.churn_parked, 1, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&us.quiet, __ATOMIC_ACQUIRE) &&
+                   !__atomic_load_n(&us.stop, __ATOMIC_ACQUIRE))
+                thread_sleep_ms(1);
+            __atomic_store_n(&us.churn_parked, 0, __ATOMIC_RELEASE);
+        }
+        *direct = USPACE_MAGIC ^ n;
+        uint64_t v = 0;
+        uint32_t cpu;
+        bool bad = vmm_map_page(us.space, USPACE_CHURN_VA, frame,
+                                VMM_USER | VMM_WRITE | VMM_SHARED) != 0;
+        bad |= !bad && (uspace_access(USPACE_CHURN_VA, &v, true, &cpu) != 0 ||
+                        v != (USPACE_MAGIC ^ n));
+        bad |= vmm_unmap_if(us.space, USPACE_CHURN_VA, frame, NULL) != 0;
+        /* Gone for this CPU at once (its own invlpg) - and the frame now
+         * gets new data, which only a stale translation could read. */
+        *direct = USPACE_POISON;
+        bad |= uspace_access(USPACE_CHURN_VA, &v, false, &cpu) == 0;
+        if (bad)
+            __atomic_add_fetch(&us.churn_bad, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&us.churn_rounds, 1, __ATOMIC_RELAXED);
+        if ((n & 7) == 0)
+            thread_yield();
+    }
+    pmm_free_page(frame);
+    return 0;
+}
+
+/* Map the round's pages (and the anchor, which keeps the page table when
+ * only the round's pages go); 0 or an error. */
+static int uspace_map_round(uint64_t round)
+{
+    phys_addr_t *set = us.frames[round & 1];
+    for (uint32_t k = 0; k < USPACE_PAGES; k++) {
+        *(volatile uint64_t *)phys_to_virt(set[k]) = uspace_value(round, k);
+        int err = vmm_map_page(us.space, USPACE_VA + k * PAGE_SIZE, set[k],
+                               VMM_USER | VMM_WRITE | VMM_SHARED);
+        if (err != 0)
+            return err;
+    }
+    phys_addr_t pa;
+    unsigned flags;
+    if (!vmm_query(us.space, USPACE_VA + USPACE_PAGES * PAGE_SIZE, &pa, &flags))
+        return vmm_map_page(us.space, USPACE_VA + USPACE_PAGES * PAGE_SIZE, us.anchor,
+                            VMM_USER | VMM_SHARED);
+    return 0;
+}
+
+/* This round's change; 0 or an error. The old frames get POISON after. */
+static int uspace_change(uint64_t round, enum uspace_kind kind)
+{
+    phys_addr_t *set = us.frames[round & 1], *other = us.frames[(round + 1) & 1];
+    int err = 0;
+    switch (kind) {
+    case US_UNMAP:
+        for (uint32_t k = 0; k < USPACE_PAGES && err == 0; k++)
+            err = vmm_unmap_if(us.space, USPACE_VA + k * PAGE_SIZE, set[k], NULL);
+        break;
+    case US_REPLACE:
+        for (uint32_t k = 0; k < USPACE_PAGES && err == 0; k++) {
+            *(volatile uint64_t *)phys_to_virt(other[k]) = ~uspace_value(round, k);
+            err = vmm_replace_page(us.space, USPACE_VA + k * PAGE_SIZE, set[k], other[k],
+                                   VMM_USER | VMM_WRITE | VMM_SHARED, NULL);
+        }
+        break;
+    case US_READ_ONLY: {
+        int64_t n = vmm_protect_range(us.space, USPACE_VA, USPACE_PAGES, VMM_USER,
+                                      VMM_USER);
+        err = n == USPACE_PAGES ? 0 : (n < 0 ? (int)n : -EIO);
+        break;
+    }
+    case US_BATCHED: {
+        struct vmm_unmap_batch batch = { 0 };
+        for (uint32_t k = 0; k < USPACE_PAGES && err == 0; k++)
+            err = vmm_unmap_if_batched(us.space, USPACE_VA + k * PAGE_SIZE, set[k], NULL,
+                                       &batch);
+        vmm_unmap_batch_flush(&batch);
+        break;
+    }
+    case US_TABLES: {
+        int64_t n = vmm_unmap_range(us.space, USPACE_VA, USPACE_PAGES + 1, NULL, NULL);
+        err = n == USPACE_PAGES + 1 ? 0 : (n < 0 ? (int)n : -EIO);
+        break;
+    }
+    default:
+        err = -EINVAL;
+    }
+    if (err != 0)
+        return err;
+    /* The old frames' next owner writes (the read-only kind keeps its
+     * frames: their data must stay, and a stale write would change it). */
+    if (kind != US_READ_ONLY)
+        for (uint32_t k = 0; k < USPACE_PAGES; k++)
+            *(volatile uint64_t *)phys_to_virt(set[k]) = USPACE_POISON;
+    return 0;
+}
+
+/* Back to "nothing mapped" for the next round's map (the round's frames
+ * are wherever the change left them). */
+static int uspace_clear(uint64_t round, enum uspace_kind kind)
+{
+    if (kind == US_UNMAP || kind == US_BATCHED || kind == US_TABLES)
+        return 0;
+    phys_addr_t *now = kind == US_REPLACE ? us.frames[(round + 1) & 1] : us.frames[round & 1];
+    /* The read-only kind: its frames still hold the round's data (the
+     * readers' writes after the change write the same value, so this only
+     * catches a write of anything else; the refused write itself is what
+     * the readers check). */
+    for (uint32_t k = 0; k < USPACE_PAGES; k++) {
+        if (kind == US_READ_ONLY &&
+            *(volatile uint64_t *)phys_to_virt(now[k]) != uspace_value(round, k))
+            __atomic_add_fetch(&us.stale, 1, __ATOMIC_RELAXED);
+        int err = vmm_unmap_if(us.space, USPACE_VA + k * PAGE_SIZE, now[k], NULL);
+        if (err != 0)
+            return err;
+    }
+    return 0;
+}
+
+static void uspace_counts(uint64_t *lazy_notes, uint64_t *forced)
+{
+    struct tlb_cause_counts all[TLB_CAUSES];
+    uint64_t lazy_flushes;
+    tlb_stats_total(all, &lazy_flushes);
+    *lazy_notes = all[TLB_CAUSE_USER_UNMAP].deferred + all[TLB_CAUSE_USER_REPLACE].deferred +
+                  all[TLB_CAUSE_USER_PROTECT].deferred;
+    *forced = all[TLB_CAUSE_USER_UNMAP].forced;
+}
+
+KTEST(tlb_a_programs_space_changed_under_sleeping_and_moving_readers)
+{
+    uint32_t cpus = online_count();
+    uint32_t readers = cpus + 1 < USPACE_READERS ? cpus + 1 : USPACE_READERS;
+    memset(&us, 0, sizeof us);
+    us.space = vmm_space_create();
+    bool frames_ok = us.space != NULL;
+    for (int s = 0; s < 2; s++)
+        for (uint32_t k = 0; k < USPACE_PAGES; k++) {
+            us.frames[s][k] = pmm_alloc_page();
+            frames_ok &= us.frames[s][k] != PHYS_NULL;
+        }
+    us.anchor = pmm_alloc_page();
+    frames_ok &= us.anchor != PHYS_NULL;
+    uint64_t notes0, forced0;
+    uspace_counts(&notes0, &forced0);
+
+    struct thread *t[USPACE_READERS] = { NULL };
+    struct thread *churner = NULL;
+    bool started = frames_ok;
+    for (uint32_t i = 0; i < readers && started; i++) {
+        t[i] = thread_create("tlb uspace reader", uspace_reader, (void *)(uintptr_t)i);
+        started &= t[i] != NULL;
+    }
+    if (started) {
+        churner = thread_create("tlb uspace churner", uspace_churner, NULL);
+        started = churner != NULL;
+    }
+    /* No KCHECK until every thread is joined. */
+    int failed_step = 0, failed_err = 0;
+    uint64_t rounds_done = 0;
+    for (uint64_t round = 1; round <= USPACE_ROUNDS && started && failed_step == 0; round++) {
+        enum uspace_kind kind = (enum uspace_kind)(round % US_KINDS);
+        int err = uspace_map_round(round);
+        if (err != 0) {
+            failed_step = 1, failed_err = err;
+            break;
+        }
+        __atomic_store_n(&us.cached, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&us.checked, 0, __ATOMIC_RELAXED);
+        bool quiet = uspace_quiet_round(round);
+        if (quiet) {
+            __atomic_store_n(&us.quiet, true, __ATOMIC_RELEASE);
+            if (churner != NULL && !uspace_wait32(&us.churn_parked, 1)) {
+                failed_step = 6;
+                break;
+            }
+        }
+        __atomic_store_n(&us.kind, (uint32_t)kind, __ATOMIC_RELEASE);
+        __atomic_store_n(&us.round, round, __ATOMIC_RELEASE);
+        if (!uspace_wait32(&us.cached, readers)) {
+            failed_step = 2;
+            break;
+        }
+        if ((round & 1) == 0)
+            thread_sleep_ms(1);         /* the sleepers asleep by now */
+        err = uspace_change(round, kind);
+        if (err != 0) {
+            failed_step = 3, failed_err = err;
+            break;
+        }
+        if (quiet)
+            __atomic_store_n(&us.quiet, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&us.changed, round, __ATOMIC_RELEASE);
+        if (!uspace_wait32(&us.checked, readers)) {
+            failed_step = 4;
+            break;
+        }
+        err = uspace_clear(round, kind);
+        if (err != 0) {
+            failed_step = 5, failed_err = err;
+            break;
+        }
+        rounds_done = round;
+    }
+    __atomic_store_n(&us.stop, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&us.quiet, false, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < readers; i++)
+        if (t[i] != NULL)
+            thread_join(t[i]);
+    if (churner != NULL)
+        thread_join(churner);
+    uint64_t notes1, forced1;
+    uspace_counts(&notes1, &forced1);
+    /* Destroyed while CPUs (the readers' last ones, asleep or running
+     * other threads) still have it loaded: each is made to leave it. */
+    if (us.space != NULL)
+        vmm_space_destroy(us.space);    /* VMM_SHARED: the frames stay ours */
+    for (int s = 0; s < 2; s++)
+        for (uint32_t k = 0; k < USPACE_PAGES; k++)
+            if (us.frames[s][k] != PHYS_NULL)
+                pmm_free_page(us.frames[s][k]);
+    if (us.anchor != PHYS_NULL)
+        pmm_free_page(us.anchor);
+
+    kprintf("\n      %u readers on %u CPU(s), %lu rounds: %lu stale, %lu bad live reads; "
+            "%lu moves between CPUs, %lu loads of the space, %lu lazy sleeps; %lu notes to "
+            "sleeping CPUs, %lu forced (tables freed); churner %lu rounds, %lu bad\n      ",
+            readers, cpus, rounds_done, us.stale, us.bad_live, us.moves, us.loads,
+            us.lazy_sleeps, notes1 - notes0, forced1 - forced0, us.churn_rounds, us.churn_bad);
+    if (failed_step != 0)
+        kprintf("(stopped at step %d, error %d) ", failed_step, failed_err);
+    KCHECK(frames_ok);
+    KCHECK(started);
+    KCHECK_EQ(failed_step, 0);
+    KCHECK_EQ(rounds_done, USPACE_ROUNDS);
+    KCHECK_EQ(us.bad_live, 0);
+    KCHECK_EQ(us.stale, 0);             /* THE check */
+    KCHECK_EQ(us.churn_bad, 0);
+    KCHECK(us.churn_rounds > 0);
+    if (cpus > 1) {
+        KCHECK(us.moves > 0);           /* the readers really moved */
+        if (tlb_lazy_allowed)
+            KCHECK(notes1 > notes0);    /* sleeping holders got notes */
+        KCHECK(forced1 > forced0);      /* table frees reached them anyway */
+    }
 }

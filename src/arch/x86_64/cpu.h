@@ -56,11 +56,22 @@ static inline uint64_t irq_save(void)
     return flags;
 }
 
-/* Switch interrupts back on ONLY if they were on when irq_save() ran. */
+/*
+ * Put the interrupt flag back as irq_save() found it: on if it was on, OFF
+ * if it was off - even if something in between switched interrupts on
+ * (PLAN.md K1732, the outside review's ARCH-01: this used to only switch
+ * them on, so a section that enabled interrupts came back from an
+ * irq_restore of "off" with them on). Linux's arch_local_irq_restore()
+ * only enables, and its lock checker warns when interrupts are on at the
+ * restore; here the restore simply does what it promises. The "off" case
+ * costs one cli, which takes effect at once (unlike sti, no shadow).
+ */
 static inline void irq_restore(uint64_t flags)
 {
     if (flags & RFLAGS_IF)
         interrupts_enable();
+    else
+        interrupts_disable();
 }
 
 /*

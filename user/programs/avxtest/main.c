@@ -27,6 +27,13 @@
  *   badframe KIND  damage the FPU image of a signal frame: must be ended
  *   ud             execute one AVX instruction
  *
+ * And, started by the kernel tests on their own (storm.c):
+ *   storm THREADS MS [churn] [hold]
+ *                  registers, MXCSR and x87 control word per thread
+ *                  through moves, preemption, sleeps, signals anywhere and
+ *                  (churn) threads ending all the while; xmm0-15 on every
+ *                  processor, ymm0-15 with AVX2
+ *
  * main.c runs on any processor; avx.c (built with -mavx2) only once
  * CPUID and XCR0 say AVX2 may be used.
  */
@@ -188,6 +195,18 @@ int main(int argc, char **argv)
         return bad_frame(argv[2]);
     if (argc > 1 && strcmp(argv[1], "ud") == 0)
         return avx_execute_one();
+    if (argc > 3 && strcmp(argv[1], "storm") == 0) {
+        int64_t threads, ms;
+        if (!parse_int(argv[2], &threads) || !parse_int(argv[3], &ms))
+            return 100;
+        int problem = storm_check((int)threads, (int)ms, avx2, has_word(argc, argv, "churn"),
+                                  has_word(argc, argv, "hold"));
+        if (problem == 0)
+            printf("avxtest: storm ok\n");
+        else
+            printf("avxtest: storm FAILED (line %d)\n", problem);
+        return problem == 0 ? 0 : 1;
+    }
 
     int threads = (int)option(argc, argv, "threads", 4);
     int rounds = (int)option(argc, argv, "rounds", 200);
