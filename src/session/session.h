@@ -144,6 +144,8 @@ bool session_may_know_root_default(const struct cred *c, int64_t pid);
 uint32_t session_login_flags(const struct cred *caller, int64_t pid);
 /* Its two root flags from root's state, for one who may know or not. */
 uint32_t session_login_root_flags(bool may_know, bool is_default, bool must_change);
+/* LOGIN_FLAG_DISK_* from fs/storage.h's STORAGE_REFUSED_* bits (K1412). */
+uint32_t session_login_disk_flags(uint32_t refusals);
 
 /* The session's desktop process, or 0. */
 int64_t session_desktop_pid(void);

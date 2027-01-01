@@ -257,6 +257,9 @@ size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t si
  * text 100 %, layout "us", wired and online (10.0.2.15, 1000 Mb/s), Log
  * in with the keys, no ring, nothing open, at login_face_golden_time. */
 void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t height);
+/* The sign-in's line when the accounts are in memory, with the kernel's
+ * reason (LOGIN_FLAG_DISK_*, K1412); NULL when they are kept on a disk. */
+const char *login_memory_line(uint32_t flags);
 /* The face the first stage shows for `v` (its look and layout): main.c's
  * minute tick redraws only face.clock_area. */
 void login_welcome_face(const struct login_welcome *v, struct login_face_look *l,

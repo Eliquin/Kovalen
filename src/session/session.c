@@ -33,6 +33,7 @@
 #include "lib/string.h"
 #include "lib/sha256.h"
 #include "proc/accounts.h"
+#include "fs/storage.h"
 #include "proc/clipboard.h"
 #include "proc/uaccess.h"
 #include "mm/kheap.h"
@@ -204,8 +205,21 @@ uint32_t session_login_root_flags(bool may_know, bool is_default, bool must_chan
     return (is_default ? LOGIN_FLAG_DEFAULT_ROOT : 0) | (must_change ? LOGIN_FLAG_MUST_CHANGE : 0);
 }
 
+/* LOGIN_FLAG_DISK_*: why the accounts are in memory (K1412 L4), from the
+ * system disk rule's refusals this boot (fs/storage.c, WHY NOT). Nothing
+ * secret: which disks were refused is the login screen's to say. */
+uint32_t session_login_disk_flags(uint32_t refusals)
+{
+    return (refusals & STORAGE_REFUSED_TWINS ? LOGIN_FLAG_DISK_TWINS : 0) |
+           (refusals & STORAGE_REFUSED_SWAPPED ? LOGIN_FLAG_DISK_SWAPPED : 0) |
+           (refusals & STORAGE_REFUSED_UNKNOWN ? LOGIN_FLAG_DISK_UNKNOWN : 0) |
+           (refusals & STORAGE_REFUSED_ELSEWHERE ? LOGIN_FLAG_DISK_ELSEWHERE : 0) |
+           (refusals & STORAGE_REFUSED_OUTSIDE ? LOGIN_FLAG_DISK_OUTSIDE : 0);
+}
+
 uint32_t session_login_flags(const struct cred *caller, int64_t pid)
 {
+    bool in_memory = !accounts_persistent() && !vault_present();
     /* Root still on its built-in password: the store marks root both
      * DEFAULT_PASSWORD and MUST_CHANGE, so both flags tell it, and both
      * go only to who may know (K889 review: MUST_CHANGE alone told every
@@ -214,7 +228,8 @@ uint32_t session_login_flags(const struct cred *caller, int64_t pid)
     return session_login_root_flags(session_may_know_root_default(caller, pid),
                                     account_root_password_is_default(),
                                     account_must_change_password("root")) |
-           (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
+           (in_memory ? LOGIN_FLAG_IN_MEMORY |
+                            session_login_disk_flags(storage_system_disk_refusals()) : 0) |
            (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
            (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
 }

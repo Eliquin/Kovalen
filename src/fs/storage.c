@@ -182,6 +182,26 @@ static bool pin_matches(const struct block_device *dev, bool take)
     return ok;
 }
 
+/*
+ * WHY NOT (K1412 L4). Every refusal of the rule is remembered for the
+ * boot as a STORAGE_REFUSED_* bit, so that when the accounts end up in
+ * memory the login screen can say why (LOGIN_INFO's LOGIN_FLAG_DISK_*,
+ * session.c) instead of leaving it to the kernel log. Only the rule's
+ * callers ask (candidate volumes for /disk and the homes), and a bit
+ * matters only while no system disk was taken. Bits are only added.
+ */
+static uint32_t refusals;               /* STORAGE_REFUSED_*, atomically */
+
+static void refused(uint32_t bit)
+{
+    __atomic_fetch_or(&refusals, bit, __ATOMIC_RELAXED);
+}
+
+uint32_t storage_system_disk_refusals(void)
+{
+    return __atomic_load_n(&refusals, __ATOMIC_RELAXED);
+}
+
 static bool rule_allows(const struct block_device *dev, bool take, const char **why)
 {
     const char *unused;
@@ -195,6 +215,8 @@ static bool rule_allows(const struct block_device *dev, bool take, const char **
             by_origin = true;
             break;
         }
+        refused(block_boot_twins_seen() || disk->boot_end != 0 ? STORAGE_REFUSED_TWINS
+                                                                : STORAGE_REFUSED_ELSEWHERE);
         *why = block_boot_twins_seen()
                    ? "two disks carrying the id of the one Kovalen started from were seen in "
                      "this boot: remove the other Kovalen stick and restart"
@@ -209,17 +231,21 @@ static bool rule_allows(const struct block_device *dev, bool take, const char **
             by_origin = true;
             break;
         }
+        refused(STORAGE_REFUSED_OUTSIDE);
         *why = "Kovalen started from a CD or DVD, and then only a disk inside the computer "
                "may hold the system";
         return false;
     case BOOTDISK_FROM_NETWORK:
+        refused(STORAGE_REFUSED_UNKNOWN);
         *why = "Kovalen started from the network, so no disk is known to be its own";
         return false;
     default:
+        refused(STORAGE_REFUSED_UNKNOWN);
         *why = "the boot loader did not say which disk Kovalen started from";
         return false;
     }
     if (by_origin && !pin_matches(dev, take)) {
+        refused(STORAGE_REFUSED_SWAPPED);
         *why = "it is not the volume this boot took for the system disk (a stick put in for "
                "it, or one that can't be read)";
         return false;
@@ -239,6 +265,7 @@ bool storage_system_disk_take(const struct block_device *dev, const char **why)
 
 static struct system_pin saved_pin;
 static bool saved_twins;
+static uint32_t saved_refusals;
 
 void storage_test_identity(bool begin)
 {
@@ -254,8 +281,10 @@ void storage_test_identity(bool begin)
     if (begin) {
         saved_twins = block_boot_twins_seen();
         block_test_set_boot_twins_seen(false);
+        saved_refusals = __atomic_exchange_n(&refusals, 0, __ATOMIC_RELAXED);
     } else {
         block_test_set_boot_twins_seen(saved_twins);
+        __atomic_store_n(&refusals, saved_refusals, __ATOMIC_RELAXED);
     }
 }
 

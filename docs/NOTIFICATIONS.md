@@ -390,7 +390,19 @@ with "...", inside its pill).
   The KTEST `desktop_names_a_notify_that_ends_at_once_and_keeps_its_switch`
   runs it (a live progress island, named and counted, ended by its pop-up
   time; a bad `--progress` refused).
-- `fetch` keeps printing its own progress; a download island is K1322.
+- **`fetch`** (K1322, 1 January 2027; user/musl/programs/fetch_island.c):
+  the person's own download, once it has run a second, is a live progress
+  island - the one Transfers uses: "Downloading NAME", the ring (or a
+  turning one with no known size), "2.0 MB of 10.0 MB · 1.0 MB/s", the
+  time left and Stop. Stop ends the download as a failure would (the
+  `.part` file deleted, an existing file kept; exit code 7); X only hides
+  it; it goes when the download ends. An agent's fetch shows none (the
+  kernel's AGENT_SELF says whether the caller is one): the person follows
+  an agent through its records and the agents page, not through pop-ups
+  it makes by downloading. `-q` shows none either, nor does a run without
+  a desktop. Its words, the rules of who and when, and that every island
+  passes `wm_island_check` (random names and sizes included) are the host
+  check `make fetch-island-host-test`.
 - The Lua and C# bindings have no WM_NOTIFY today and no live islands
   either (K1323).
 

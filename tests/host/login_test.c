@@ -678,6 +678,28 @@ static void test_curtain(void)
     CHECK(strstr(tree, "  text name=\"Thursday\" at=") != NULL);
     CHECK(strstr(tree, "  text name=\"15:42\" at=") != NULL);
     CHECK(strstr(tree, "  text name=\"Press Ctrl+Alt+Del to unlock\" at=0,1000,1920,28\n") != NULL);
+    /* K1375 (decided, 1 January 2027): the locked screen shows no media
+     * controls and no track title - a locked screen doesn't show what the
+     * person is doing. The curtain is only what it reads out: every
+     * element after the header line is its group, a text, or the month's
+     * calendar and today - nothing can be pressed, and the lines are exactly the header's count. (The
+     * secure screen runs as nobody on its own display; what it knows of
+     * the person is struct login_lock_look, asserted in face.c.) */
+    {
+        int lines = 0, others = 0;
+        for (const char *p = strchr(tree, '\n'); p != NULL && p[1] != '\0'; p = strchr(p + 1, '\n')) {
+            const char *q = p + 1;
+            while (*q == ' ')
+                q++;
+            lines++;
+            if (strncmp(q, "group ", 6) != 0 && strncmp(q, "text ", 5) != 0 &&
+                strncmp(q, "calendar ", 9) != 0 && strncmp(q, "day ", 4) != 0)
+                others++;
+        }
+        CHECK(lines == 7 && others == 0);
+        CHECK(strstr(tree, "Play") == NULL && strstr(tree, "Pause") == NULL &&
+              strstr(tree, "Next") == NULL && strstr(tree, "button") == NULL);
+    }
     v.look.high_contrast = true;
     login_curtain_meaning(&v, &f, tree, sizeof tree);
     CHECK(strstr(tree, " contrast=high\n") != NULL);
@@ -1426,6 +1448,44 @@ static void test_new_password_rule(void)
     CHECK(strlen(LOGIN_PASSWORD_RULE_SHORT) < 64);          /* fits the secure message */
 }
 
+/* THE IN-MEMORY LINE (K1412 L4): the sign-in says why the accounts are
+ * in memory, the strongest reason first, and each line fits at 800 x 600
+ * (half the width): two lines at 100 % text, four at 150 %. */
+static void test_memory_line(void)
+{
+    CHECK(login_memory_line(0) == NULL);
+    CHECK(login_memory_line(LOGIN_FLAG_DISK_TWINS) == NULL);      /* not in memory */
+    const char *plain = login_memory_line(LOGIN_FLAG_IN_MEMORY);
+    CHECK(plain != NULL && strstr(plain, "No FAT32 disk") != NULL);
+    static const struct { uint32_t flags; const char *says; } cases[] = {
+        { LOGIN_FLAG_DISK_TWINS, "Remove the other stick" },
+        { LOGIN_FLAG_DISK_SWAPPED, "not the system disk this boot" },
+        { LOGIN_FLAG_DISK_UNKNOWN, "can't tell which disk" },
+        { LOGIN_FLAG_DISK_OUTSIDE, "CD or DVD" },
+        { LOGIN_FLAG_DISK_ELSEWHERE, "not on the disk Kovalen started from" },
+        /* The order: twins over the rest, a swap over the unknown... */
+        { LOGIN_FLAG_DISK_TWINS | LOGIN_FLAG_DISK_ELSEWHERE | LOGIN_FLAG_DISK_UNKNOWN,
+          "Remove the other stick" },
+        { LOGIN_FLAG_DISK_SWAPPED | LOGIN_FLAG_DISK_UNKNOWN, "not the system disk this boot" },
+        { LOGIN_FLAG_DISK_UNKNOWN | LOGIN_FLAG_DISK_OUTSIDE, "can't tell which disk" },
+        { LOGIN_FLAG_DISK_OUTSIDE | LOGIN_FLAG_DISK_ELSEWHERE, "CD or DVD" },
+    };
+    struct login_fonts f, big;
+    login_fonts_get(&f, 100);
+    login_fonts_get(&big, 150);
+    CHECK(f.small != NULL && big.small != NULL);
+    for (size_t i = 0; i <= sizeof cases / sizeof cases[0]; i++) {
+        const char *line = i == sizeof cases / sizeof cases[0]
+                               ? plain : login_memory_line(LOGIN_FLAG_IN_MEMORY | cases[i].flags);
+        if (i < sizeof cases / sizeof cases[0])
+            CHECK(line != NULL && strstr(line, cases[i].says) != NULL);
+        if (line == NULL || f.small == NULL || big.small == NULL)
+            continue;
+        CHECK(gfx_text_wrapped_height(f.small, line, 400) <= 2 * f.small->line_height);
+        CHECK(gfx_text_wrapped_height(big.small, line, 400) <= 4 * big.small->line_height);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "--out") == 0))) {
@@ -1438,6 +1498,7 @@ int main(int argc, char **argv)
     test_first_stage();
     test_face();
     test_curtain();
+    test_memory_line();
     test_secure_screen();
     test_new_password_rule();
     test_blur();

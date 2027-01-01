@@ -263,6 +263,24 @@ static int32_t lines_height(const struct login_welcome *v, const struct login_fo
     return h;
 }
 
+/* A menu row's height: MENU_ROW, or less when the menu would not fit
+ * above its item (seven keyboard layouts at 640 x 480 with 150 % text,
+ * K1449) - never below the words' line and a little room. */
+static int32_t menu_row(const struct login_welcome *v, const struct login_fonts *f)
+{
+    int32_t row = px(v, MENU_ROW);
+    int rows = login_menu_rows(v), item = menu_item(v);
+    if (rows <= 0 || item < 0)
+        return row;
+    struct gfx_rect anchor = login_item_rect(v, item);
+    int32_t room = anchor.y - px(v, MENU_GAP) - 2 * px(v, MENU_PAD) - px(v, MENU_HEAD) -
+                   lines_height(v, f);
+    int32_t fit = room / rows, least = f->body->line_height + 4;
+    if (fit < row)
+        row = fit > least ? fit : least;
+    return row;
+}
+
 struct gfx_rect login_menu_rect(const struct login_welcome *v)
 {
     int item = menu_item(v);
@@ -272,7 +290,7 @@ struct gfx_rect login_menu_rect(const struct login_welcome *v)
     fonts(v, &f);
     struct gfx_rect anchor = login_item_rect(v, item);
     int32_t w = menu_width(v);
-    int32_t h = 2 * px(v, MENU_PAD) + px(v, MENU_HEAD) + login_menu_rows(v) * px(v, MENU_ROW) +
+    int32_t h = 2 * px(v, MENU_PAD) + px(v, MENU_HEAD) + login_menu_rows(v) * menu_row(v, &f) +
                 lines_height(v, &f);
     int32_t x = anchor.x + anchor.w - w, y = anchor.y - px(v, MENU_GAP) - h;
     if (x < px(v, MARGIN))
@@ -287,9 +305,10 @@ struct gfx_rect login_menu_row_rect(const struct login_welcome *v, int row)
     if (row < 0 || row >= login_menu_rows(v))
         return gfx_rect_make(0, 0, 0, 0);
     struct gfx_rect m = login_menu_rect(v);
-    int32_t pad = px(v, MENU_PAD);
-    return gfx_rect_make(m.x + pad, m.y + pad + px(v, MENU_HEAD) + row * px(v, MENU_ROW),
-                         m.w - 2 * pad, px(v, MENU_ROW));
+    struct login_fonts f;
+    fonts(v, &f);
+    int32_t pad = px(v, MENU_PAD), h = menu_row(v, &f);
+    return gfx_rect_make(m.x + pad, m.y + pad + px(v, MENU_HEAD) + row * h, m.w - 2 * pad, h);
 }
 
 int login_menu_row_at(const struct login_welcome *v, int32_t x, int32_t y)
@@ -431,7 +450,7 @@ static void draw_menu(struct gfx_surface *s, const struct login_welcome *v,
                                                    r.w - px(v, TEXT_X) - 4, r.h),
                          text, GFX_ALIGN_LEFT, ink);
     }
-    int32_t y = m.y + pad + px(v, MENU_HEAD) + login_menu_rows(v) * px(v, MENU_ROW);
+    int32_t y = m.y + pad + px(v, MENU_HEAD) + login_menu_rows(v) * menu_row(v, f);
     int32_t x = m.x + pad + 6, w = m.w - 2 * pad - 12;
     if (v->menu == LOGIN_MENU_NETWORK) {
         char state[LOGIN_WORDS_MAX], detail[LOGIN_WORDS_MAX];
@@ -654,4 +673,32 @@ void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t h
     v->net.speed_mbps = 1000;
     v->time_known = true;
     login_face_golden_time(&v->time);
+}
+
+/* THE IN-MEMORY LINE (K1412 L4): the sign-in's bottom-left line when the
+ * accounts are kept in memory, with the kernel's reason (LOGIN_INFO's
+ * LOGIN_FLAG_DISK_*, from the system disk rule's refusals this boot) -
+ * before, the refusals were only in the kernel log, and a person whose
+ * accounts vanished at shutdown was never told why. The strongest reason
+ * first: a twin or a swapped stick is something to act on. */
+const char *login_memory_line(uint32_t flags)
+{
+    if (!(flags & LOGIN_FLAG_IN_MEMORY))
+        return NULL;
+    if (flags & LOGIN_FLAG_DISK_TWINS)
+        return "Accounts are in memory only: two disks look like the one Kovalen started "
+               "from. Remove the other stick and restart.";
+    if (flags & LOGIN_FLAG_DISK_SWAPPED)
+        return "Accounts are in memory only: this is not the system disk this boot "
+               "started with. Put that one back, or restart.";
+    if (flags & LOGIN_FLAG_DISK_UNKNOWN)
+        return "Accounts are in memory only: Kovalen can't tell which disk it started "
+               "from, so none holds them.";
+    if (flags & LOGIN_FLAG_DISK_OUTSIDE)
+        return "Accounts are in memory only: after a CD or DVD start, only a disk inside "
+               "the computer may hold them.";
+    if (flags & LOGIN_FLAG_DISK_ELSEWHERE)
+        return "Accounts are in memory only: the FAT32 volumes here are not on the disk "
+               "Kovalen started from.";
+    return "No FAT32 disk: accounts and files are kept in memory until shutdown.";
 }

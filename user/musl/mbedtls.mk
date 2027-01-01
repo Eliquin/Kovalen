@@ -90,11 +90,14 @@ kv-tls: $(KV_TLS_LIB)
 # A program that uses TLS: the bridge (sockets, DNS) and libkvtls.a.
 KV_TLS_LIBS := $(abspath $(KV_TLS_LIB)) $(KOVALEN_MUSL_LIBS)
 
-$(MUSL_DIR)/bin/fetch: user/musl/programs/fetch.c user/include/kv_tls.h $(KV_TLS_LIB) \
+# fetch_island.c: its download island's words and decisions (K1322).
+$(MUSL_DIR)/bin/fetch: user/musl/programs/fetch.c user/musl/programs/fetch_island.c \
+                       user/musl/programs/fetch_island.h user/include/kv_tls.h $(KV_TLS_LIB) \
                        $(KOVALEN_MUSL_LIB) $(MUSL_LIBC) $(MUSL_SPECS) $(MUSL_CC)
 	@echo "  MUSLCC $@ (with TLS)"
 	@mkdir -p $(dir $@)
-	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -o $@ $< $(KV_TLS_LIBS)
+	@$(MUSL_CC) -O2 -g -Wall -Wextra -Werror $(KOVALEN_MUSL_CFLAGS) -o $@ $< \
+	    user/musl/programs/fetch_island.c $(KV_TLS_LIBS)
 
 $(MUSL_DIR)/bin/tlstest: user/musl/tests/tlstest.c user/include/kv_tls.h \
                          user/musl/tls/kv_tls_internal.h $(KV_TLS_LIB) \

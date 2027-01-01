@@ -2,7 +2,7 @@
  * fetch - download a file over HTTP or HTTPS (also the shell's `wget`).
  *
  *   fetch URL [FILE]           e.g. fetch https://example.org/notes.txt
- *   options:  -q               no progress line
+ *   options:  -q               no progress line (and no island)
  *             -v               also say how the connection is secured
  *             -O FILE          the same as giving FILE ("-": the screen)
  *             --sha256 HEX     check the download's SHA-256; exit 5 if it differs
@@ -27,6 +27,17 @@
  * lines and sizes are bounded, numbers parsed strictly, and a transfer
  * that stops early is reported, not saved as if complete.
  *
+ * THE ISLAND (K1322). The person's own download, once it has run a second,
+ * also shows as a live progress island on the desktop - the one Transfers
+ * uses (fetch_island.c has the words): "Downloading NAME", the ring, how
+ * much of how much at what rate, the time left, and Stop. Stop ends the
+ * download as a failure would (FILE.part deleted, an existing FILE as it
+ * was; exit code 7). X only hides it. No island for an agent's fetch (the
+ * kernel says whether the caller is one: AGENT_SELF), with -q, or without
+ * a desktop. While it shows, a read waits at most FETCH_ISLAND_SLICE_MS
+ * before fetch looks for Stop again; the 30 s idle limit still counts
+ * from the last byte. It goes when the download ends.
+ *
  * A musl program since G7c (it links Mbed TLS through libkvtls.a;
  * user/musl/mbedtls.mk); the network itself is Kovalen's sockets, the
  * same as before.
@@ -34,13 +45,17 @@
  * Exit code: 0 saved, 1 network error, 2 wrong command line, 3 the server
  * said no (status 400 or more), 4 the file couldn't be written, 5 wrong
  * SHA-256, 6 the secure connection was refused (the certificate, the
- * clock, the random generator: the message names which).
+ * clock, the random generator: the message names which), 7 the person
+ * pressed Stop on its island.
  */
 #include "kovalen.h"
 #include "sockets.h"
 #include "dns.h"
 #include "kv_tls.h"
 #include "lib/sha256.h"
+#include "security.h"
+#include "wm/wm.h"
+#include "fetch_island.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,9 +106,12 @@ static const char *error_text(int error)
     return kv_tls_error_text(error);
 }
 
+struct transfer;
+
 /* A buffered reader over the connection. */
 struct reader {
     struct conn *c;
+    struct transfer *t;             /* the body's (its island), else NULL */
     uint8_t data[BUFFER_SIZE];
     size_t start, end;
     bool closed;
@@ -102,6 +120,7 @@ struct reader {
 
 struct options {
     bool quiet;
+    bool island;                    /* may show one (fetch_island_allowed) */
     bool verbose;
     const char *output;
     char name[FILE_PATH_MAX];       /* where it is saved: FILE, or from the typed URL */
@@ -125,7 +144,15 @@ struct transfer {
     struct sha256 sha;
     int file;                       /* -1: the screen */
     bool quiet;
+    /* The island (K1322). */
+    bool island_ok;                 /* may still show one               */
+    bool island_up;                 /* set, not closed or ended         */
+    bool stopped;                   /* the person pressed Stop          */
+    uint64_t island_sent_ms;
+    const char *name;
 };
+
+static void island_tick(struct transfer *t);
 
 /* ---------------------------------------------------------------- URLs -- */
 
@@ -207,7 +234,24 @@ static bool fill(struct reader *r)
         r->end -= r->start;
         r->start = 0;
     }
-    long n = conn_recv(r->c, r->data + r->end, sizeof r->data - r->end);
+    long n;
+    uint64_t waited_from = uptime_ms();
+    for (;;) {
+        n = conn_recv(r->c, r->data + r->end, sizeof r->data - r->end);
+        bool timeout = n == -EAGAIN || n == KV_TLS_E_TIMEOUT;
+        if (!timeout || r->t == NULL)
+            break;
+        /* A slice with no byte (the island's short wait): look for Stop,
+         * keep the island's rate and time honest, and go on until the
+         * idle limit since the last byte. */
+        island_tick(r->t);
+        if (r->t->stopped) {
+            r->error = -ECANCELED;
+            return false;
+        }
+        if (uptime_ms() - waited_from >= IDLE_TIMEOUT_MS)
+            break;
+    }
     if (n == 0) {
         r->closed = true;               /* over TLS: its close message came */
         return false;
@@ -327,9 +371,56 @@ static bool read_response(struct reader *r, struct response *out)
 
 /* ---------------------------------------------------------- the body -- */
 
+/* The island (K1322): what the person did with it, then - when due - its
+ * progress. Any failure of the desktop connection ends the island for
+ * this run, never the download. */
+static void island_tick(struct transfer *t)
+{
+    if (!t->island_ok)
+        return;
+    struct wm_event e;
+    int got = 0;
+    while (t->island_up && (got = wm_wait_event(&e, 0)) == 1) {
+        if (e.type != WM_EVENT_ISLAND || e.island.id != FETCH_ISLAND_ID)
+            continue;
+        if (fetch_island_stop_pressed(&e.island)) {
+            t->stopped = true;
+        } else if (e.island.what == WM_ISLAND_EV_CLOSED || e.island.what == WM_ISLAND_EV_ENDED ||
+                   e.island.what == WM_ISLAND_EV_REFUSED) {
+            t->island_up = false;       /* the person's or the desktop's no: */
+            t->island_ok = false;       /* not shown again this run          */
+        }                               /* HIDDEN: still ours, kept up to date */
+    }
+    if (t->island_up && got < 0) {
+        t->island_up = t->island_ok = false;
+        return;
+    }
+    uint64_t now = uptime_ms();
+    if (t->stopped || !t->island_ok || !fetch_island_due(t->started_ms, t->island_sent_ms, now))
+        return;
+    struct fetch_island f;
+    fetch_island_make(&f, t->name, t->bytes, t->expected, now - t->started_ms);
+    if (wm_island_set(FETCH_ISLAND_ID, &f.island) < 0) {
+        t->island_up = t->island_ok = false;    /* no desktop, or it went */
+        return;
+    }
+    t->island_up = true;
+    t->island_sent_ms = now;
+}
+
+/* The download is over: its island goes. */
+static void island_end(struct transfer *t)
+{
+    if (t->island_up)
+        (void)wm_island_clear(FETCH_ISLAND_ID);
+    t->island_up = t->island_ok = false;
+}
+
 static void report(struct transfer *t, bool last)
 {
     uint64_t now = uptime_ms();
+    if (!last)
+        island_tick(t);
     if (t->quiet || (!last && now - t->last_report_ms < 500))
         return;
     t->last_report_ms = now;
@@ -356,7 +447,7 @@ static int deliver(struct transfer *t, const uint8_t *data, size_t size)
         return -EIO;
     }
     report(t, false);
-    return 0;
+    return t->stopped ? -ECANCELED : 0;
 }
 
 /* Exactly `size` bytes of body (size UINT64_MAX: until the server closes). */
@@ -619,7 +710,8 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
     }
     char part[FILE_PATH_MAX];
     struct transfer t = { .started_ms = uptime_ms(), .quiet = o->quiet,
-                          .expected = resp.has_length ? resp.length : 0 };
+                          .expected = resp.has_length ? resp.length : 0,
+                          .island_ok = o->island, .name = o->name };
     sha256_init(&t.sha);
     int opened = open_output(o, part, sizeof part, &t.file);
     if (opened < 0) {
@@ -627,7 +719,18 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
         code = 4;
         goto out;
     }
+    if (t.island_ok) {
+        /* Short waits, so Stop is seen within a slice (fill counts the
+         * idle limit itself). */
+        if (c.tls != NULL)
+            kv_tls_set_timeout(c.tls, FETCH_ISLAND_SLICE_MS);
+        else
+            socket_setopt(c.s, SOCKET_OPT_RECV_TIMEOUT, FETCH_ISLAND_SLICE_MS);
+        r->t = &t;
+    }
     int err = get_body(r, &resp, &t);
+    r->t = NULL;
+    island_end(&t);
     report(&t, true);
     if (t.file < 0) {
         fflush(stdout);
@@ -637,6 +740,17 @@ static int fetch_once(struct url *u, const struct options *o, bool *redirect)
         handle_close(t.file);
         if (err == 0 && synced < 0)
             err = -EIO;
+    }
+    if (err == -ECANCELED && t.stopped) {
+        if (t.file >= 0) {
+            file_delete(part);
+            printf("fetch: stopped from its island after %lu bytes; nothing was saved, "
+                   "'%s' is as it was\n", (unsigned long)t.bytes, o->name);
+        } else {
+            printf("fetch: stopped from its island after %lu bytes\n", (unsigned long)t.bytes);
+        }
+        code = 7;
+        goto out;
     }
     if (err < 0) {
         printf("fetch: the transfer failed after %lu bytes: %s\n", (unsigned long)t.bytes,
@@ -706,6 +820,9 @@ int main(int argc, char **argv)
         else
             argc = 0;
     }
+    /* The island: the person's own fetch only (K1322). */
+    struct agent_info me;
+    o.island = fetch_island_allowed(o.quiet, agent_self(&me) == 0);
     struct url u;
     if (address == NULL || argc == 0) {
         printf("usage: fetch [-q] [-v] [--sha256 HEX] URL [FILE]   e.g. fetch https://example.org/a.txt\n"

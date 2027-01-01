@@ -33,9 +33,21 @@ you run it to add a size or a font:
         file (replacing that style and size if there), the others kept
         byte for byte: for adding a font without drawing the others again
         with this machine's FreeType (which would change their pictures)
+    python3 tools/make_font.py extend PACK.kfp FONTS_DIR
+        every font of the standard list in an existing font file given the
+        characters of its style's list it lacks, drawn now; the glyphs it
+        has are kept byte for byte (no picture drawn with them changes).
+        How Latin Extended-A came in (K1449: Polish, Romanian and the rest
+        of Central Europe), with Inter 4.1 (fetch_inter.sh) and JetBrains
+        Mono 2.304 (fetch_jetbrains_mono.sh), both SHA-256 checked
     python3 tools/make_font.py c FONT_FILE NAME SIZE OUT.c [--mono]
         one font as C source, e.g.
         python3 tools/make_font.py c Inter-Regular.otf sans 13 user/gfx/fonts/sans_13.c
+    python3 tools/make_font.py cpack PACK.kfp NAME SIZE OUT.c
+        one font of a font file as C source, byte for byte as the file has
+        it: the built-in fonts must stay the file's Sans 13 and Mono 14
+        (tests/host/font_test.c checks), e.g. after `extend`:
+        python3 tools/make_font.py cpack res/fonts/fonts.kfp sans 13 user/gfx/fonts/sans_13.c
     python3 tools/make_font.py dump FILE.kfp
         what a font file holds
 
@@ -69,8 +81,13 @@ import sys
 
 # Latin-1 (all of Western Europe), typography and the symbols a desktop
 # needs (arrows, check mark, close cross, triangles for menus/scrollbars).
+# K1449 (1 January 2027): all of Latin Extended-A (Polish ą ć ę ł ń ś ź ż,
+# Czech, Slovak, Hungarian, Croatian, Baltic, Turkish, Maltese...) and
+# Romanian's comma-below ș ț Ș Ț (its ă â î are in Latin-1 and
+# Extended-A), so the keyboard layouts' letters draw as letters, not '?'.
 UI_CODEPOINTS = (
-    list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) +
+    list(range(0x20, 0x7F)) + list(range(0xA0, 0x100)) + list(range(0x100, 0x180)) +
+    [0x0218, 0x0219, 0x021A, 0x021B] +
     [0x0152, 0x0153, 0x0160, 0x0161, 0x0178, 0x017D, 0x017E,   # Œ œ Š š Ÿ Ž ž
      0x2013, 0x2014, 0x2018, 0x2019, 0x201A, 0x201C, 0x201D, 0x201E,
      0x2020, 0x2021, 0x2022, 0x2026, 0x2030, 0x2039, 0x203A, 0x20AC, 0x2122,
@@ -308,6 +325,25 @@ def write_c(f, symbol, out):
                  f"}};\n")
 
 
+def extended(old, new):
+    """Font `old` with `new`'s glyphs added (codepoints it lacks): its own
+    glyphs and their bitmaps byte for byte, the new bitmaps after them, the
+    table in codepoint order again (the reader searches it)."""
+    have = {g[0] for g in old["glyphs"]}
+    base = len(old["bitmaps"])
+    glyphs = list(old["glyphs"]) + [(cp, adv, left, top, w, h, off + base)
+                                    for cp, adv, left, top, w, h, off in new["glyphs"]
+                                    if cp not in have]
+    glyphs.sort(key=lambda g: g[0])
+    index = {g[0]: i for i, g in enumerate(glyphs)}
+    f = dict(old)
+    f["glyphs"] = glyphs
+    f["bitmaps"] = old["bitmaps"] + new["bitmaps"]
+    f["latin1"] = [index.get(cp, NONE) for cp in range(256)]
+    f["fallback"] = index.get(ord("?"), 0)
+    return f
+
+
 def describe(f):
     return (f"{f['family']} {f['size']}: {len(f['glyphs'])} glyphs, {len(f['bitmaps'])} bytes "
             f"of bitmaps, ascent {f['ascent']}, descent {f['descent']}")
@@ -352,6 +388,35 @@ def main():
         fonts.sort(key=lambda f: (f["style"], f["size"]))
         print(describe(new))
         print(f"{out}: {len(fonts)} fonts, {write_pack(fonts, out)} bytes")
+    elif command == "extend" and len(args) == 2:
+        out, folder = args
+        fonts = read_pack(out)
+        for i, f in enumerate(fonts):
+            source = next((src for n, src, sizes in FONTS
+                           if n == f["name"] and f["size"] in sizes), None)
+            if source is None:
+                continue                                # not of the standard list
+            mono = f["name"] == "mono"
+            have = {g[0] for g in f["glyphs"]}
+            wanted = sorted(set(UI_CODEPOINTS + (MONO_EXTRA if mono else [])) - have)
+            if not wanted:
+                continue
+            new = draw_font(os.path.join(folder, source), f["name"], f["size"], mono, wanted,
+                            f["family"])
+            if (new["ascent"], new["descent"]) != (f["ascent"], f["descent"]):
+                sys.exit(f"{f['family']} {f['size']}: the source's metrics differ from the "
+                         "file's; draw it whole instead (pack or add)")
+            fonts[i] = extended(f, new)
+            print(f"{describe(fonts[i])} (+{len(fonts[i]['glyphs']) - len(f['glyphs'])})")
+        print(f"{out}: {len(fonts)} fonts, {write_pack(fonts, out)} bytes")
+    elif command == "cpack" and len(args) == 4:
+        pack, name, size, out = args[0], args[1], int(args[2]), args[3]
+        f = next((f for f in read_pack(pack) if f["name"] == name and f["size"] == size), None)
+        if f is None:
+            sys.exit(f"{pack} has no {name} {size}")
+        f["source"] = next((src for n, src, _sizes in FONTS if n == name), "?")
+        write_c(f, f"gfx_font_{name}_{size}", out)
+        print(f"{out}: {describe(f)}")
     elif command == "dump" and len(args) == 1:
         for f in read_pack(args[0]):
             print(describe(f))
