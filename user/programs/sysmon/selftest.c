@@ -317,8 +317,37 @@ static void test_registers(void)
           "flag states");
 }
 
+/* HWINFO_POWER read as hostile (audit 17, S3): counts cut, strings
+ * ended, a layout from the future refused. */
+static void test_power_answer(void)
+{
+    static struct hwinfo_power pw;
+    char why[96];
+    memset(&pw, 'x', sizeof pw);
+    pw.h.size = sizeof pw;
+    pw.h.version = HWINFO_POWER_NEWEST;
+    pw.battery_count = 99;
+    pw.cpu.cstate_count = 1000;
+    CHECK(power_answer_ok((long)sizeof pw, &pw, why, sizeof why), "a power answer: %s", why);
+    CHECK(pw.battery_count == HWINFO_BATTERIES_MAX, "battery count cut to %u",
+          pw.battery_count);
+    CHECK(pw.cpu.cstate_count == HWINFO_CSTATES_MAX, "idle state count cut");
+    CHECK(strlen(pw.batteries[0].model) == sizeof pw.batteries[0].model - 1 &&
+          strlen(pw.batteries[HWINFO_BATTERIES_MAX - 1].manufacturer) ==
+              sizeof pw.batteries[0].manufacturer - 1 &&
+          strlen(pw.batteries[0].path) == sizeof pw.batteries[0].path - 1,
+          "the battery strings are ended");
+    CHECK(strlen(pw.shutdown.waiting_for) == sizeof pw.shutdown.waiting_for - 1,
+          "the shutdown strings are ended");
+    pw.h.version = HWINFO_POWER_NEWEST + 1;
+    CHECK(!power_answer_ok((long)sizeof pw, &pw, why, sizeof why) && pw.battery_count == 0,
+          "a newer layout refused and cleared");
+    CHECK(!power_answer_ok(-EINVAL, &pw, why, sizeof why), "an error refused");
+}
+
 static void test_answers(void)
 {
+    test_power_answer();
     struct hwinfo_cpu *c = malloc(sizeof *c);
     if (c == NULL) {
         CHECK(false, "out of memory");
@@ -422,8 +451,62 @@ static void make_snapshot(struct snapshot *s)
     s->cpus = 4;
 }
 
+/* Read a small file back: its length, or -1. */
+static long read_back(const char *path, char *out, size_t size)
+{
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return -1;
+    long n = file_read(h, out, size - 1);
+    handle_close(h);
+    out[n > 0 ? n : 0] = '\0';
+    return n;
+}
+
+/* The report is saved whole or not at all, and a second save in the same
+ * second gets its own name (audit 17, R1). */
+static void test_report_save(void)
+{
+    const char *path = "/tmp/sysmon-report-test.txt";
+    char back[64], next[256];
+    file_delete(path);
+    CHECK(report_save(path, "first\n", 6) == 0, "a report saved");
+    file_save_fail_step = FILE_SAVE_FAIL_SYNC;      /* the disk fails mid-save */
+    int err = report_save(path, "second, longer\n", 15);
+    file_save_fail_step = 0;
+    CHECK(err < 0, "a failed save says so (%d)", err);
+    CHECK(read_back(path, back, sizeof back) == 6 && strcmp(back, "first\n") == 0,
+          "a failed save leaves the old report whole: \"%s\"", back);
+    strlcpy(next, path, sizeof next);
+    CHECK(report_unique_path(next, sizeof next) == 0 &&
+          strcmp(next, "/tmp/sysmon-report-test-2.txt") == 0, "the next name: %s", next);
+    file_delete(path);
+    strlcpy(next, path, sizeof next);
+    CHECK(report_unique_path(next, sizeof next) == 0 && strcmp(next, path) == 0,
+          "a free name is kept: %s", next);
+}
+
+/* `sysmon --json`'s words are a contract of stable lower-case keys, not
+ * the window's words (audit 17, J1). */
+static void test_json_words(void)
+{
+    CHECK(strcmp(verdict_key(VERDICT_HEALTHY), "healthy") == 0 &&
+          strcmp(verdict_key(VERDICT_ATTENTION), "attention") == 0 &&
+          strcmp(verdict_key(VERDICT_PROBLEM), "problem") == 0, "the verdict's keys");
+    CHECK(strcmp(severity_key(SEV_OK), "ok") == 0 && strcmp(severity_key(SEV_INFO), "info") == 0 &&
+          strcmp(severity_key(SEV_ATTENTION), "attention") == 0 &&
+          strcmp(severity_key(SEV_PROBLEM), "problem") == 0 &&
+          strcmp(severity_key(SEV_UNCHECKED), "unchecked") == 0, "the severities' keys");
+    CHECK(strcmp(status_key(STATUS_OK), "ok") == 0 &&
+          strcmp(status_key(STATUS_WARN), "near_limit") == 0 &&
+          strcmp(status_key(STATUS_BAD), "out_of_range") == 0 &&
+          strcmp(status_key(STATUS_NONE), "no_limit") == 0, "the statuses' keys");
+}
+
 static void test_report(void)
 {
+    test_json_words();
+    test_report_save();
     make_snapshot(&hand);
     struct diag_input in = { .snap = &hand, .irq_storm_line = 0xFF };
     diagnose(&in, &hand);
@@ -719,10 +802,80 @@ static void test_snapshots(void)
     CHECK(s != NULL && s->uptime_ms == SWAP_ROUNDS, "the newest is the last written");
     if (s != NULL)
         snapshot_release(s);
+
+    /* The window takes the newer before it gives back the older (take_new,
+     * audit 17, S1): the older's release must not free the newer for the
+     * writer, however often the sampler publishes after it. */
+    const struct snapshot *older = snapshot_acquire();
+    for (int i = 0; i < 2; i++)
+        snapshot_publish(snapshot_begin_write());
+    const struct snapshot *newer = snapshot_acquire();
+    CHECK(older != NULL && newer != NULL && older != newer, "two snapshots held in turn");
+    snapshot_release(older);
+    bool hit = false;
+    for (int i = 0; i < 4; i++) {
+        struct snapshot *w = snapshot_begin_write();
+        hit |= w == newer;
+        snapshot_publish(w);
+    }
+    CHECK(!hit, "the writer never took the snapshot on the screen");
+    snapshot_release(newer);
+    const struct inventory *old_inv = inventory_acquire();
+    for (int i = 0; i < 2; i++)
+        inventory_publish(inventory_begin_write());
+    const struct inventory *new_inv = inventory_acquire();
+    CHECK(new_inv != NULL && new_inv != old_inv, "two inventories held in turn");
+    inventory_release(old_inv);
+    hit = false;
+    for (int i = 0; i < 4; i++) {
+        struct inventory *w = inventory_begin_write();
+        hit |= w == new_inv;
+        inventory_publish(w);
+    }
+    CHECK(!hit, "the writer never took the inventory on the screen");
+    inventory_release(new_inv);
+}
+
+/* The sampler's sensor table (audit 17, S5): full of keys seen lately, a
+ * new key gets no slot; a key gone 10 minutes gives its slot up. */
+static void test_sensor_table(void)
+{
+    const uint64_t base = 1ull << 40;       /* later than any real sample */
+    char key[32];
+    uint32_t took = 0, refused = 0;
+    for (uint32_t i = 0; i < SENSORS_MAX + 20; i++) {
+        snprintf(key, sizeof key, "test.old.%u", i);
+        if (sampler_track_for_test(key, base))
+            took++;
+        else
+            refused++;
+    }
+    CHECK(took <= SENSORS_MAX && refused >= 20, "a full table: %u taken, %u refused",
+          took, refused);
+    /* Ten minutes on, half the old keys still seen: new keys get the
+     * slots of the ones gone, and only those. */
+    const uint64_t later = base + 10ull * 60 * 1000;
+    for (uint32_t i = 0; i < SENSORS_MAX / 2; i++) {
+        snprintf(key, sizeof key, "test.old.%u", i);
+        sampler_track_for_test(key, later - 1);
+    }
+    uint32_t renewed = 0;
+    for (uint32_t i = 0; i < 20; i++) {
+        snprintf(key, sizeof key, "test.new.%u", i);
+        renewed += sampler_track_for_test(key, later);
+    }
+    CHECK(renewed == 20, "keys gone 10 minutes give their slots up: %u of 20", renewed);
+    bool kept = true;
+    for (uint32_t i = 0; i < SENSORS_MAX / 2; i++) {
+        snprintf(key, sizeof key, "test.old.%u", i);
+        kept &= sampler_track_for_test(key, later);
+    }
+    CHECK(kept, "keys still seen keep their slots");
 }
 
 static void test_services(void)
 {
+    test_sensor_table();
     char text[160];
     /* Every state in words, and a number nobody knows. */
     EXPECT_TEXT(init_state_text(INIT_STATE_STOPPED), "stopped");
@@ -1673,6 +1826,16 @@ static void test_power_kit(void)
                   "estimate"), "a program's estimate");
     CHECK(row_has(rows, n, "The kernel", "0.80 W now \xC2\xB7 estimate"), "the kernel's share");
     CHECK(!row_has(rows, n, "Other accounts", "W"), "no other accounts: no row");
+    /* A program listed for the first time has no rate yet, and a list the
+     * kernel cut says so (audit 17, S4). */
+    hand.apps[0].measuring = true;
+    hand.apps_truncated = true;
+    n = power_app_rows(&hand, rows, 40);
+    CHECK(row_has(rows, n, "videoplayer", "measuring, 1575.000 J since it started"),
+          "a new program: measuring");
+    CHECK(row_has(rows, n, "More programs", "first 128 programs only"), "the cut list said");
+    hand.apps[0].measuring = false;
+    hand.apps_truncated = false;
 }
 
 /* ------------------------------------------------------------ window -- */
@@ -2006,6 +2169,23 @@ static void test_sensor_log(void)
           "it stops at its limit with whole rows: %lu bytes, %lu rows",
           (unsigned long)log.length, (unsigned long)log.rows);
     CHECK(sensorlog_add(&log, snap) == -EINVAL, "a stopped log takes no rows");
+    sensorlog_free(&log);
+
+    /* A name that starts with a tab or a carriage return is no formula
+     * either (audit 17, C1; OWASP's CSV injection list). */
+    static const char tz[1][LOG_KEY_MAX] = { "acpi.temp.0" };
+    strlcpy(snap->groups[1].name, "\tcmd", sizeof snap->groups[1].name);
+    memset(&log, 0, sizeof log);
+    r = sensorlog_start(&log, tz, 1, snap, "/tmp/sysmon-log-test.csv");
+    CHECK(r == 0 && log.length > 0 && strstr(log.text, ",'\tcmd: TZ00") != NULL,
+          "a leading tab is quoted away: %.*s", (int)log.length, r == 0 ? log.text : "");
+    sensorlog_free(&log);
+    strlcpy(snap->groups[1].name, "\rcmd", sizeof snap->groups[1].name);
+    memset(&log, 0, sizeof log);
+    r = sensorlog_start(&log, tz, 1, snap, "/tmp/sysmon-log-test.csv");
+    CHECK(r == 0 && log.length > 0 && strstr(log.text, ",\"' cmd: TZ00") != NULL,
+          "a leading carriage return is quoted away: %.*s", (int)log.length,
+          r == 0 ? log.text : "");
     sensorlog_free(&log);
     free(snap);
 

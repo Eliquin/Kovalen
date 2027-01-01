@@ -180,6 +180,17 @@ static void toolbar(kui_ui *ui, int32_t w)
                   .width = KUI_FIXED(counts ? 200 : 240), .height = KUI_FIXED(30),
                   .msg = MSG_SENSOR_FILTER, .max_length = SENSOR_FILTER_MAX - 1,
                   .name = "Filter the sensors", .placeholder = "Filter sensors (Ctrl+F)");
+        /* A full sensor table, said rather than hidden (audit 17, S5). */
+        if (snap->sensors_untracked > 0 || snap->sensors_dropped > 0) {
+            char text[64], tip[200];
+            snprintf(text, sizeof text, "%u not tracked",
+                     snap->sensors_untracked + snap->sensors_dropped);
+            snprintf(tip, sizeof tip, "%u sensors have no history, statistics or events "
+                     "and %u are not shown: more sensors than System Monitor keeps (%u)",
+                     snap->sensors_untracked, snap->sensors_dropped, (unsigned)SENSORS_MAX);
+            kui_text(ui, text, KUI_KEY("untracked"), .color = KUI_TOKEN(KUI_C_WARNING),
+                     .name = tip, .tooltip = tip);
+        }
         kui_box(ui, .width = KUI_GROW);
         /* The sensor log (K567): the chosen sensors to a CSV file. */
         char log_label[32], log_tip[160];

@@ -43,7 +43,10 @@ static void csv_put(char *out, size_t size, size_t *n, const char *field)
     for (const char *c = field; *c != '\0'; c++)
         if (*c == ',' || *c == '"' || *c == '\n' || *c == '\r')
             quote = true;
-    bool formula = field[0] == '=' || field[0] == '+' || field[0] == '-' || field[0] == '@';
+    /* What a spreadsheet may take as a formula (OWASP's list, with the
+     * tab and carriage return: audit 17, C1): a quote mark first. */
+    bool formula = field[0] == '=' || field[0] == '+' || field[0] == '-' || field[0] == '@' ||
+                   field[0] == '\t' || field[0] == '\r';
     char buffer[2 * 160 + 4];
     size_t k = 0;
     if (quote)

@@ -31,6 +31,26 @@ const char *severity_name(enum severity s)
     }
 }
 
+const char *verdict_key(enum verdict v)
+{
+    switch (v) {
+    case VERDICT_PROBLEM:   return "problem";
+    case VERDICT_ATTENTION: return "attention";
+    default:                return "healthy";
+    }
+}
+
+const char *severity_key(enum severity s)
+{
+    switch (s) {
+    case SEV_OK:        return "ok";
+    case SEV_INFO:      return "info";
+    case SEV_ATTENTION: return "attention";
+    case SEV_PROBLEM:   return "problem";
+    default:            return "unchecked";
+    }
+}
+
 static void add(struct snapshot *snap, enum severity sev, const char *area, const char *title,
                 const char *format, ...) PRINTF_FORMAT(5, 6);
 

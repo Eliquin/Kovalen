@@ -150,6 +150,36 @@ uint64_t parse_size(const char *text)
 
 /* ----------------------------------------------------------- the items -- */
 
+#define END(f) ((f)[sizeof (f) - 1] = '\0')
+
+void disk_clean_info(struct disk_info *d)
+{
+    END(d->name);
+    END(d->model);
+    END(d->read_only_reason);
+    END(d->note);
+    if (d->partition_count > DISK_PART_MAX)
+        d->partition_count = DISK_PART_MAX;
+    if (d->gap_count > DISK_GAP_MAX)
+        d->gap_count = DISK_GAP_MAX;
+}
+
+void disk_clean_layout(struct disk_layout *l)
+{
+    disk_clean_info(&l->info);
+    for (uint32_t i = 0; i < DISK_PART_MAX; i++) {
+        struct disk_part *p = &l->parts[i];
+        END(p->device);
+        END(p->type_name);
+        END(p->name);
+        END(p->label);
+        END(p->mount);
+        END(p->why_protected);
+    }
+}
+#undef END
+
+
 size_t layout_items(const struct disk_layout *l, bool for_map, struct item *out, size_t max)
 {
     size_t n = 0;

@@ -155,6 +155,20 @@ static void test_items(void)
     CHECK_EQ(layout_items(&layout, false, items, ITEM_MAX), 4);
     /* A short output array is never overrun. */
     CHECK_EQ(layout_items(&layout, false, items, 2), 2);
+    /* A hostile layout (audit 17, D2): counts past the arrays and strings
+     * with no end are cut where the app keeps them. */
+    static struct disk_layout bad;
+    memset(&bad, 'A', sizeof bad);
+    bad.info.partition_count = 200;
+    bad.info.gap_count = 500;
+    disk_clean_layout(&bad);
+    CHECK_EQ(bad.info.partition_count, DISK_PART_MAX);
+    CHECK_EQ(bad.info.gap_count, DISK_GAP_MAX);
+    CHECK_EQ(strlen(bad.info.name), sizeof bad.info.name - 1);
+    CHECK_EQ(strlen(bad.info.note), sizeof bad.info.note - 1);
+    CHECK_EQ(strlen(bad.parts[DISK_PART_MAX - 1].mount),
+             sizeof bad.parts[0].mount - 1);
+    CHECK_EQ(strlen(bad.parts[0].why_protected), sizeof bad.parts[0].why_protected - 1);
 }
 
 static bool can(const struct context *c, enum action a, char *why)
@@ -933,6 +947,95 @@ static void test_window(void)
     CHECK(app.message_error && !app.job_active);
     win_restore(a);
     CHECK_STR(app.disk_name, "nodisk0");
+
+    /* Nothing new, nothing drawn (audit 17, D3): ten messages that change
+     * nothing (as an idle poll) leave the painters' version alone; a new
+     * selection raises it. */
+    {
+        /* the test itself changed the state behind update's back (the
+         * made-up disks put back): the first message draws that */
+        CHECK_EQ(kui_post(a, MSG_MESSAGE_GONE, 12345), 0);
+        win_step(a);
+        uint64_t before = app.version;
+        for (int i = 0; i < 10; i++) {
+            CHECK_EQ(kui_post(a, MSG_MESSAGE_GONE, 12345), 0);
+            win_step(a);
+        }
+        CHECK_EQ(app.version, before);
+        int row = app.item == 0 ? 2 : 0;
+        click_on(a, id_in(rows_path, 5, "row", row), 1);
+        CHECK_EQ(app.item, row);
+        CHECK(app.version != before);
+    }
+
+    /* A stick swapped under an open dialog (audit 17, D1): New partition
+     * table opened on nodisk0 and its name typed; then another disk has
+     * the name (load_layout reads another plug number). The poll closes
+     * the dialog and says why; nothing is started. */
+    for (int pass = 0; pass < 2; pass++) {
+        app.message[0] = '\0';
+        app.message_error = false;
+        CHECK_EQ(kui_post(a, MSG_ACTION, ACT_NEW_TABLE), 0);
+        win_step(a);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        CHECK(app.dlg.plug == DISKS_FILL_PLUG);
+        if (app.dlg.typed != NULL) {
+            int f = app.dlg.field_count - 1;
+            CHECK(f >= 0 && app.dlg.fields[f].typed_name);
+            CHECK_EQ(act(a, dialog_part("field", f, "box"), KUI_ACT_FOCUS), 0);
+            win_text(a, app.dlg.typed, (uint32_t)strlen(app.dlg.typed));
+        }
+        app.layout_plug = DISKS_FILL_PLUG + 1;  /* another stick, same name */
+        if (pass == 0) {
+            disks_layout_loaded();              /* as the poll's read ends */
+            win_step(a);
+        } else {                                /* OK before the poll saw it */
+            CHECK_EQ(act(a, dialog_part("buttons", -1, "ok"), KUI_ACT_PRESS), 0);
+        }
+        CHECK_EQ(app.dlg.kind, DLG_NONE);
+        CHECK(!app.job_active);
+        CHECK(app.message_error &&
+              strstr(app.message, "changed while the dialog was open") != NULL);
+        app.layout_plug = DISKS_FILL_PLUG;
+        app.message[0] = '\0';
+        win_step(a);
+    }
+
+    /* The person's alone (audit 17, D4): an agent can't press a dialog's
+     * OK, type the confirming name or start an action that erases data -
+     * kui refuses it by the element's person-only mark, and a message that
+     * reaches update anyway is refused there too. */
+    {
+        CHECK_EQ(kui_post(a, MSG_ACTION, ACT_NEW_TABLE), 0);
+        win_step(a);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        int f = app.dlg.field_count - 1;
+        CHECK(f >= 0 && app.dlg.fields[f >= 0 ? f : 0].typed_name);
+        CHECK(kui_act_text(ui, dialog_part("field", f, "box"), "nodisk0", 7,
+                           KUI_SOURCE_AGENT, 7) != 0);
+        CHECK(strstr(kui_refusal(ui), "person only") != NULL);
+        CHECK_EQ(act(a, dialog_part("field", f, "box"), KUI_ACT_FOCUS), 0);
+        win_text(a, app.dlg.typed, (uint32_t)strlen(app.dlg.typed));
+        CHECK(kui_act(ui, dialog_part("buttons", -1, "ok"), KUI_ACT_PRESS,
+                      KUI_SOURCE_AGENT, 7) != 0);
+        CHECK(strstr(kui_refusal(ui), "person only") != NULL);
+        win_step(a);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        app.message[0] = '\0';
+        struct kui_msg m = { .size = sizeof m, .msg = MSG_DLG_OK, .source = KUI_SOURCE_AGENT };
+        disks_update(a, &app, &m, NULL);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        CHECK(!app.job_active);
+        CHECK(strstr(app.message, "An agent can't") != NULL);
+        CHECK_EQ(act(a, dialog_part("buttons", -1, "cancel"), KUI_ACT_PRESS), 0);
+        CHECK_EQ(app.dlg.kind, DLG_NONE);
+        m.msg = MSG_ACTION;
+        m.value = ACT_DELETE;
+        disks_update(a, &app, &m, NULL);
+        CHECK_EQ(app.dlg.kind, DLG_NONE);
+        app.message[0] = '\0';
+        win_step(a);
+    }
 
     /* another disk from the list */
     click_on(a, id_in(side_path, 5, "disk", 1), 1);

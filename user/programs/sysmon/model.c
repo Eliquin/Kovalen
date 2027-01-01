@@ -203,6 +203,16 @@ const char *status_name(enum status s)
     }
 }
 
+const char *status_key(enum status s)
+{
+    switch (s) {
+    case STATUS_OK:   return "ok";
+    case STATUS_WARN: return "near_limit";
+    case STATUS_BAD:  return "out_of_range";
+    default:          return "no_limit";
+    }
+}
+
 /* -------------------------------------------------------------- ranges -- */
 
 void range_set(struct range *r, uint32_t flags, int64_t low, int64_t high, const char *source)
@@ -591,6 +601,29 @@ bool answer_ok_version(long rc, void *answer, size_t size, uint32_t newest, char
         memset((uint8_t *)answer + rc, 0, size - (size_t)rc);
     if (why_size > 0)
         why[0] = '\0';
+    return true;
+}
+
+bool power_answer_ok(long rc, struct hwinfo_power *pw, char *why, size_t why_size)
+{
+    if (!answer_ok_version(rc, pw, sizeof *pw, HWINFO_POWER_NEWEST, why, why_size)) {
+        memset(pw, 0, sizeof *pw);
+        return false;
+    }
+    if (pw->battery_count > HWINFO_BATTERIES_MAX)
+        pw->battery_count = HWINFO_BATTERIES_MAX;
+    if (pw->cpu.cstate_count > HWINFO_CSTATES_MAX)
+        pw->cpu.cstate_count = HWINFO_CSTATES_MAX;
+    for (uint32_t i = 0; i < HWINFO_BATTERIES_MAX; i++) {
+        struct hwinfo_battery *b = &pw->batteries[i];
+        TERMINATE(b->path);
+        TERMINATE(b->model);
+        TERMINATE(b->serial);
+        TERMINATE(b->technology);
+        TERMINATE(b->manufacturer);
+    }
+    TERMINATE(pw->shutdown.asked_by);
+    TERMINATE(pw->shutdown.waiting_for);
     return true;
 }
 
