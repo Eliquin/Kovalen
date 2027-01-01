@@ -3,6 +3,7 @@
  */
 #include "arch/x86_64/spec.h"
 #include "proc/object.h"
+#include "sched/rgroup.h"
 #include "lib/errno.h"
 #include "lib/panic.h"
 
@@ -52,6 +53,16 @@ void handle_table_init(struct handle_table *table)
         table->slots[i].rights = 0;
         table->slots[i].generation = 0;
     }
+    table->usable = HANDLE_TABLE_SIZE;
+    table->group = NULL;
+}
+
+/* A refusal at the resource group's handle limit (not at the table's own
+ * end): noted in the group (K1430). Atomics only, so the lock may be held. */
+static void note_limit(const struct handle_table *table)
+{
+    if (table->group != NULL && table->usable < HANDLE_TABLE_SIZE)
+        rgroup_note_passed(table->group, RGROUP_PASSED_HANDLES);
 }
 
 int handle_install(struct handle_table *table, struct kobject *object, uint32_t rights)
@@ -64,7 +75,7 @@ int handle_install_tagged(struct handle_table *table, struct kobject *object,
 {
     kobject_get(object);
     uint64_t flags = spin_lock_irqsave(&table->lock);
-    for (int i = 0; i < HANDLE_TABLE_SIZE; i++) {
+    for (int i = 0; i < (int)table->usable; i++) {
         if (table->slots[i].object == NULL) {
             table->slots[i].object = object;
             table->slots[i].rights = rights;
@@ -75,6 +86,7 @@ int handle_install_tagged(struct handle_table *table, struct kobject *object,
             return i;
         }
     }
+    note_limit(table);
     spin_unlock_irqrestore(&table->lock, flags);
     kobject_put(object);
     return -EMFILE;
@@ -85,6 +97,10 @@ int handle_install_at(struct handle_table *table, int h, struct kobject *object,
 {
     if (h < 0 || h >= HANDLE_TABLE_SIZE)
         return -EBADF;
+    if ((uint32_t)h >= table->usable) {
+        note_limit(table);
+        return -EMFILE;                 /* past its group's handle limit */
+    }
     kobject_get(object);
     uint64_t flags = spin_lock_irqsave(&table->lock);
     bool free = table->slots[h].object == NULL;

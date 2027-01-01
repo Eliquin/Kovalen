@@ -162,54 +162,175 @@ static void deciding(void)
           "[volume-0000-0001]\nmount = \"never\"\n");
     struct diskk_decision d;
     struct volume_device v = volume("usb0p1", 0x1A2B3C4D, VOLUME_REMOVABLE);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_MOUNT && strcmp(d.place, "/backup") == 0 && d.read_only &&
           d.rule != NULL, "a rule");
     v = volume("usb1", 0x0BAD0BAD, VOLUME_REMOVABLE);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_MOUNT && d.place[0] == '\0' && !d.read_only && d.rule == NULL,
           "no rule: the next /diskN");
     v = volume("usb1", 1, 0);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_SKIP_RULE, "never");
     v = volume("usb0p1", 0x1A2B3C4D, VOLUME_MOUNTED);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_LEAVE, "mounted");
     v = volume("usb0p1", 0x1A2B3C4D, VOLUME_EJECTED);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_LEAVE, "ejected: only a person mounts it again");
     v = volume("nvme0p3", 0, 0);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_MOUNT && d.rule == NULL, "no serial: never a rule");
 
     read1("[all]\nmount = \"never\"\n[volume-1A2B-3C4D]\nplace = \"/backup\"\n");
     v = volume("usb1", 0x0BAD0BAD, 0);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_SKIP_RULE, "[all] never");
     /* Audit 16 M2: a serial is forgeable, so a rule never gives what
      * [all] withholds - a crafted stick with the backup stick's serial
      * waits like any other. */
     v = volume("usb0p1", 0x1A2B3C4D, 0);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_SKIP_RULE && !d.by_rule, "a rule can't mount past [all] never");
     read1("[all]\nmount = \"never\"\n[volume-1A2B-3C4D]\nmount = \"auto\"\n");
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_SKIP_RULE, "not even one that says auto");
     read1("[all]\naccess = \"read-only\"\n");
     v = volume("usb1", 7, 0);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_MOUNT && d.read_only, "[all] read-only");
     read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\nplace = \"/backup\"\n");
     v = volume("usb0p1", 0x1A2B3C4D, 0);
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_MOUNT && d.read_only && strcmp(d.place, "/backup") == 0,
           "a rule without access stays read-only under [all] read-only");
     read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\naccess = \"normal\"\n");
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_MOUNT && d.read_only, "nor one that says normal");
     read1("[volume-1A2B-3C4D]\nmount = \"never\"\n");
-    diskk_decide(&rules, &v, &d);
+    diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_SKIP_RULE && d.by_rule, "a rule may take rights away");
+}
+
+/* K1436: the kernel's identity as text, and rules bound to it. */
+static struct disk_svc_identity usb_answer(uint16_t vendor, uint16_t product, const char *ascii)
+{
+    struct disk_svc_identity in;
+    memset(&in, 0, sizeof in);
+    in.flags = DISK_SVC_IDENTITY_USB;
+    in.usb_vendor = vendor;
+    in.usb_product = product;
+    for (size_t i = 0; ascii[i] != '\0'; i++)
+        in.serial[2 * i] = (uint8_t)ascii[i];
+    in.serial_length = (uint32_t)(2 * strlen(ascii));
+    return in;
+}
+
+static void identities(void)
+{
+    struct diskk_identity id, other;
+    struct disk_svc_identity in = usb_answer(0x0781, 0x5567, "4C530001230911116025");
+    CHECK(diskk_identity_from(&in, &id) && id.usb_vendor == 0x0781 &&
+          id.usb_product == 0x5567 && strcmp(id.usb_serial, "4C530001230911116025") == 0,
+          "a plain serial as its text");
+    /* Not plain (a non-ASCII unit, a ':', an odd length): the bytes in
+     * hex, so an ASCII serial "hex:e900" can't pass for U+00E9. */
+    in = usb_answer(1, 2, "A");
+    in.serial[0] = 0xE9;
+    CHECK(diskk_identity_from(&in, &id) && strcmp(id.usb_serial, "hex:e900") == 0,
+          "non-ASCII: hex, got %s", id.usb_serial);
+    in = usb_answer(1, 2, "hex:e900");
+    CHECK(diskk_identity_from(&in, &other) && strcmp(other.usb_serial, id.usb_serial) != 0 &&
+          strcmp(other.usb_serial, "hex:6800650078003a006500390030003000") == 0,
+          "a plain serial starting hex: is hex too: no collision (%s)", other.usb_serial);
+    in = usb_answer(1, 2, "1-0000:00:06.0-1");
+    CHECK(diskk_identity_from(&in, &other) && strcmp(other.usb_serial, "1-0000:00:06.0-1") == 0,
+          "a ':' inside is plain");
+    in = usb_answer(1, 2, "AB");
+    in.serial_length = 3;
+    CHECK(diskk_identity_from(&in, &id) && strcmp(id.usb_serial, "hex:410042") == 0,
+          "an odd length: hex");
+    in = usb_answer(1, 2, "AB");
+    in.flags = 0;
+    CHECK(!diskk_identity_from(&in, &id), "not USB: no identity");
+    in = usb_answer(1, 2, "");
+    CHECK(!diskk_identity_from(&in, &id), "no serial: no identity");
+    in = usb_answer(1, 2, "AB");
+    in.serial_length = DISK_SVC_IDENTITY_SERIAL_MAX + 2;
+    CHECK(!diskk_identity_from(&in, &id), "a length past the field: refused");
+    in = usb_answer(1, 2, "AB");
+    memset(in.serial, 0xFF, sizeof in.serial);
+    in.serial_length = DISK_SVC_IDENTITY_SERIAL_MAX;
+    CHECK(diskk_identity_from(&in, &id) &&
+          strlen(id.usb_serial) == 4 + 2 * DISK_SVC_IDENTITY_SERIAL_MAX, "the longest: fits");
+
+    /* Reading: all three or the section is left out; forms checked. */
+    const char *bound = "[all]\nmount = \"never\"\naccess = \"read-only\"\n"
+                        "[volume-1A2B-3C4D]\nplace = \"/backup\"\nusb_vendor = \"0781\"\n"
+                        "usb_product = \"5567\"\nusb_serial = \"4C530001230911116025\"\n";
+    read1(bound);
+    CHECK(rules.count == 1 && rules.rules[0].bound && problem_count == 0 &&
+          rules.rules[0].identity.usb_vendor == 0x0781, "a bound rule: %s", last_problem);
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n");
+    CHECK(rules.count == 0 && problem_count == 1, "part of an identity: left out");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"X\"\n");
+    CHECK(rules.count == 0 && problem_count == 1, "three hex digits: left out");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"hex:e9\"\n");
+    CHECK(rules.count == 1, "a hex serial");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"hex:E9\"\n");
+    CHECK(rules.count == 0, "upper-case hex could never match: left out");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"a:b\"\n");
+    CHECK(rules.count == 1, "a ':' in a plain serial");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"hex:xyz\"\n");
+    CHECK(rules.count == 0, "hex: with no hex after it: left out");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"a b\"\n");
+    CHECK(rules.count == 0, "a space could never match: left out");
+    read1("[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = 5\n");
+    CHECK(rules.count == 0, "not a string: left out");
+
+    /* Deciding: on its disk it admits past [all]; anywhere else it is
+     * not applied - a copied serial gets nothing from it. */
+    read1(bound);
+    struct diskk_decision d;
+    struct volume_device v = volume("usb0p1", 0x1A2B3C4D, VOLUME_REMOVABLE);
+    in = usb_answer(0x0781, 0x5567, "4C530001230911116025");
+    diskk_identity_from(&in, &id);
+    diskk_decide(&rules, &v, &id, &d);
+    CHECK(d.action == DISKK_MOUNT && d.bound && !d.read_only &&
+          strcmp(d.place, "/backup") == 0, "its disk: mounted, writable, at its place");
+    in = usb_answer(0x0781, 0x5567, "4C530001230911116026");
+    diskk_identity_from(&in, &other);
+    diskk_decide(&rules, &v, &other, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.other_disk && d.rule == NULL && !d.bound,
+          "another serial: [all] never holds");
+    in = usb_answer(0x0782, 0x5567, "4C530001230911116025");
+    diskk_identity_from(&in, &other);
+    diskk_decide(&rules, &v, &other, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.other_disk, "another vendor");
+    in = usb_answer(0x0781, 0x5568, "4C530001230911116025");
+    diskk_identity_from(&in, &other);
+    diskk_decide(&rules, &v, &other, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.other_disk, "another product");
+    diskk_decide(&rules, &v, NULL, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.other_disk, "no identity at all");
+    read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\n"
+          "usb_product = \"5567\"\nusb_serial = \"4C530001230911116025\"\n");
+    diskk_decide(&rules, &v, &id, &d);
+    CHECK(d.action == DISKK_MOUNT && !d.read_only, "its disk: writable past [all]");
+    diskk_decide(&rules, &v, &other, &d);
+    CHECK(d.action == DISKK_MOUNT && d.read_only && d.place[0] == '\0',
+          "another disk: [all] read-only, no place");
+    read1("[volume-1A2B-3C4D]\nmount = \"never\"\nusb_vendor = \"0781\"\n"
+          "usb_product = \"5567\"\nusb_serial = \"4C530001230911116025\"\n");
+    diskk_decide(&rules, &v, &id, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.by_rule && d.bound, "its disk: never");
 }
 
 /* Audit 16 L4: a passing refusal is tried again, a bounded number of
@@ -233,6 +354,7 @@ int diskk_selftest(void)
     places();
     reading();
     deciding();
+    identities();
     if (failures == 0)
         printf("diskk self-test: all %d checks passed\n", checks);
     else

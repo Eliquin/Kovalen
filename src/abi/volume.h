@@ -13,7 +13,10 @@
  * VOLUME_LIST describes every disk and partition that holds a file system
  * Kovalen can read (FAT32, NTFS, exFAT, ext4), mounted or not: its device name
  * ("usb0p1"), the disk's model, the kind, where it is mounted ("" if it
- * isn't) and VOLUME_* flags. max = 0 just counts.
+ * isn't) and VOLUME_* flags. max = 0 just counts. At most
+ * VOLUME_LIST_MAX entries are filled by one call (a bigger max is cut to
+ * it); the count returned is always every volume there is, so a caller
+ * sizes its list from a first call with max = 0 (K1434; it was 32).
  *
  * VOLUME_EJECT unmounts the volume mounted at `path` (a disk's mount
  * point, "/disk1"): its data is written out first, and the disk is marked
@@ -81,6 +84,17 @@
  *       Root's rules file, /home/root/Settings/disks.conf, at most
  *       DISK_SVC_RULES_MAX bytes: how many were copied. -ENOENT none,
  *       -EFBIG bigger than max or DISK_SVC_RULES_MAX.
+ *   DISK_SVC_IDENTITY struct disk_svc_identity *io  0                0
+ *       Who the hardware says a volume's disk is (K1436), for rules bound
+ *       to a whole identity: in, `device` and `plug` as VOLUME_LIST gave
+ *       them (-ESTALE: pulled out, or another stick now; -EINVAL no NUL
+ *       in device); out, DISK_SVC_IDENTITY_USB and the USB vendor and
+ *       product ids, and the disk's serial number exactly as it sent it
+ *       (USB: its iSerialNumber string's UTF-16LE code units). A disk
+ *       that isn't on USB, or has no serial number: flags 0 or
+ *       serial_length 0 - it has no identity a rule can name. A device
+ *       built to copy another's ids and serial still passes: this is
+ *       stronger than a volume's 32-bit serial, not proof.
  */
 #ifndef ABI_VOLUME_H
 #define ABI_VOLUME_H
@@ -94,6 +108,8 @@
 #define VOLUME_MOUNTS   3u
 #define VOLUME_MOUNT_AT 4u
 #define VOLUME_UNMOUNT  5u
+
+#define VOLUME_LIST_MAX 512u            /* entries VOLUME_LIST fills at most */
 
 #define VOLUME_MOUNT_BIND (1u << 0)     /* volume_mount: a bind mount        */
 
@@ -110,6 +126,7 @@ _Static_assert(sizeof(struct volume_mount) == 536, "struct volume_mount is ABI")
 #define DISK_SVC_WAIT    65u
 #define DISK_SVC_MOUNT   66u
 #define DISK_SVC_RULES   67u
+#define DISK_SVC_IDENTITY 68u
 
 #define DISK_SVC_RULES_MAX  8192u
 #define DISK_SVC_PLACE_MAX  33u         /* "/" + 32 characters, with the NUL: */
@@ -121,6 +138,18 @@ struct disk_svc_mount {
     uint64_t plug;                      /* volume_device.plug                */
     char     place[DISK_SVC_PLACE_MAX + 1];   /* "" or "/backup"             */
     uint32_t flags;                     /* DISK_SVC_READ_ONLY                */
+};
+
+#define DISK_SVC_IDENTITY_USB        (1u << 0)
+#define DISK_SVC_IDENTITY_SERIAL_MAX 252u
+
+struct disk_svc_identity {
+    char     device[16];                /* in: volume_device.name            */
+    uint64_t plug;                      /* in: volume_device.plug            */
+    uint32_t flags;                     /* out: DISK_SVC_IDENTITY_*          */
+    uint16_t usb_vendor, usb_product;   /* out: the USB ids                  */
+    uint32_t serial_length;             /* out: bytes in serial (0: none)    */
+    uint8_t  serial[DISK_SVC_IDENTITY_SERIAL_MAX];   /* out                  */
 };
 
 /* volume_device.flags */
@@ -149,5 +178,6 @@ struct volume_device {
  * padding change must be a deliberate interface change). */
 _Static_assert(sizeof(struct disk_svc_mount) == 64, "ABI");
 _Static_assert(sizeof(struct volume_device) == 360, "ABI");
+_Static_assert(sizeof(struct disk_svc_identity) == 288, "ABI");
 
 #endif

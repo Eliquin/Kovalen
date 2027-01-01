@@ -960,6 +960,15 @@ static bool probe_identity(struct msc_disk *d, const char *what)
     if (d->serial.length > MSC_SERIAL_BYTES)
         d->serial.length = MSC_SERIAL_BYTES;
     d->serial.text[MSC_SERIAL_MAX - 1] = '\0';
+    /* For the disk service's rules (K1436): fixed before the disk is
+     * registered, and a disk taken back (K710) matched on these same
+     * ids and serial. */
+    _Static_assert(MSC_SERIAL_BYTES <= BLOCK_IDENTITY_SERIAL_MAX, "identity holds a serial");
+    d->dev.identity.usb = true;
+    d->dev.identity.usb_vendor = d->vendor;
+    d->dev.identity.usb_product = d->product;
+    d->dev.identity.serial_length = d->serial.length;
+    memcpy(d->dev.identity.serial, d->serial.bytes, d->serial.length);
 
     /* The first sectors, whole blocks of the disk. */
     uint32_t per_block = d->block_size / SECTOR_SIZE;

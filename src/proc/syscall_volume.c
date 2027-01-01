@@ -40,7 +40,6 @@ int volume_rights(const struct cred *who)
     return VOLUME_RIGHTS_NONE;
 }
 
-#define LIST_MAX 32
 #define MOUNTS_MAX 64
 
 /* VOLUME_MOUNTS: the file systems, then the bind mounts (df). A
@@ -107,13 +106,13 @@ int64_t sys_volume(uint64_t op, uint64_t a, uint64_t b, uint64_t a4, uint64_t a5
 {
     if (a4 != 0 || a5 != 0)
         return -EINVAL;
-    if (op >= DISK_SVC_ATTACH && op <= DISK_SVC_RULES)
+    if (op >= DISK_SVC_ATTACH && op <= DISK_SVC_IDENTITY)
         return disk_service_op(op, a, b);   /* the disk service only */
     struct cred me = process_cred(process_current());
     switch (op) {
     case VOLUME_LIST: {
-        if (b > LIST_MAX)
-            b = LIST_MAX;
+        if (b > VOLUME_LIST_MAX)
+            b = VOLUME_LIST_MAX;        /* the count returned is still all */
         if (b > 0 && !user_range_ok(a, b * sizeof(struct volume_device)))
             return -EFAULT;
         struct volume_device *list = NULL;

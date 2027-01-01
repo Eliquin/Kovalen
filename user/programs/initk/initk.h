@@ -93,6 +93,14 @@
 #define INITK_NAME_MAX          31      /* characters in a service name         */
 #define INITK_TIMEOUT_MIN_S     1       /* start_timeout, stop_timeout          */
 #define INITK_TIMEOUT_MAX_S     600
+/* A service's limits (K1430): memory_max_mib, processes_max, files_max
+ * (handles per process: the kernel's table holds 128, a program needs
+ * its three standard ones), cpu_max_permille (of the whole machine). */
+#define INITK_MEMORY_MAX_MIB    1048576 /* 1 TiB                                */
+#define INITK_PROCESSES_MAX     4096
+#define INITK_FILES_MIN         3
+#define INITK_FILES_MAX         128
+#define INITK_CPU_MAX_PERMILLE  1000
 /* Limits SERVICES.md leaves open, chosen here (see the comments in
  * config.c): a restart_limit can't be unbounded, because every restart
  * within the window is remembered. */
@@ -227,6 +235,14 @@ struct initk_service {
     uint32_t watchdog_s;                    /* 0: none; else it must say
                                              * INIT_MSG_ALIVE at least this
                                              * often while ready (audit 16) */
+    /* Limits (K1430): 0 = none. The service runs in a resource group of
+     * its own with these, and passing memory, processes or files ends it
+     * (the kernel's END ON LIMIT): restarted by its restart rules, the
+     * limit said in the log. cpu_max_permille only holds it back. */
+    uint32_t memory_max_mib;
+    uint32_t processes_max;
+    uint32_t files_max;                     /* handles per process           */
+    uint32_t cpu_max_permille;
     bool     protect_requested;             /* `protected = true`            */
     bool     protect;                       /* ...and honoured (securityk)   */
     enum initk_role role;
@@ -486,6 +502,19 @@ bool initk_on_ready(struct initk_service *s, uint64_t now_ms, struct initk_step 
  * EXIT_KILLED, EXIT_CRASHED() and EXIT_SIGNALED() included. */
 bool initk_on_exit(struct initk_service *s, int exit_code, uint64_t now_ms,
                    struct initk_step *step);
+/* The same, when the kernel ended it for `cause` (K1430: a limit it
+ * passed, initk_limit_text) - said instead of the exit code, and always
+ * a failure: its restart rules decide. */
+bool initk_on_exit_because(struct initk_service *s, int exit_code, const char *cause,
+                           uint64_t now_ms, struct initk_step *step);
+/* "passed its memory limit (64 MiB)" for PROCESS_RGROUP_PASSED_* bits. */
+void initk_limit_text(const struct initk_service *s, uint32_t passed, char *out, size_t size);
+/* Does it have any limit (K1430)? Then it runs in a group of its own. */
+static inline bool initk_has_limits(const struct initk_service *s)
+{
+    return s->memory_max_mib != 0 || s->processes_max != 0 || s->files_max != 0 ||
+           s->cpu_max_permille != 0;
+}
 /* Stop it, for `why` ("stop asked for by root", "shutdown"). It stays
  * stopped (not wanted) afterwards. */
 bool initk_on_stop_request(struct initk_service *s, const char *why, uint64_t now_ms,

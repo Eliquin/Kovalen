@@ -628,6 +628,55 @@ static int64_t rgroup_spawn_op(uint64_t request, uint64_t handle, uint64_t out)
     return result;
 }
 
+/* K1430: the process and handle limits, and END ON LIMIT (root's). The
+ * kernel's numbers match the interface's (checked below). */
+_Static_assert(PROCESS_RGROUP_PASSED_MEMORY == RGROUP_PASSED_MEMORY &&
+               PROCESS_RGROUP_PASSED_PROCESSES == RGROUP_PASSED_PROCESSES &&
+               PROCESS_RGROUP_PASSED_HANDLES == RGROUP_PASSED_HANDLES, "the same bits");
+
+static int64_t rgroup_more_limits_op(uint64_t handle, uint64_t user_in)
+{
+    struct process_rgroup_more_limits l;
+    if (copy_from_user(&l, (const void *)user_in, sizeof l) < 0)
+        return -EFAULT;
+    if (l.reserved != 0 || (l.flags & ~PROCESS_RGROUP_END_ON_LIMIT) != 0 ||
+        (l.handles_max != 0 && (l.handles_max < 3 || l.handles_max > HANDLE_TABLE_SIZE)))
+        return -EINVAL;
+    if (l.flags & PROCESS_RGROUP_END_ON_LIMIT) {
+        /* The kernel ends every member with its own authority: only root
+         * (process 1, for its services) may ask for that. */
+        struct cred me = process_cred(process_current());
+        if (me.agent != 0)
+            return -EACCES;
+        if (!cred_is_root(&me))
+            return -EPERM;
+    }
+    struct kobject *object;
+    struct rgroup *g = NULL;
+    int err = rgroup_from_handle(handle, RIGHT_WRITE, &object, &g);
+    if (err < 0)
+        return err;
+    err = rgroup_set_process_limit(g, l.processes_max);
+    if (err == 0)
+        err = rgroup_set_handle_limit(g, l.handles_max);
+    if (err == 0)
+        rgroup_set_end_on_limit(g, (l.flags & PROCESS_RGROUP_END_ON_LIMIT) != 0);
+    kobject_put(object);
+    return err;
+}
+
+static int64_t rgroup_passed_op(uint64_t handle)
+{
+    struct kobject *object;
+    struct rgroup *g = NULL;
+    int err = rgroup_from_handle(handle, RIGHT_READ, &object, &g);
+    if (err < 0)
+        return err;
+    int64_t passed = rgroup_passed(g);
+    kobject_put(object);
+    return passed;
+}
+
 static int64_t rgroup_kill_op(uint64_t handle)
 {
     struct kobject *object;
@@ -671,6 +720,10 @@ int64_t sys_process(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
     case PROCESS_RGROUP_STATS:  return rgroup_stats_op(a, b);
     case PROCESS_RGROUP_SPAWN:  return rgroup_spawn_op(a, b, c);
     case PROCESS_RGROUP_KILL:   return rgroup_kill_op(a);
+    case PROCESS_RGROUP_MORE_LIMITS:
+        return c != 0 ? -EINVAL : rgroup_more_limits_op(a, b);
+    case PROCESS_RGROUP_PASSED:
+        return b != 0 || c != 0 ? -EINVAL : rgroup_passed_op(a);
     case PROCESS_MEMORY_BAND:
         if (b > UINT32_MAX || c != 0)
             return -EINVAL;             /* (unused arguments are refused) */

@@ -1015,6 +1015,60 @@ static void test_watchdog(void)
     CHECK(reg.problem_count > 0, "a watchdog past 600 s is refused");
 }
 
+/* K1430: a service's limits are read and checked, and a service the
+ * kernel ended at a limit is restarted by its rules with the limit named
+ * (a kill with code 0 or not: always a failure). */
+static void test_limits(void)
+{
+    struct initk_service *s = one("memory_max_mib = 64\nprocesses_max = 4\nfiles_max = 32\n"
+                                  "cpu_max_permille = 250\n");
+    CHECK(s->memory_max_mib == 64 && s->processes_max == 4 && s->files_max == 32 &&
+          s->cpu_max_permille == 250 && initk_has_limits(s), "read");
+    s = one("");
+    CHECK(!initk_has_limits(s), "none by default");
+    s = one("files_max = 0\n");
+    CHECK(!initk_has_limits(s), "0 is none");
+    fresh();
+    add_with("few", "files_max = 2\n");
+    CHECK(reg.problem_count > 0, "files_max 1 or 2 refused");
+    fresh();
+    add_with("many", "files_max = 129\n");
+    CHECK(reg.problem_count > 0, "files_max past the table refused");
+    fresh();
+    add_with("cpu", "cpu_max_permille = 1001\n");
+    CHECK(reg.problem_count > 0, "a cap past the machine refused");
+    fresh();
+    add_with("word", "memory_max_mib = \"64M\"\n");
+    CHECK(reg.problem_count > 0, "a word for a number refused");
+
+    s = one("memory_max_mib = 64\nprocesses_max = 4\nfiles_max = 32\n");
+    char text[160];
+    initk_limit_text(s, PROCESS_RGROUP_PASSED_MEMORY, text, sizeof text);
+    CHECK(strcmp(text, "passed its memory limit (64 MiB)") == 0, "%s", text);
+    initk_limit_text(s, PROCESS_RGROUP_PASSED_PROCESSES | PROCESS_RGROUP_PASSED_HANDLES, text,
+                     sizeof text);
+    CHECK(strcmp(text, "passed its process limit (4) and files limit (32 per process)") == 0,
+          "%s", text);
+    initk_limit_text(s, 7, text, sizeof text);
+    CHECK(strstr(text, "memory") && strstr(text, "process limit") && strstr(text, "files"),
+          "all three: %s", text);
+
+    start(s, 0);
+    initk_limit_text(s, PROCESS_RGROUP_PASSED_MEMORY, text, sizeof text);
+    CHECK(initk_on_exit_because(s, EXIT_KILLED, text, 100, &st) &&
+          s->run.state == INITK_WAITING && s->run.restart_count == 1,
+          "ended at a limit: restarted, counted");
+    CHECK(strstr(st.line[0], "passed its memory limit (64 MiB)") != NULL, "%s", st.line[0]);
+    s = one("memory_max_mib = 8\nrestart = \"on-failure\"\n");
+    start(s, 0);
+    CHECK(initk_on_exit_because(s, 0, "passed its memory limit (8 MiB)", 100, &st) &&
+          s->run.state == INITK_WAITING, "a limit is a failure even with code 0");
+    s = one("memory_max_mib = 8\nrestart = never\n");
+    start(s, 0);
+    initk_on_exit_because(s, EXIT_KILLED, "passed its memory limit (8 MiB)", 100, &st);
+    CHECK(s->run.state == INITK_FAILED, "restart = never: failed");
+}
+
 /* Audit 16 L1: a refused switch-off is tried again, then the rescue
  * console - never a machine left with every service stopped. */
 static void test_power_refused(void)
@@ -1351,6 +1405,7 @@ int initk_selftest(void)
     test_requests();
     test_power_refused();
     test_watchdog();
+    test_limits();
     test_folder();
     test_overrides();
     printf("  %d checks, %d failed\n", checks, failed);

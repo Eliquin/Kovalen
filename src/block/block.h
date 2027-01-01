@@ -117,6 +117,21 @@ enum block_bus {
     BLOCK_BUS_MEMORY,                   /* a RAM disk                       */
 };
 
+/* Who the hardware says a whole disk is (struct block_device.identity),
+ * for the disk service's rules that bind to it (K1436; abi/volume.h
+ * DISK_SVC_IDENTITY). Set by the driver BEFORE block_register and never
+ * changed after, so it is read without a lock. A USB disk: its vendor and
+ * product ids and its iSerialNumber string's UTF-16LE code units exactly
+ * as it sent them. Anything else: usb false, serial_length 0 (no
+ * identity: a rule that names one never matches it). */
+#define BLOCK_IDENTITY_SERIAL_MAX 252
+struct block_identity {
+    bool     usb;
+    uint16_t usb_vendor, usb_product;
+    uint32_t serial_length;             /* bytes in serial (0: none)        */
+    uint8_t  serial[BLOCK_IDENTITY_SERIAL_MAX];
+};
+
 struct block_device {
     char     name[BLOCK_NAME_MAX];      /* "sata0", "sata0p1", "ram0"      */
     char     model[BLOCK_MODEL_MAX];    /* for listings                     */
@@ -129,6 +144,7 @@ struct block_device {
 
     /* Whole disks: */
     const struct block_ops *ops;
+    struct block_identity identity;     /* see above; partitions: their disk's */
     void    *driver_data;
 
     /* Partitions: */

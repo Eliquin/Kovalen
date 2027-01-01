@@ -207,6 +207,8 @@ static void test_spawn_rules(void)
     struct disk_svc_mount mount = { .device = "usb0", .plug = 1, .place = "" };
     CHECK(syscall3(SYS_VOLUME, DISK_SVC_MOUNT, &mount, file) == -EPERM, "DISK_SVC_MOUNT");
     CHECK(syscall3(SYS_VOLUME, DISK_SVC_RULES, file, sizeof file) == -EPERM, "DISK_SVC_RULES");
+    struct disk_svc_identity id = { .device = "usb0", .plug = 1 };
+    CHECK(syscall3(SYS_VOLUME, DISK_SVC_IDENTITY, &id, 0) == -EPERM, "DISK_SVC_IDENTITY");
     r = request_for(argv, 3, 0);
     r.uid = 0;
     CHECK(process_spawn(&r, &out) == -EINVAL, "a uid without a gid");

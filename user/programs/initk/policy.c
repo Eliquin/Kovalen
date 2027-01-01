@@ -271,8 +271,34 @@ bool initk_on_ready(struct initk_service *s, uint64_t now_ms, struct initk_step 
     return true;
 }
 
+void initk_limit_text(const struct initk_service *s, uint32_t passed, char *out, size_t size)
+{
+    /* Which limits refused it, with their values, e.g. "passed its
+     * memory limit (64 MiB)". More than one: each, joined by "and". */
+    char part[3][48];
+    size_t n = 0;
+    if (passed & PROCESS_RGROUP_PASSED_MEMORY)
+        snprintf(part[n++], sizeof part[0], "memory limit (%u MiB)", s->memory_max_mib);
+    if (passed & PROCESS_RGROUP_PASSED_PROCESSES)
+        snprintf(part[n++], sizeof part[0], "process limit (%u)", s->processes_max);
+    if (passed & PROCESS_RGROUP_PASSED_HANDLES)
+        snprintf(part[n++], sizeof part[0], "files limit (%u per process)", s->files_max);
+    if (n == 0) {
+        snprintf(out, size, "passed a limit");
+        return;
+    }
+    snprintf(out, size, "passed its %s%s%s%s%s", part[0], n > 1 ? " and " : "",
+             n > 1 ? part[1] : "", n > 2 ? " and " : "", n > 2 ? part[2] : "");
+}
+
 bool initk_on_exit(struct initk_service *s, int exit_code, uint64_t now_ms,
                    struct initk_step *step)
+{
+    return initk_on_exit_because(s, exit_code, NULL, now_ms, step);
+}
+
+bool initk_on_exit_because(struct initk_service *s, int exit_code, const char *cause,
+                           uint64_t now_ms, struct initk_step *step)
 {
     begin(step);
     struct initk_run *run = &s->run;
@@ -282,8 +308,11 @@ bool initk_on_exit(struct initk_service *s, int exit_code, uint64_t now_ms,
     run->pid = 0;
     run->has_exited = true;
     run->last_exit = exit_code;
-    char how[64], why[120];
-    describe_exit_code(exit_code, how, sizeof how);
+    char how[96], why[INITK_REASON_SIZE];
+    if (cause != NULL)
+        snprintf(how, sizeof how, "%s", cause);     /* the kernel ended it for this */
+    else
+        describe_exit_code(exit_code, how, sizeof how);
 
     switch (run->state) {
     case INITK_STARTING:
@@ -292,7 +321,7 @@ bool initk_on_exit(struct initk_service *s, int exit_code, uint64_t now_ms,
         break;
     case INITK_READY:
         snprintf(why, sizeof why, "ended (%s)", how);
-        if (exit_code != 0 || s->restart == INITK_RESTART_ALWAYS) {
+        if (exit_code != 0 || cause != NULL || s->restart == INITK_RESTART_ALWAYS) {
             after_end(s, now_ms, step, why);
         } else {
             /* on-failure or never, and exit code 0: it finished. */

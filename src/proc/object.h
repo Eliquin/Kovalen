@@ -98,9 +98,17 @@ struct handle_slot {
                                    same object" (handle_close_installed) */
 };
 
+struct rgroup;
 struct handle_table {
     struct spinlock    lock;
     struct handle_slot slots[HANDLE_TABLE_SIZE];
+    /* Only the first `usable` slots are handed out (HANDLE_TABLE_SIZE, or
+     * its resource group's handle limit, K1430: set when the process is
+     * made, before it runs); a refusal at that limit is noted in `group`
+     * (the process's, which it holds a reference to), which may end the
+     * group (sched/rgroup.h, END ON LIMIT). */
+    uint32_t           usable;
+    struct rgroup     *group;
     int64_t            owner_pid;   /* the program it is for; 0: none yet
                                        or the kernel (handle_closed_by)  */
 };
