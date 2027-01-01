@@ -525,8 +525,8 @@ static bool typed_back(const char *question, const char *name)
         return false;
     }
     char prompt[160];
-    snprintf(prompt, sizeof prompt, "%s (%s) to continue, anything else to cancel: ", question,
-             name);
+    safe_format(prompt, sizeof prompt, "%s (%s) to continue, anything else to cancel: ",
+                question, name);
     return command_confirm(&c, prompt, name);
 }
 

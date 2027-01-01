@@ -37,6 +37,7 @@
 #define USER_COMMAND_H
 
 #include "kovalen.h"
+#include "lib/safe_name.h"   /* safe_format (review of K1430, L1) */
 
 #define COMMAND_JSON       (1u << 0)    /* takes --json                     */
 #define COMMAND_PREVIEW    (1u << 1)    /* takes --preview                  */
@@ -148,7 +149,15 @@ int  command_destination(struct command *c, const char *from, const char *typed_
 /* ------------------------------------------------------------ output -- */
 
 void command_write(struct command *c, const void *data, size_t size);
+/* A line for the screen (or the pipe). Control bytes are escaped
+ * (lib/safe_name.h); the format's own line breaks stay, but a carriage
+ * return, line break or tab inside a %s or %c argument is escaped too, so
+ * a name can't overwrite its line or forge another (review of K1430, L1).
+ * A line past 1024 bytes is cut. */
 void command_print(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
+/* The command's own multi-line text (its help, a report the kernel
+ * wrote): safe_text, its line breaks and tabs kept - never for a name. */
+void command_print_text(struct command *c, const char *text);
 /* What --preview would do ("Would remove the folder x"): the line, ended
  * here, on the screen; with --json part of the JSON - {"would": TEXT} in
  * the array being written, or the key "would" of the object. Every

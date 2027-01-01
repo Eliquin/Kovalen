@@ -295,16 +295,31 @@ static void identities(void)
           "usb_serial = 5\n");
     CHECK(rules.count == 0, "not a string: left out");
 
-    /* Deciding: on its disk it admits past [all]; anywhere else it is
-     * not applied - a copied serial gets nothing from it. */
+    /* Deciding: on its disk it admits past [all] what it says (and only
+     * that: what it leaves out is [all]'s - review of K1430, L2);
+     * anywhere else it is not applied - a copied serial gets nothing. */
     read1(bound);
     struct diskk_decision d;
     struct volume_device v = volume("usb0p1", 0x1A2B3C4D, VOLUME_REMOVABLE);
     in = usb_answer(0x0781, 0x5567, "4C530001230911116025");
     diskk_identity_from(&in, &id);
     diskk_decide(&rules, &v, &id, &d);
+    CHECK(d.action == DISKK_SKIP_RULE && d.bound && !d.by_rule,
+          "its disk, a rule with only a place: [all]'s never holds");
+    read1("[all]\nmount = \"never\"\naccess = \"read-only\"\n"
+          "[volume-1A2B-3C4D]\nplace = \"/backup\"\nmount = \"auto\"\nusb_vendor = \"0781\"\n"
+          "usb_product = \"5567\"\nusb_serial = \"4C530001230911116025\"\n");
+    diskk_decide(&rules, &v, &id, &d);
+    CHECK(d.action == DISKK_MOUNT && d.bound && d.read_only &&
+          strcmp(d.place, "/backup") == 0, "its disk, mount auto only: mounted at its place, "
+          "[all]'s read-only holds");
+    read1("[all]\nmount = \"never\"\naccess = \"read-only\"\n"
+          "[volume-1A2B-3C4D]\nplace = \"/backup\"\nmount = \"auto\"\naccess = \"normal\"\n"
+          "usb_vendor = \"0781\"\nusb_product = \"5567\"\n"
+          "usb_serial = \"4C530001230911116025\"\n");
+    diskk_decide(&rules, &v, &id, &d);
     CHECK(d.action == DISKK_MOUNT && d.bound && !d.read_only &&
-          strcmp(d.place, "/backup") == 0, "its disk: mounted, writable, at its place");
+          strcmp(d.place, "/backup") == 0, "its disk, said: mounted, writable, at its place");
     in = usb_answer(0x0781, 0x5567, "4C530001230911116026");
     diskk_identity_from(&in, &other);
     diskk_decide(&rules, &v, &other, &d);
@@ -321,6 +336,11 @@ static void identities(void)
     diskk_decide(&rules, &v, NULL, &d);
     CHECK(d.action == DISKK_SKIP_RULE && d.other_disk, "no identity at all");
     read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\nusb_vendor = \"0781\"\n"
+          "usb_product = \"5567\"\nusb_serial = \"4C530001230911116025\"\n");
+    diskk_decide(&rules, &v, &id, &d);
+    CHECK(d.action == DISKK_MOUNT && d.read_only, "its disk, no access given: [all]'s read-only");
+    read1("[all]\naccess = \"read-only\"\n[volume-1A2B-3C4D]\naccess = \"normal\"\n"
+          "usb_vendor = \"0781\"\n"
           "usb_product = \"5567\"\nusb_serial = \"4C530001230911116025\"\n");
     diskk_decide(&rules, &v, &id, &d);
     CHECK(d.action == DISKK_MOUNT && !d.read_only, "its disk: writable past [all]");

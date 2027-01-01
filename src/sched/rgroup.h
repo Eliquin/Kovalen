@@ -33,7 +33,18 @@
  *    limits refuses a member, the whole group is ended - every member
  *    killed, on its next way back to user mode - and which limit it was
  *    is kept (rgroup_passed), so process 1 restarts the service by its
- *    rules and logs why. Without it a refusal is only the error.
+ *    rules and logs why. Without it a refusal is only the error. Only a
+ *    refusal the group's own actions cause counts: a handle another
+ *    program attached to a message a member receives, refused at the
+ *    handle limit, is dropped (the member sees NO_HANDLE) and never ends
+ *    the group (review of K1430, M1). A group that holds (or once held)
+ *    process 1 or a protected service (securityk, accountk: the kernel
+ *    never kills those) can't take END ON LIMIT, and such a process can't
+ *    join a group that has it (-EBUSY both ways), so "ended" always means
+ *    every member is gone (review of K1430, L4). Only root may turn END ON
+ *    LIMIT on, but any holder of the group's RIGHT_WRITE may turn it off
+ *    or loosen a limit - the same model as the memory limit and the CPU
+ *    cap (review of K1430, L3; only initk holds service groups today).
  *  - COUNTERS: CPU time, promised pages, members, periods spent capped,
  *    and the bytes its processes read from and wrote to disks (G5,
  *    rgroup_charge_io; what counts is said in block/block.c, "WHO THE
@@ -81,6 +92,9 @@ struct rgroup {
     uint32_t        process_limit;          /* members at once (K1430)    */
     uint32_t        handle_limit;           /* handles per member (K1430) */
     bool            end_on_limit;           /* see END ON LIMIT above     */
+    bool            holds_unkillable;       /* has held process 1 or a
+                                               protected service (under
+                                               lock; never cleared)       */
 
     /* END ON LIMIT's state (atomic): the limits that refused (RGROUP_
      * PASSED_*), and whether the group is to be ended (PENDING) or was
@@ -136,7 +150,13 @@ int  rgroup_set_cpu_cap(struct rgroup *g, uint32_t permille);
  * more handles keeps them (it gets no new one past the limit). */
 int  rgroup_set_process_limit(struct rgroup *g, uint32_t processes);
 int  rgroup_set_handle_limit(struct rgroup *g, uint32_t handles);
-void rgroup_set_end_on_limit(struct rgroup *g, bool end);
+/* -EBUSY when turning it on in a group that holds or held an unkillable
+ * process (see END ON LIMIT above); turning it off always works. */
+int  rgroup_set_end_on_limit(struct rgroup *g, bool end);
+/* An unkillable process (process 1, a protected service) joins: marks the
+ * group for good, or -EBUSY if it has END ON LIMIT. One step with
+ * rgroup_set_end_on_limit (the group's lock), so the two can't cross. */
+int  rgroup_join_unkillable(struct rgroup *g);
 /* A limit refused a member (RGROUP_PASSED_*): noted, and with end on
  * limit the group is marked to be ended. Atomics only: callable with any
  * lock held and interrupts off. */

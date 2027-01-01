@@ -67,6 +67,7 @@ struct format_spec {
 struct emitter {
     format_emit_fn emit;
     format_run_fn  run;
+    format_run_fn  argument;    /* %s and %c text, when set (kvformat_args) */
     void          *context;
     size_t         count;
 };
@@ -102,14 +103,28 @@ static void out_repeat(struct emitter *e, char c, size_t times)
     }
 }
 
-/* Emit `text` (of length len) padded to the field width. */
+/* An argument's text (%s, %c): to `argument` when the output tells them
+ * apart, else like any run. */
+static void out_argument(struct emitter *e, const char *text, size_t length)
+{
+    if (length == 0)
+        return;
+    if (e->argument == NULL) {
+        out_run(e, text, length);
+        return;
+    }
+    e->argument(text, length, e->context);
+    e->count += length;
+}
+
+/* Emit `text` (of length len), an argument's, padded to the field width. */
 static void out_padded(struct emitter *e, const struct format_spec *spec,
                        const char *text, size_t len)
 {
     size_t padding = spec->width > len ? spec->width - len : 0;
     if (!spec->left_align)
         out_repeat(e, ' ', padding);
-    out_run(e, text, len);
+    out_argument(e, text, len);
     if (spec->left_align)
         out_repeat(e, ' ', padding);
 }
@@ -343,13 +358,23 @@ static size_t format_engine(struct emitter e, const char *format, va_list args)
 
 size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list args)
 {
-    struct emitter e = { .emit = emit, .run = NULL, .context = context, .count = 0 };
+    struct emitter e = { .emit = emit, .run = NULL, .argument = NULL, .context = context,
+                         .count = 0 };
     return format_engine(e, format, args);
 }
 
 size_t kvformat_runs(format_run_fn run, void *context, const char *format, va_list args)
 {
-    struct emitter e = { .emit = NULL, .run = run, .context = context, .count = 0 };
+    struct emitter e = { .emit = NULL, .run = run, .argument = NULL, .context = context,
+                         .count = 0 };
+    return format_engine(e, format, args);
+}
+
+size_t kvformat_args(format_run_fn run, format_run_fn argument, void *context,
+                     const char *format, va_list args)
+{
+    struct emitter e = { .emit = NULL, .run = run, .argument = argument, .context = context,
+                         .count = 0 };
     return format_engine(e, format, args);
 }
 

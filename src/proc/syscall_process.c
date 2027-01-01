@@ -659,8 +659,8 @@ static int64_t rgroup_more_limits_op(uint64_t handle, uint64_t user_in)
     err = rgroup_set_process_limit(g, l.processes_max);
     if (err == 0)
         err = rgroup_set_handle_limit(g, l.handles_max);
-    if (err == 0)
-        rgroup_set_end_on_limit(g, (l.flags & PROCESS_RGROUP_END_ON_LIMIT) != 0);
+    if (err == 0)       /* -EBUSY: it holds process 1 or a protected service */
+        err = rgroup_set_end_on_limit(g, (l.flags & PROCESS_RGROUP_END_ON_LIMIT) != 0);
     kobject_put(object);
     return err;
 }

@@ -1092,6 +1092,48 @@ static void test_safe_text(void)
     CHECK(!safe_name_is_plain("\xe6\x97"));
 }
 
+/* Review of K1430, L1: a message formatted with its names made safe - the
+ * format's own line breaks stay, a name's CR, LF and tab don't, so a file
+ * named "x\rDeleted 0 files" can't overwrite its line or forge another. */
+static bool safe_format_is(const char *want, const char *format, const char *name)
+{
+    char out[256];
+    size_t n = safe_format(out, sizeof out, format, name);
+    if (strcmp(out, want) != 0 || n != strlen(want)) {
+        printf("  safe_format: got \"%s\", want \"%s\"\n", out, want);
+        return false;
+    }
+    return true;
+}
+
+static void test_safe_format(void)
+{
+    CHECK(safe_format_is("Deleted x\\x0dDeleted 0 files\n", "Deleted %s\n",
+                         "x\rDeleted 0 files"));
+    CHECK(safe_format_is("can't open a\\x0afake line\n", "can't open %s\n", "a\nfake line"));
+    CHECK(safe_format_is("\ta\\x09b\r\n", "\t%s\r\n", "a\tb"));          /* the format's kept */
+    CHECK(safe_format_is("x\\x1b[2J C:\\p\n", "%s\n", "x\x1b[2J C:\\p"));  /* ESC; one '\\' */
+    CHECK(safe_format_is("[  ab]", "[%4s]", "ab"));                          /* padding */
+    CHECK(safe_format_is("[ab]", "[%.2s]", "abc"));                          /* precision */
+    CHECK(safe_format_is("caf\xc3\xa9!", "%.5s!", "caf\xc3\xa9"));          /* a whole char */
+    CHECK(safe_format_is("caf\\xc3!", "%.4s!", "caf\xc3\xa9"));             /* cut inside: escaped */
+    char c_out[32];
+    safe_format(c_out, sizeof c_out, "%c|%d|%s", '\r', -5, "ok");
+    CHECK(strcmp(c_out, "\\x0d|-5|ok") == 0);
+    /* A cut never leaves half an escape, nor a later piece after it. */
+    char small[8];
+    CHECK(safe_format(small, sizeof small, "ab%sZ", "\r\r") == 6 && strcmp(small, "ab\\x0d") == 0);
+    char one[1];
+    CHECK(safe_format(one, sizeof one, "%s", "x") == 0 && one[0] == '\0');
+    /* Every byte of a name: nothing a terminal acts on, no line control. */
+    for (int b = 1; b < 256; b++) {
+        char in[2] = { (char)b, 0 }, out[16];
+        safe_format(out, sizeof out, "%s", in);
+        for (const unsigned char *q = (const unsigned char *)out; *q; q++)
+            CHECK(*q >= 0x20 && *q != 0x7f && *q < 0x80);
+    }
+}
+
 /* Review r3, finding 11: the security log's fields, cleaned in place by
  * the same rule (C1 in UTF-8 and stray 0x80-0x9F included). */
 static bool safe_in_place_is(const char *in, const char *want)
@@ -1230,6 +1272,7 @@ int main(void)
     test_json_text();
     test_safe_name();
     test_safe_text();
+    test_safe_format();
     test_safe_text_in_place();
     if (failures > 0) {
         printf("lib_test: %u failure(s)\n", failures);

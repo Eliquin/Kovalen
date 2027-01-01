@@ -943,7 +943,9 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
     }
 
     /* Then the attached handle, into OUR table. If the table is full, the
-     * object is dropped and the program sees NO_HANDLE. */
+     * object is dropped and the program sees NO_HANDLE - and a refusal at
+     * the group's handle limit is not the group's own (the sender caused
+     * it), so it never ends the group (review of K1430, M1). */
     /* An agent gets a handle only if it may hold it NOW: a kind agents
      * hold, covered by its grants - a file parked in a port queue during
      * a revocation must not come back (audit 6). Refused (recorded): the
@@ -966,8 +968,8 @@ static int64_t port_receive_common(uint64_t handle, uint64_t buffer, uint64_t ca
     }
     if (message->attached != NULL) {
         uint32_t generation = 0;
-        int h = handle_install_tagged(&me->handles, message->attached,
-                                      message->attached_rights, &generation);
+        int h = handle_install_received(&me->handles, message->attached,
+                                        message->attached_rights, &generation);
         if (h >= 0) {
             info.handle = h;
             bool fail = __atomic_load_n(&fail_attached_info_copy, __ATOMIC_ACQUIRE) &&

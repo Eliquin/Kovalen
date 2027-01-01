@@ -290,7 +290,11 @@ static void forget_live(size_t i)
  * and the CPU cap, which only holds it back. The handle, or the error:
  * a service whose limits can't be set is not started without them.
  */
-static int make_limits_group(const struct initk_service *s)
+/* `end`: the group ends when a limit refuses (END ON LIMIT). Not for a
+ * service the kernel never kills (securityk, accountk): the kernel refuses
+ * END ON LIMIT for their group (review of K1430, L4), so their limits are
+ * plain refusals, the error only. */
+static int make_limits_group(const struct initk_service *s, bool end)
 {
     struct process_rgroup_limits limits = {
         .memory_bytes = (uint64_t)s->memory_max_mib << 20,
@@ -302,7 +306,7 @@ static int make_limits_group(const struct initk_service *s)
         return group;
     struct process_rgroup_more_limits more = {
         .processes_max = s->processes_max, .handles_max = s->files_max,
-        .flags = PROCESS_RGROUP_END_ON_LIMIT,
+        .flags = end ? PROCESS_RGROUP_END_ON_LIMIT : 0,
     };
     int err = rgroup_set_more_limits(group, &more);
     if (err < 0) {
@@ -371,7 +375,8 @@ static void start_service(size_t i, uint64_t now)
     int64_t pid;
     int group = -1;
     if (initk_has_limits(s)) {
-        group = make_limits_group(s);
+        group = make_limits_group(s, !(flags & (PROCESS_SPAWN_PROTECTED |
+                                                PROCESS_SPAWN_ACCOUNT_SERVICE)));
         if (group < 0) {
             pid = group;
             log_about(i, INIT_LOG_FAIL, "initk: %s: its limits can't be set (%s): not started "

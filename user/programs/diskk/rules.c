@@ -319,6 +319,8 @@ static void read_volume(struct reader *r, const struct doc *d, const char *secti
             "(left out)", r->file, section);
         return;
     }
+    rule.access_set = access != NULL;
+    rule.mount_set = mount != NULL;
     /* A whole identity or none (K1436): a rule that names part of one
      * would bind to less than the person meant. */
     if (vendor != NULL || product != NULL || usb_serial != NULL) {
@@ -422,8 +424,11 @@ void diskk_decide(const struct diskk_rules *r, const struct volume_device *v,
      * identity - it doesn't apply, and the volume is one without a rule.
      * On its disk it decides alone, so it may mount a volume [all] says
      * waits, or make writable one [all] makes read-only: the person
-     * named the very disk. (The kernel's own gates, usbdisk=rw above all,
-     * hold whatever a rule says.)
+     * named the very disk. Only by saying so, though: what the rule
+     * leaves out (`access`, `mount`) is [all]'s, so a rule written only
+     * to choose a place widens nothing (review of K1430, L2). (The
+     * kernel's own gates, usbdisk=rw above all, hold whatever a rule
+     * says.)
      */
     if (rule != NULL && rule->bound) {
         if (id == NULL || !identity_equal(&rule->identity, id)) {
@@ -432,14 +437,16 @@ void diskk_decide(const struct diskk_rules *r, const struct volume_device *v,
         } else {
             out->rule = rule;
             out->bound = true;
-            out->by_rule = true;
-            if (rule->mount == DISKK_MOUNT_NEVER) {
+            enum diskk_mount mount = rule->mount_set ? rule->mount : r->all_mount;
+            out->by_rule = rule->mount_set;
+            if (mount == DISKK_MOUNT_NEVER) {
                 out->action = DISKK_SKIP_RULE;
                 return;
             }
             out->action = DISKK_MOUNT;
             out->place = rule->place;
-            out->read_only = rule->read_only;
+            out->read_only = rule->access_set ? rule->read_only : r->all_read_only;
+            out->by_rule = rule->access_set && rule->read_only;   /* read-only by it */
             return;
         }
     }

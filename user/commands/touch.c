@@ -100,6 +100,22 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(hostile_missing, 2, out, sizeof out) == 1 &&
                             strchr(out, 0x1b) == NULL && command_contains(out, "\\x1b[2J"),
                   "an error line's name shown as text");
+    /* A name with a carriage return and a line break (review of K1430,
+     * L1): shown as \x0d and \x0a, so it can't go back over its line
+     * ("Created 0 files") or forge another; the line's own end stays. */
+    snprintf(path, sizeof path, "%s/a\rCreated nothing\nfake", dir);
+    const char *line_name[] = { "touch", path };
+    COMMAND_CHECK(failures, command_run_capture(line_name, 2, out, sizeof out) == 0 &&
+                            strchr(out, '\r') == NULL && strchr(out, '\n') != NULL &&
+                            strchr(out, '\n')[1] == '\0' &&
+                            command_contains(out, "a\\x0dCreated nothing\\x0afake"),
+                  "a done line's CR and LF shown as text");
+    file_delete(path);
+    snprintf(path, sizeof path, "%s/b\rno\n/x", dir);
+    const char *line_missing[] = { "touch", path };
+    COMMAND_CHECK(failures, command_run_capture(line_missing, 2, out, sizeof out) == 1 &&
+                            strchr(out, '\r') == NULL && command_contains(out, "b\\x0dno\\x0a/x"),
+                  "an error line's CR and LF shown as text");
     snprintf(path, sizeof path, "%s/no/such", dir);
     const char *deep[] = { "touch", path };
     COMMAND_CHECK(failures, command_run_capture(deep, 2, out, sizeof out) == 1 &&

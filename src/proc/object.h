@@ -146,6 +146,13 @@ int  handle_close_if(struct handle_table *table, int h, const struct kobject *ex
  * handle_close_installed). */
 int  handle_install_tagged(struct handle_table *table, struct kobject *object,
                            uint32_t rights, uint32_t *generation);
+/* handle_install_tagged for a handle another program attached to a message
+ * this table's process receives: a refusal at its group's handle limit is
+ * NOT noted in the group (the receiver didn't cause it, so it can't end a
+ * group with END ON LIMIT; review of K1430, M1). -EMFILE all the same: the
+ * caller drops the object and the receiver sees NO_HANDLE. */
+int  handle_install_received(struct handle_table *table, struct kobject *object,
+                             uint32_t rights, uint32_t *generation);
 /* Undo a handle_install_tagged the program can't be told about (K889: the
  * PORT_RECEIVE info copy failed): close handle `h` through the normal
  * close path - handle_closed and handle_closed_by run, so a POSIX lock

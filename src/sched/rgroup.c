@@ -130,10 +130,30 @@ int rgroup_set_handle_limit(struct rgroup *g, uint32_t handles)
     return 0;
 }
 
-void rgroup_set_end_on_limit(struct rgroup *g, bool end)
+int rgroup_set_end_on_limit(struct rgroup *g, bool end)
 {
     check(g);
-    __atomic_store_n(&g->end_on_limit, end, __ATOMIC_RELEASE);
+    int err = 0;
+    uint64_t flags = spin_lock_irqsave(&g->lock);
+    if (end && g->holds_unkillable)
+        err = -EBUSY;                   /* a member the kernel won't kill */
+    else
+        __atomic_store_n(&g->end_on_limit, end, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&g->lock, flags);
+    return err;
+}
+
+int rgroup_join_unkillable(struct rgroup *g)
+{
+    check(g);
+    int err = 0;
+    uint64_t flags = spin_lock_irqsave(&g->lock);
+    if (__atomic_load_n(&g->end_on_limit, __ATOMIC_ACQUIRE))
+        err = -EBUSY;
+    else
+        g->holds_unkillable = true;
+    spin_unlock_irqrestore(&g->lock, flags);
+    return err;
 }
 
 void rgroup_note_passed(struct rgroup *g, uint32_t which)

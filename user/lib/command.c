@@ -66,31 +66,43 @@ void command_write(struct command *c, const void *data, size_t size)
  * with command_print and command_would, every error line, and every
  * question they ask go through safe_text (lib/safe_name.h): line breaks,
  * carriage returns and tabs stay, anything else a terminal could act on
- * is written as \xHH or \u00HH. What a command hands on as data - cat's
- * bytes, echo's words, `clip > FILE` - goes through command_write, raw;
- * the JSON escapes its own strings.
+ * is written as \xHH or \u00HH. And (review of K1430, L1) those lines
+ * are formatted with safe_vformat: the format's own line breaks stay, but
+ * a carriage return, line break or tab inside a %s or %c - a name - is
+ * written as \x0d, \x0a, \x09, so a file named "x\rDeleted 0 files"
+ * can't overwrite its line or forge another. A command's own multi-line
+ * text (its help, a report the kernel wrote) goes through
+ * command_print_text, which keeps its layout. What a command hands on as
+ * data - cat's bytes, echo's words, `clip > FILE` - goes through
+ * command_write, raw; the JSON escapes its own strings.
  */
 static size_t safe_line(const char *text, char *out, size_t size)
 {
     return safe_text(text, out, size);
 }
 
+/* A line of at most 1024 bytes before escaping (a longer one is cut). */
+#define LINE_MAX_SAFE SAFE_NAME_SIZE(1024)
+
 void command_would(struct command *c, const char *format, ...)
 {
-    char text[1024];
     va_list args;
+    if (!c->json) {
+        char safe[LINE_MAX_SAFE];
+        va_start(args, format);
+        size_t n = safe_vformat(safe, sizeof safe, format, args);
+        va_end(args);
+        command_write(c, safe, n);
+        command_write(c, "\n", 1);
+        return;
+    }
+    char text[1024];
     va_start(args, format);
     size_t n = vsnprintf(text, sizeof text, format, args);
     va_end(args);
     if (n >= sizeof text)
         n = sizeof text - 1;
     text[n] = '\0';
-    if (!c->json) {
-        char safe[SAFE_NAME_SIZE(sizeof text)];
-        command_write(c, safe, safe_line(text, safe, sizeof safe));
-        command_write(c, "\n", 1);
-        return;
-    }
     /* Inside the JSON (audit 16, M4: the plain line used to land in the
      * middle of it): an element of the array being written, or the
      * object's "would". */
@@ -105,16 +117,31 @@ void command_would(struct command *c, const char *format, ...)
 
 void command_print(struct command *c, const char *format, ...)
 {
-    char text[1024];
+    char safe[LINE_MAX_SAFE];
     va_list args;
     va_start(args, format);
-    size_t n = vsnprintf(text, sizeof text, format, args);
+    size_t n = safe_vformat(safe, sizeof safe, format, args);     /* cut if longer */
     va_end(args);
-    if (n >= sizeof text)
-        n = sizeof text - 1;            /* a line this long is cut */
-    text[n] = '\0';
-    char safe[SAFE_NAME_SIZE(sizeof text)];
-    command_write(c, safe, safe_line(text, safe, sizeof safe));
+    command_write(c, safe, n);
+}
+
+void command_print_text(struct command *c, const char *text)
+{
+    char safe[LINE_MAX_SAFE];
+    size_t length = strlen(text);
+    /* A piece at a time, never inside a UTF-8 character (a continuation
+     * byte 10xxxxxx doesn't start one). */
+    while (length > 0) {
+        size_t take = length < 1024 ? length : 1024;
+        while (take < length && take > 1 && ((unsigned char)text[take] & 0xC0) == 0x80)
+            take--;
+        char piece[1025];
+        memcpy(piece, text, take);
+        piece[take] = '\0';
+        command_write(c, safe, safe_line(piece, safe, sizeof safe));
+        text += take;
+        length -= take;
+    }
 }
 
 int command_print_secret(struct command *c, const char *text)
@@ -513,9 +540,14 @@ void json_end_array(struct command *c)
 
 static void show_help(struct command *c)
 {
-    command_print(c, "Usage: %s\n", c->usage);
-    if (c->about != NULL)
-        command_print(c, "\n%s\n", c->about);
+    command_print(c, "Usage: ");
+    command_print_text(c, c->usage);          /* its own layout (L1) */
+    command_print(c, "\n");
+    if (c->about != NULL) {
+        command_print(c, "\n");
+        command_print_text(c, c->about);
+        command_print(c, "\n");
+    }
     command_print(c, "\n  --help       this text\n");
     if (c->options & COMMAND_JSON)
         command_print(c, "  --json       the result as JSON (version 1), for programs\n");
@@ -628,14 +660,12 @@ int command_end(struct command *c)
 
 int command_usage(struct command *c, const char *format, ...)
 {
-    char text[512];
+    char text[SAFE_NAME_SIZE(512)];
     va_list args;
     va_start(args, format);
-    size_t n = vsnprintf(text, sizeof text, format, args);
+    size_t n = safe_vformat(text, sizeof text, format, args);  /* names escaped (L1) */
     va_end(args);
-    if (n >= sizeof text)
-        n = sizeof text - 1;
-    char line[1024];
+    char line[SAFE_NAME_SIZE(512) + 1024];
     size_t m = snprintf(line, sizeof line, "%s: %.*s\nUsage: %s\n", c->name, (int)n, text,
                         c->usage);
     if (m >= sizeof line)
@@ -1262,10 +1292,11 @@ void command_fail(struct command *c, const char *action, const char *path, int e
     bool whole;
     explain(path, err, why, sizeof why, true, &whole);
     size_t n;
+    /* The path (a name) with its line controls escaped (L1). */
     if (whole)
-        n = snprintf(line, sizeof line, "%s: %s", c->name, why);
+        n = safe_format(line, sizeof line, "%s: %s", c->name, why);
     else
-        n = snprintf(line, sizeof line, "%s: can't %s %s: %s", c->name, action, path, why);
+        n = safe_format(line, sizeof line, "%s: can't %s %s: %s", c->name, action, path, why);
     if (n > sizeof line - 40)
         n = sizeof line - 40;
     struct account_entry me;
@@ -1285,14 +1316,19 @@ void command_fail(struct command *c, const char *action, const char *path, int e
 
 void command_error(struct command *c, int err, const char *format, ...)
 {
-    char text[600], line[700];
+    char text[600], safe[SAFE_NAME_SIZE(600)], line[SAFE_NAME_SIZE(600) + 100];
     va_list args;
     va_start(args, format);
     size_t n = vsnprintf(text, sizeof text, format, args);
     va_end(args);
     if (n >= sizeof text)
         n = sizeof text - 1;
-    size_t m = snprintf(line, sizeof line, "%s: %s\n", c->name, text);
+    /* For the screen, its names' line controls escaped (L1); the JSON
+     * gets the text as it is (json_string escapes it). */
+    va_start(args, format);
+    safe_vformat(safe, sizeof safe, format, args);
+    va_end(args);
+    size_t m = snprintf(line, sizeof line, "%s: %s\n", c->name, safe);
     if (m >= sizeof line)
         m = sizeof line - 1;
     write_error_text(c, line, m);

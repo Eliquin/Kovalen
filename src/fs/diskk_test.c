@@ -225,14 +225,17 @@ KTEST(the_kernel_refuses_what_a_disk_service_must_not_mount)
 
 /*
  * K1436: a rule bound to a disk's whole identity (USB vendor, product and
- * serial string) admits that disk past [all] mount = "never" and
- * access = "read-only" - and only that disk: a stick with the same volume
+ * serial string) that says mount = "auto" and access = "normal" admits
+ * that disk past [all] mount = "never" and access = "read-only" (what it
+ * leaves out would be [all]'s: review of K1430, L2; diskk --selftest) -
+ * and only that disk: a stick with the same volume
  * serial but another USB serial, or none, waits as [all] says.
  */
 KTEST(diskk_admits_only_the_disk_a_rule_names_by_identity)
 {
     KCHECK_EQ(write_rules("[all]\nmount = \"never\"\naccess = \"read-only\"\n"
-                          "[volume-4B54-0005]\nplace = \"/ktmine\"\nusb_vendor = \"4b54\"\n"
+                          "[volume-4B54-0005]\nplace = \"/ktmine\"\nmount = \"auto\"\n"
+                          "access = \"normal\"\nusb_vendor = \"4b54\"\n"
                           "usb_product = \"1436\"\nusb_serial = \"KT1436MINE\"\n"), 0);
     struct block_device *mine = stick_as("usbktid1", 0x4B540005, "KT1436MINE", false);
     struct block_device *copy = stick_as("usbktid2", 0x4B540005, "KT1436COPY", false);

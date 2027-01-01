@@ -65,13 +65,13 @@ static void note_limit(const struct handle_table *table)
         rgroup_note_passed(table->group, RGROUP_PASSED_HANDLES);
 }
 
-int handle_install(struct handle_table *table, struct kobject *object, uint32_t rights)
-{
-    return handle_install_tagged(table, object, rights, NULL);
-}
-
-int handle_install_tagged(struct handle_table *table, struct kobject *object,
-                          uint32_t rights, uint32_t *generation)
+/* The one install loop. `counted`: a refusal at the group's handle limit
+ * is noted in the group (and may end it, END ON LIMIT). Only an install the
+ * process asked for itself counts; one another program caused - a handle
+ * attached to a message it receives - does not (review of K1430, M1: else
+ * anyone who can send to a limited service could end it). */
+static int install(struct handle_table *table, struct kobject *object, uint32_t rights,
+                   uint32_t *generation, bool counted)
 {
     kobject_get(object);
     uint64_t flags = spin_lock_irqsave(&table->lock);
@@ -86,10 +86,28 @@ int handle_install_tagged(struct handle_table *table, struct kobject *object,
             return i;
         }
     }
-    note_limit(table);
+    if (counted)
+        note_limit(table);
     spin_unlock_irqrestore(&table->lock, flags);
     kobject_put(object);
     return -EMFILE;
+}
+
+int handle_install(struct handle_table *table, struct kobject *object, uint32_t rights)
+{
+    return install(table, object, rights, NULL, true);
+}
+
+int handle_install_tagged(struct handle_table *table, struct kobject *object,
+                          uint32_t rights, uint32_t *generation)
+{
+    return install(table, object, rights, generation, true);
+}
+
+int handle_install_received(struct handle_table *table, struct kobject *object,
+                            uint32_t rights, uint32_t *generation)
+{
+    return install(table, object, rights, generation, false);
 }
 
 int handle_install_at(struct handle_table *table, int h, struct kobject *object,

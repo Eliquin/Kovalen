@@ -52,6 +52,11 @@ struct diskk_rule {
     char     place[DISKK_PLACE_MAX];        /* "" = the next /diskN            */
     bool     read_only;
     enum diskk_mount mount;
+    /* Whether the rule says `access` / `mount` itself. A bound rule that
+     * leaves one out takes [all]'s (review of K1430, L2): only an explicit
+     * "normal" or "auto" admits its disk past [all]. */
+    bool     access_set;
+    bool     mount_set;
 };
 
 struct diskk_rules {

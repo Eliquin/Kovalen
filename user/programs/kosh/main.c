@@ -31,18 +31,15 @@ struct kosh kosh;
 
 void kosh_error(const char *format, ...)
 {
-    char text[512];
+    /* A name inside the message is shown as text (K1445, audit 16 L3): no
+     * control byte of a hostile name reaches the terminal - nor, inside a
+     * %s, a carriage return or line break that would overwrite the line
+     * or forge another (review of K1430, L1). */
+    char safe[SAFE_NAME_SIZE(512)];
     va_list args;
     va_start(args, format);
-    size_t n = vsnprintf(text, sizeof text - 1, format, args);
+    size_t n = safe_vformat(safe, sizeof safe - 1, format, args);
     va_end(args);
-    if (n > sizeof text - 2)
-        n = sizeof text - 2;
-    text[n] = '\0';
-    /* A name inside the message is shown as text (K1445, audit 16 L3): no
-     * control byte of a hostile name reaches the terminal. */
-    char safe[SAFE_NAME_SIZE(sizeof text)];
-    n = safe_text(text, safe, sizeof safe - 1);
     safe[n++] = '\n';
     /* Handle 2 when it was redirected (abi/pipe.h): the errors go where
      * whoever started kosh asked. Otherwise the console, like the rest. */

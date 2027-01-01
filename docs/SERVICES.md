@@ -184,7 +184,16 @@ which limit it was (`PROCESS_RGROUP_PASSED`) and says so instead of the
 kill: `netk: ready -> waiting to restart (ended (passed its memory limit
 (64 MiB)); ...)`. It is a failure whatever the exit code: the restart
 rules decide, counted in the window. The CPU cap only holds the service
-back (it is never ended for it). A service whose group can't be made is
+back (it is never ended for it). Only refusals the service's own
+processes cause count: a handle another program attaches to a message
+the service receives, refused at its files limit, is dropped (the
+message arrives with `NO_HANDLE`) and never ends it (review of K1430,
+M1). The kernel never kills `securityk` or `accountk`, so their group
+can't take END ON LIMIT (`-EBUSY`; review of K1430, L4): their limits
+are plain refusals, the error only. A holder of the group's write right
+can loosen it (turn END ON LIMIT off, raise or lift a limit), as with the
+memory and CPU limits; today only `initk` holds service groups (L3). A
+service whose group can't be made is
 not started without its limits (a failed start). No shipped service has
 limits yet: each needs a measured figure on the Legion first. KTESTs
 `rgroup_limits_of_processes_and_handles_and_ending_on_a_limit` and
@@ -1414,7 +1423,9 @@ serial's text is its characters when each is printable ASCII other than
 the bytes in lower-case hex, so no two serials share a text. A bound rule is its disk's alone: on its
 disk it decides alone (it may mount a volume `[all]` leaves waiting, or
 make one writable that `[all]` makes read-only - the person named the
-very disk); on any other disk - one that copied the volume's serial, or
+very disk), but only by saying so: what it leaves out, `access` or
+`mount`, is `[all]`'s, so a rule written only to choose a `place` widens
+nothing (review of K1430, L2; `diskk --selftest`); on any other disk - one that copied the volume's serial, or
 one without a USB serial - it is not applied, the log says so, and the
 volume is one without a rule. The old form (the 32-bit serial only) is
 read as before. The kernel's own gates (`usbdisk=rw`, a write-protected

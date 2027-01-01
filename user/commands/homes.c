@@ -476,8 +476,8 @@ static int setup(const char *name)
                       "login opens it.\n", name);
     command_flush(&c);
     char prompt[96];
-    snprintf(prompt, sizeof prompt, "Type the partition's name (%s) to continue, anything "
-                                    "else to cancel: ", name);
+    safe_format(prompt, sizeof prompt, "Type the partition's name (%s) to continue, anything "
+                                       "else to cancel: ", name);
     if (!command_confirm(&c, prompt, name))
         return command_end(&c);
     struct disk_homes_request req;
@@ -815,8 +815,8 @@ static int stick_setup(const char *size_word, bool existing)
                       "then on a\nlogin opens it.\n");
     command_flush(&c);
     char prompt[96];
-    snprintf(prompt, sizeof prompt, "Type the disk's name (%s) to continue, anything else to "
-                                    "cancel: ", k.disk);
+    safe_format(prompt, sizeof prompt, "Type the disk's name (%s) to continue, anything else to "
+                                       "cancel: ", k.disk);
     if (!command_confirm(&c, prompt, k.disk))
         return command_end(&c);
     struct disk_keep_request req;

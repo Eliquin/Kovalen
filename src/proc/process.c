@@ -941,6 +941,15 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
         if (handles != 0 && handles < HANDLE_TABLE_SIZE)
             p->handles.usable = handles;
         p->handles.group = joining;
+        /* Process 1 and the protected services are never killed, so their
+         * group can't end them on a limit (review of K1430, L4). */
+        if (flags_in & (SPAWN_INIT | SPAWN_PROTECTED | SPAWN_ACCOUNT_SERVICE)) {
+            err = rgroup_join_unkillable(joining);
+            if (err < 0) {
+                process_discard(p);
+                return err;
+            }
+        }
     }
     /* Its page tables count against it and that group from the first
      * (audit MM-3): set before anything is mapped. */

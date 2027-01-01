@@ -956,7 +956,7 @@ static void do_sums(struct tc_client *client, uint64_t job)
                 json_string(&c, "blake2b", hex);
                 json_end_object(&c);
             } else {
-                command_print(&c, "%s", line);
+                command_print_text(&c, line);     /* its own line, ended; names escaped by tl_line */
             }
             lines++;
         }
