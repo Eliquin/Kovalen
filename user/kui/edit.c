@@ -967,7 +967,11 @@ int kui__act_text(kui_ui *ui, kui_id id, const char *text, size_t length, enum k
             return -ENOMEM;
         }
     }
-    if (!set_text(e, text, length, max_of(n))) {
+    /* K1344: a message the program took already may point into the box's
+     * buffer, promised to stay until the next event or kui_end: that
+     * buffer is set aside, not moved or overwritten. */
+    if (kui__edit_lend_check(ui, e, (uint32_t)length) < 0 ||
+        !set_text(e, text, length, max_of(n))) {
         kui__copy_free(own);
         kui__copy_free(before);
         return -ENOMEM;

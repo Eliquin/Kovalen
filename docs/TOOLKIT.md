@@ -266,7 +266,11 @@ error) and `.last` the task's id. `kui_task_cancel` asks it to stop (the
 work polls `kui_task_cancelled` and returns `-ECANCELED`); the message
 still comes, which is when the program may free `data`. Up to 16 at once;
 quitting cancels every task and waits for its worker, and no message comes
-after that. Lua apps have no tasks yet: a Lua state is one thread's, so a
+after that. Under `kui_run` the windows go first, then each task gets 5 s
+(K1341): a task whose work still hasn't returned (blocked in I/O, never
+asking `kui_task_cancelled`) is named in the log and the process ends there
+with the program's exit code - `kui_run` does not return, since the worker
+may still use the program's data. Lua apps have no tasks yet: a Lua state is one thread's, so a
 script's work would need a state of its own (a later step). The
 same app runs without a screen through `kui_app_create`, `kui_app_frame`,
 `kui_app_event` and `kui_app_tick`: that is how the apps' `--selftest`s

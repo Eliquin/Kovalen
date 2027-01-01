@@ -299,6 +299,11 @@ message's).
 - **Text.** The desktop's own islands' words (a file's name, an event's
   title) are made clean UTF-8 before they are sent: a broken byte becomes
   "?", a control a space, a letter cut short at the end is dropped.
+  Every island's and notification's title, body, buttons, the sender's
+  name and an agent's name are then shown as window titles are
+  (gates_clean_text, K1350): an invisible or direction-changing
+  character (a right-to-left override U+202E, a zero-width space U+200B)
+  shows as U+FFFD, so no text can make itself read as another program's.
 - **Over.** A program's islands go when it clears them, disconnects or
   dies; the bell's list keeps their last state.
 - **The stack's order.** First the privacy island, then the desktop's
@@ -308,8 +313,12 @@ message's).
   or stops being urgent moves to its place - after the redraw limit, as
   any change.
 - **Urgent** islands stay until closed. They do **not** pass Do Not
-  Disturb or "show pop-ups" off: the person's quiet wins (a per-app "may
-  break through" choice is K1320; owner, 31 December 2026: keep).
+  Disturb or "show pop-ups" off: the person's quiet wins - unless the
+  person lets that app through Do Not Disturb (K1320: Settings >
+  Notifications > Apps, "Urgent ones from NAME during Do Not Disturb",
+  off by default, the person's alone; `[urgent]` in notifications.conf).
+  Only urgent live islands pass, never past "show pop-ups" off, and never
+  an agent's program's.
 - **Ongoing** islands stay until they are over; opening the bell and
   Clear all leave them (a copy still running, a reminder waiting for an
   answer). Pop-ups off or Do Not Disturb keep them hidden, in the bell's
@@ -367,7 +376,9 @@ with "...", inside its pill).
   moved (date, start, repeat) or its reminder changed or turned off; at
   most 8 wait (one more replaces the soonest), and at most 4 reminders are
   islands at once (one more ends the oldest; its row stays in the bell). Snoozes are
-  kept in the desktop's memory and end with the session (K1321).
+  kept in desktop.conf (`[reminder_snoozes]`, K1321), so a desktop restart
+  or the next session brings them back; one more than 10 minutes late by
+  then, or a damaged line, is dropped.
 - **`notify --live`** (user/programs/notify.c): a script's or an agent's
   island for as long as the command runs - progress, a reminder, buttons,
   ongoing, urgent, an id - printing what the person does (`button N

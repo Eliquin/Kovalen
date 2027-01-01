@@ -316,6 +316,48 @@ static void free_spent(struct kui_ui *ui)
         kui__copy_free(ui->spent);
         ui->spent = next;
     }
+    while (ui->spent_blocks != NULL) {
+        struct kui__spent_block *next = ui->spent_blocks->next;
+        volatile char *wipe = ui->spent_blocks->bytes;   /* as edit.c's buffers */
+        for (uint32_t i = 0; i < ui->spent_blocks->cap; i++)
+            wipe[i] = 0;
+        free(ui->spent_blocks->bytes);
+        free(ui->spent_blocks);
+        ui->spent_blocks = next;
+    }
+    ui->spent_epoch++;                  /* every edit's lent text is over too */
+}
+
+int kui__edit_lend_check(struct kui_ui *ui, struct kui_edit *e, uint32_t need)
+{
+    if (e->text == NULL || e->lent != ui->spent_epoch + 1)
+        return 0;                       /* no taken message points into it */
+    /* Both made before anything changes: no memory leaves the box as it
+     * was. The new buffer holds `need` bytes and a NUL, so the caller's
+     * set_text doesn't allocate again. */
+    uint32_t cap = 32;
+    while (cap < need + 1)
+        cap *= 2;
+    struct kui__spent_block *b = malloc(sizeof *b);
+    char *fresh = malloc(cap);
+    if (b == NULL || fresh == NULL) {
+        free(b);
+        free(fresh);
+        return -ENOMEM;
+    }
+    memset(fresh, 0, cap);
+    /* The old block stays as it is, unmoved and unchanged, until the next
+     * event or kui_end; the edit goes on in the new one. */
+    b->bytes = e->text;
+    b->cap = e->cap;
+    b->next = ui->spent_blocks;
+    ui->spent_blocks = b;
+    e->text = fresh;
+    e->cap = cap;
+    e->len = 0;
+    e->caret = e->anchor = 0;
+    e->lent = 0;
+    return 0;
 }
 
 int32_t kui__live_text_slot(const struct kui_ui *ui, kui_id element)
@@ -3804,10 +3846,11 @@ bool kui_message(kui_ui *ui, struct kui_msg *out)
             break;
         }
         int32_t i = node_of(ui, out->element);
-        const struct kui_edit *e = i != KUI_NONE ? ui->records.slots[ui->nodes[i].record].edit
-                                                 : NULL;
+        struct kui_edit *e = i != KUI_NONE ? ui->records.slots[ui->nodes[i].record].edit : NULL;
         out->text = e != NULL && e->text != NULL ? e->text : "";
         out->text_len = e != NULL && e->text != NULL ? e->len : 0;
+        if (e != NULL && e->text != NULL)
+            e->lent = ui->spent_epoch + 1;  /* K1344: kui_act_text keeps it */
     }
     return true;
 }

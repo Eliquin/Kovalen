@@ -59,8 +59,11 @@
  * it is in the bell's list), and at most REMINDERS_LIVE are islands at
  * once (one more ends the oldest; it stays in the bell's list), so
  * reminders never fill the desktop's share of live islands that
- * Transfers needs. Snoozes live in the desktop's memory: they end with
- * the session (PLAN.md K1321).
+ * Transfers needs. Snoozes are kept in desktop.conf too (K1321, section
+ * SNOOZE_SECTION: event, day, time and what was snoozed; saved once per
+ * burst, desk_save_soon), so a desktop restart or a new session brings
+ * them back; read once at the first minute check, those more than
+ * REMINDER_LATE_S late or with a damaged line dropped.
  */
 #include "desktop.h"
 #include "calendar.h"
@@ -81,6 +84,7 @@
 #define SNOOZE_S        (10 * 60)
 #define SNOOZE_MAX      8
 #define REMINDERS_LIVE  4
+#define SNOOZE_SECTION  "reminder_snoozes"  /* desktop.conf: "s0".."s7"    */
 #define AGENDA_MAX      32
 
 /* What is under the pointer (or was pressed): a kind and an index. */
@@ -1055,6 +1059,8 @@ static void reminder_show(const struct cal_due *due, int64_t now)
         rem.live[rem.live_count++] = id;
 }
 
+static void snoozes_save(void);
+
 /* The person answered a reminder's island. Snooze: again in SNOOZE_S;
  * Dismiss, X: over (nothing to do - each reminder shows once). */
 static void reminder_event(uint64_t id, uint32_t what, uint32_t button)
@@ -1089,6 +1095,128 @@ static void reminder_event(uint64_t id, uint32_t what, uint32_t button)
     rem.snoozed[at].start = e->start;
     rem.snoozed[at].remind = e->remind;
     rem.snoozed[at].repeat = e->repeat;
+    snoozes_save();
+}
+
+/* The shell scene's swap (calendar_scene_remind, below). */
+static struct cal_store saved_store;
+static bool saved_ready, scene_on;
+
+/* K1321: the snoozes in `set` (desktop.conf), one key each: "EVENT DAY AT
+ * YEAR-MONTH-DAY START REMIND REPEAT"; an empty slot's key removed. */
+static void snoozes_save_to(struct settings *set)
+{
+    for (int k = 0; k < SNOOZE_MAX; k++) {
+        char key[8], line[96];
+        snprintf(key, sizeof key, "s%d", k);
+        if (rem.snoozed[k].event == 0) {
+            (void)settings_remove(set, SNOOZE_SECTION, key);   /* -ENOENT: none */
+            continue;
+        }
+        snprintf(line, sizeof line, "%u %lld %lld %d-%u-%u %d %d %u", rem.snoozed[k].event,
+                 (long long)rem.snoozed[k].day, (long long)rem.snoozed[k].at,
+                 (int)rem.snoozed[k].date.year, (unsigned)rem.snoozed[k].date.month,
+                 (unsigned)rem.snoozed[k].date.day, (int)rem.snoozed[k].start,
+                 (int)rem.snoozed[k].remind, (unsigned)rem.snoozed[k].repeat);
+        (void)settings_set_string(set, SNOOZE_SECTION, key, line);
+    }
+}
+
+static void snoozes_save(void)
+{
+    if (scene_on || desktop.settings == NULL)
+        return;                         /* the shell scene: never written */
+    snoozes_save_to(desktop.settings);
+    desk_save_soon();                   /* a failure: kept in memory, retried */
+}
+
+/* The next field of `*p` up to `stop` (or the end) as a number: false if
+ * empty, too long or not a whole number. */
+static bool snooze_field(const char **p, char stop, int64_t *out)
+{
+    char field[24];
+    size_t n = 0;
+    while ((*p)[n] != '\0' && (*p)[n] != stop) {
+        if (n + 1 >= sizeof field)
+            return false;
+        field[n] = (*p)[n];
+        n++;
+    }
+    field[n] = '\0';
+    if (n == 0 || !parse_int(field, out))
+        return false;
+    *p += n;
+    if (**p == stop && stop != '\0')
+        (*p)++;
+    return true;
+}
+
+/* One saved snooze read back: false for a line that isn't one (hostile or
+ * damaged files are read, never trusted: every number in its range). */
+static bool snooze_parse(const char *line, uint32_t *event, int64_t *day, int64_t *at,
+                         struct cal_date *date, int16_t *start, int16_t *remind,
+                         uint8_t *repeat)
+{
+    int64_t ev, d, when, year, month, mday, st, rm, rp;
+    const char *p = line;
+    if (line == NULL || strlen(line) > 90 || !snooze_field(&p, ' ', &ev) ||
+        !snooze_field(&p, ' ', &d) || !snooze_field(&p, ' ', &when) ||
+        !snooze_field(&p, '-', &year) || !snooze_field(&p, '-', &month) ||
+        !snooze_field(&p, ' ', &mday) || !snooze_field(&p, ' ', &st) ||
+        !snooze_field(&p, ' ', &rm) || !snooze_field(&p, '\0', &rp) || *p != '\0')
+        return false;
+    if (ev <= 0 || ev > UINT32_MAX || year < CAL_YEAR_MIN || year > CAL_YEAR_MAX ||
+        month < 1 || month > 12 || mday < 1 || mday > 31 || st < INT16_MIN || st > INT16_MAX ||
+        rm < INT16_MIN || rm > INT16_MAX || rp < 0 || rp > 255 || d < INT32_MIN ||
+        d > INT32_MAX)
+        return false;
+    struct cal_date dd = cal_date_make((int32_t)year, (int)month, (int)mday);
+    if (!cal_date_valid(dd))
+        return false;
+    *event = (uint32_t)ev;
+    *day = d;
+    *at = when;
+    *date = dd;
+    *start = (int16_t)st;
+    *remind = (int16_t)rm;
+    *repeat = (uint8_t)rp;
+    return true;
+}
+
+/* K1321: the snoozes saved in `set`, as of `now`: one more than
+ * REMINDER_LATE_S late (the desktop was off meanwhile) is not worth
+ * showing, and one further ahead than a snooze can be is damaged; both
+ * dropped, as are lines that aren't snoozes. True if any was dropped
+ * (the file then wants saving). */
+static bool snoozes_load_from(struct settings *set, int64_t now)
+{
+    bool dropped = false;
+    memset(rem.snoozed, 0, sizeof rem.snoozed);
+    for (int k = 0; k < SNOOZE_MAX; k++) {
+        char key[8];
+        snprintf(key, sizeof key, "s%d", k);
+        const char *line = settings_get_string(set, SNOOZE_SECTION, key, NULL);
+        if (line == NULL)
+            continue;
+        uint32_t event;
+        int64_t day, at;
+        struct cal_date date;
+        int16_t start, remind;
+        uint8_t repeat;
+        if (!snooze_parse(line, &event, &day, &at, &date, &start, &remind, &repeat) ||
+            at < now - REMINDER_LATE_S || at > now + SNOOZE_S + 60) {
+            dropped = true;
+            continue;
+        }
+        rem.snoozed[k].event = event;
+        rem.snoozed[k].day = day;
+        rem.snoozed[k].at = at;
+        rem.snoozed[k].date = date;
+        rem.snoozed[k].start = start;
+        rem.snoozed[k].remind = remind;
+        rem.snoozed[k].repeat = repeat;
+    }
+    return dropped;
 }
 
 /* Snoozed reminders whose time came: shown again, if the event is still
@@ -1096,12 +1224,14 @@ static void reminder_event(uint64_t id, uint32_t what, uint32_t button)
  * its reminder neither changed nor turned off - and still has that day. */
 static void snoozes_check(int64_t now)
 {
+    bool ended = false;
     for (int k = 0; k < SNOOZE_MAX; k++) {
         if (rem.snoozed[k].event == 0 || rem.snoozed[k].at > now)
             continue;
         uint32_t event = rem.snoozed[k].event;
         int64_t day = rem.snoozed[k].day;
         rem.snoozed[k].event = 0;
+        ended = true;
         for (int i = 0; i < store.count; i++) {
             const struct cal_event *e = &store.events[i];
             if (e->id != event)
@@ -1115,15 +1245,14 @@ static void snoozes_check(int64_t now)
             break;
         }
     }
+    if (ended)
+        snoozes_save();                 /* shown (or gone): not again */
 }
 
 /* The shell scene's (islandscene.c): `e` as if it were the calendar's
  * only event, its reminder for `day` shown as of `now`; the snoozes
  * looked at as of `now`; everything put back. The store is swapped, never
  * written: the scene runs without the events file. */
-static struct cal_store saved_store;
-static bool saved_ready, scene_on;
-
 void calendar_scene_remind(struct cal_event *e, int64_t day, int64_t now)
 {
     if (!scene_on) {
@@ -1174,6 +1303,9 @@ static void reminders_check(void)
         store_open();
         rem.shown_until = now - 60;     /* the minute that just began      */
         reminders_changed(now);
+        /* K1321: the snoozes an earlier desktop kept */
+        if (desktop.settings != NULL && snoozes_load_from(desktop.settings, now))
+            snoozes_save();
     } else if (cal_store_refresh(&store) != 0) {
         reminders_changed(now);         /* changed (or unreadable: retried) */
         if (popup.kind == POPUP_CALENDAR)
@@ -1237,3 +1369,69 @@ uint64_t calendar_tick(uint64_t next)
     uint64_t until = 1000 - desktop.now % 1000;
     return until < next ? until : next;
 }
+
+/* ------------------------------------------------------------ self-test -- */
+
+#define CHECK SELFTEST_CHECK
+
+void calendar_snoozes_selftest(struct settings *set)
+{
+    int64_t now = 1798700000;           /* 31 December 2026 */
+    memset(rem.snoozed, 0, sizeof rem.snoozed);
+    rem.snoozed[0].event = 7;
+    rem.snoozed[0].day = 20818;
+    rem.snoozed[0].at = now + 300;
+    rem.snoozed[0].date = cal_date_make(2026, 12, 31);
+    rem.snoozed[0].start = 600;
+    rem.snoozed[0].remind = 15;
+    rem.snoozed[0].repeat = 2;
+    rem.snoozed[3].event = 9;           /* an all-day one: a negative start */
+    rem.snoozed[3].day = 20819;
+    rem.snoozed[3].at = now - 60;       /* just due */
+    rem.snoozed[3].date = cal_date_make(2027, 1, 1);
+    rem.snoozed[3].start = -1;
+    rem.snoozed[3].remind = 0;
+    rem.snoozed[3].repeat = 0;
+    rem.snoozed[5].event = 11;          /* the desktop was off for an hour */
+    rem.snoozed[5].day = 20818;
+    rem.snoozed[5].at = now - 3600;
+    rem.snoozed[5].date = cal_date_make(2026, 12, 30);
+    snoozes_save_to(set);
+    CHECK(settings_save(set) == 0, "the snoozes saved");
+    memset(rem.snoozed, 0, sizeof rem.snoozed);
+    CHECK(snoozes_load_from(set, now), "the late one dropped");
+    CHECK(rem.snoozed[0].event == 7 && rem.snoozed[0].day == 20818 &&
+              rem.snoozed[0].at == now + 300 && cal_same(rem.snoozed[0].date,
+                                                         cal_date_make(2026, 12, 31)) &&
+              rem.snoozed[0].start == 600 && rem.snoozed[0].remind == 15 &&
+              rem.snoozed[0].repeat == 2, "a snooze read back whole");
+    CHECK(rem.snoozed[3].event == 9 && rem.snoozed[3].start == -1 &&
+              rem.snoozed[3].at == now - 60, "a just-due all-day one read back");
+    CHECK(rem.snoozed[5].event == 0 && calendar_snoozed() == 2,
+          "more than REMINDER_LATE_S late: not brought back (%d kept)", calendar_snoozed());
+    /* saved again: the dropped one's key goes */
+    snoozes_save_to(set);
+    CHECK(settings_get_string(set, SNOOZE_SECTION, "s5", NULL) == NULL, "its key removed");
+    /* hostile lines: none taken */
+    static const char *const bad[] = {
+        "0 1 1798700000 2026-12-31 0 0 0",          /* no event 0 */
+        "7 1 1798700000 2026-02-30 0 0 0",          /* no 30 February */
+        "7 1 1798700000 2026-12-31 99999 0 0",      /* past int16 */
+        "7 1 1798700000 2026-12-31 0 0 300",        /* past a repeat's byte */
+        "7 1 1798700000 2026-12-31 0 0",            /* a field short */
+        "7 1 1798700000 2026-12-31 0 0 0 0",        /* one too many */
+        "7 1 1798700000 2026-12-31 0 0 0x",         /* not a number */
+        "7  1 1798700000 2026-12-31 0 0 0",         /* an empty field */
+        "7 1 99999999999999999999 2026-12-31 0 0 0", /* too long a number */
+        "7 1 1798701000 2026-12-31 0 0 0",          /* further ahead than a snooze */
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        settings_set_string(set, SNOOZE_SECTION, "s1", bad[i]);
+        memset(rem.snoozed, 0, sizeof rem.snoozed);
+        bool dropped = snoozes_load_from(set, now);
+        CHECK(dropped && rem.snoozed[1].event == 0, "a bad line refused: %s", bad[i]);
+    }
+    settings_remove(set, SNOOZE_SECTION, "s1");
+    memset(rem.snoozed, 0, sizeof rem.snoozed);
+}
+#undef CHECK
