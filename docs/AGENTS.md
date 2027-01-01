@@ -250,10 +250,15 @@ what each part of a path reaches with the private folder beside it, by
 the driver's own identity of the entry, and refuses any other name for
 it (`vfs_private_alias_locked`, fs/vfs.c; audit 17 review M-1, K1691).
 A file in one is never handed to an agent either: a handle it receives
-through a port, one left to its program at a start, and the files and
-mappings a revocation judges are checked by the path the file is at now
-with both rules (`vfs_file_place_private`), so a program of the person's
-that opened `SEARCH~1/index` can't pass it on (review M1). The identity
+through a port, and each one left to its program at a start (from a
+parent of another account or agent: always; K1704) are checked with both
+rules at the path they were opened at, which must still name that very
+file - moved or replaced since, refused (`vfs_file_place_private`,
+K1705); so a program of the person's that opened `SEARCH~1/index`, or a
+file since moved into `.search`, can't pass it on. A revocation judges
+open files the same way, and mappings by the path their cache was first
+opened at. Nobody can give a file in such a folder a second name (a hard
+link elsewhere would put it under another grant; K1706). The identity
 check is asked only when a grant would allow, not at all on file
 systems where an entry has one name (ext4, the RAM file system), and
 which folders hold a private name is kept for a few folders until a name
