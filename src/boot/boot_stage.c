@@ -595,13 +595,31 @@ static int contained_worker(void *argument)
     return 0;
 }
 
+/* Tests: the next `n` worker threads are refused, as when RAM is out. */
+static uint32_t threads_to_refuse;          /* __atomic */
+
+void boot_stage_test_refuse_threads(uint32_t n)
+{
+    __atomic_store_n(&threads_to_refuse, n, __ATOMIC_RELEASE);
+}
+
+static bool refuse_thread(void)
+{
+    uint32_t left = __atomic_load_n(&threads_to_refuse, __ATOMIC_ACQUIRE);
+    while (left > 0)
+        if (__atomic_compare_exchange_n(&threads_to_refuse, &left, left - 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return true;
+    return false;
+}
+
 size_t boot_stage_contain_from(struct boot_stage_contained *runs, size_t count,
                                uint64_t start_ms)
 {
     /* Every worker first, so they run side by side; then the waits, each
      * until its own deadline from `start_ms` (the stage's start, for a
      * stage's workers: so its waits end by the stage's deadline). */
-    bool inline_run[BOOT_STAGE_WORKERS_MAX] = { false };
+    bool not_started[BOOT_STAGE_WORKERS_MAX] = { false };
     KASSERT(count <= BOOT_STAGE_WORKERS_MAX);
     for (size_t i = 0; i < count; i++) {
         struct boot_stage_contained *run = &runs[i];
@@ -614,28 +632,30 @@ size_t boot_stage_contain_from(struct boot_stage_contained *runs, size_t count,
         spin_unlock_irqrestore(&lock, flags);
         char name[THREAD_NAME_MAX];
         ksnprintf(name, sizeof name, "boot: %s", run->record.name);
-        struct thread *t = thread_create(name, contained_worker, run);
+        struct thread *t = refuse_thread() ? NULL : thread_create(name, contained_worker, run);
         if (t == NULL) {
-            inline_run[i] = true;
+            /* No memory for a thread. It used to run here, in the boot
+             * thread, without its time limit - and the storage and
+             * network stages come before rescue is possible, so one hung
+             * controller then stopped the boot for good (outside review
+             * of kernel.c, 1 January 2027). Left out instead: its devices
+             * stay off, the boot goes on, and the record says it never
+             * ran (abandoned below, never finished). The system stick is
+             * on USB, which is not a contained stage. */
+            not_started[i] = true;
+            klog_warn("Boot stage: %s: no thread for its worker (out of memory): not started, "
+                      "its devices stay off; the boot goes on", run->record.name);
             continue;
         }
         thread_detach(t);
-    }
-    for (size_t i = 0; i < count; i++) {
-        if (!inline_run[i])
-            continue;
-        /* No memory for a thread: the work still has to happen. Here, as
-         * before stages were contained - only its time limit is lost (the
-         * others' are not: they already run). */
-        klog_warn("Boot stage: %s: no thread for its worker (out of memory); it runs in the "
-                  "boot thread, without a time limit", runs[i].record.name);
-        (void)contained_worker(&runs[i]);
     }
     size_t finished = 0;
     for (size_t i = 0; i < count; i++) {
         struct boot_stage_contained *run = &runs[i];
         uint64_t due = start_ms + run->deadline_ms, now = timer_uptime_ms();
-        if (due > now)
+        if (not_started[i])
+            ;                           /* nothing runs it: no wait */
+        else if (due > now)
             (void)semaphore_down_timeout(&run->done, due - now);
         else
             (void)semaphore_trydown(&run->done);

@@ -324,6 +324,13 @@ size_t boot_stage_contain_all(struct boot_stage_contained *runs, size_t count);
 size_t boot_stage_contain_from(struct boot_stage_contained *runs, size_t count,
                                uint64_t start_ms);
 
+/* A worker whose thread can't be made (no RAM) is not run at all - never
+ * in the caller's thread, where its deadline couldn't hold: its record
+ * ends abandoned and never finished, and it is not waited for (outside
+ * review of kernel.c, 1 January 2027). The tests make the next `n`
+ * worker threads fail so (0: none). */
+void boot_stage_test_refuse_threads(uint32_t n);
+
 /* One run: the same, named `name`, with `deadline_ms`; true if it
  * finished in time. */
 bool boot_stage_contain(struct boot_stage_contained *run, const char *name,

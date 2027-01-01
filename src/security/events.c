@@ -15,9 +15,9 @@
  * WHY APPEND-ONLY
  * Nobody - root included - can change or delete what is in the log: the
  * file is in the security store (store.c refuses every change but the
- * service's), and the service only ever appends. (Today the VFS does not
- * yet ask store.c, PLAN.md debt K50: until it does, root's programs can
- * still change the file, and only file permissions keep others out.)
+ * service's), and the service only ever appends. (The VFS asks store.c
+ * before every change - K50, done in v0.2 - so root's programs are
+ * refused too.)
  * Programs may ADD a line
  * (SECURITY_REPORT), but the kernel writes who they are in front of it,
  * so a program can't pass for the kernel.
