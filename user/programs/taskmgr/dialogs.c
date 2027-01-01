@@ -17,6 +17,10 @@
  *                      the session rests on (critical, the session's, the
  *                      accounts'): initk does it at once;
  *   Add a startup app  a command line to type (startup_page.c checks it);
+ *                      an agent may fill it in for the person, but Add
+ *                      (and Run below) acts only on a command the person
+ *                      was shown: an agent's change not drawn yet refuses
+ *                      the press (audit 17 review M-3, K1693);
  *   Run new task       a command line to start now, as the person (main.c's
  *                      app_run_command checks it, then the kernel). Its Run
  *                      button is the person's only: starting programs is
@@ -87,6 +91,10 @@ static struct {
     /* Run new task: "Create this task with administrative privileges"
      * (K539) - through the system's root dialog. */
     bool     as_root;
+    /* Audit 17 review M-3 (K1693): an agent changed the command since the
+     * box was last drawn. The person's Add or Run then acts on text they
+     * never saw: refused until a frame shows it (add_box, run_box). */
+    bool     agent_text_unseen;
 } dlg;
 
 const char *dialog_command(void)
@@ -178,6 +186,7 @@ void dialog_add_startup(void)
 {
     dlg.command[0] = '\0';
     dlg.problem[0] = '\0';
+    dlg.agent_text_unseen = false;
     opened(DIALOG_ADD);
 }
 
@@ -579,6 +588,7 @@ static void add_box(kui_ui *ui)
     static const char hint[] = "The program and its arguments, as in a terminal: \"notepad "
                                "/home/you/todo.txt\". Only programs Kovalen trusts can start.";
     open_box(ui, "Add a startup app", PROPS_W, 250, "Add a startup app");
+    dlg.agent_text_unseen = false;      /* this frame shows the command */
     kui_text(ui, hint, KUI_KEY("hint"), .width = KUI_GROW, .flags = KUI_WRAP,
              .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, hint, PROPS_W - 48)),
              .color = KUI_TOKEN(KUI_C_TEXT_2));
@@ -603,6 +613,7 @@ static void run_box(kui_ui *ui)
                                "terminal: \"notepad /home/you/todo.txt\". It runs as you; "
                                "only programs in a trusted place can start.";
     open_box(ui, "Run new task", PROPS_W, 282, "Run new task");
+    dlg.agent_text_unseen = false;      /* this frame shows the command */
     kui_text(ui, hint, KUI_KEY("hint"), .width = KUI_GROW, .flags = KUI_WRAP,
              .height = KUI_FIXED(wrapped_h(ui, KUI_F_BODY, hint, PROPS_W - 48)),
              .color = KUI_TOKEN(KUI_C_TEXT_2));
@@ -709,6 +720,24 @@ static void primary(void)
     }
 }
 
+/* Audit 17 review M-3 (K1693): the person's Add or Run acts on the
+ * command they were shown. kui hands update every queued message before
+ * the next view, so an agent's text queued in the same turn as the
+ * person's press would otherwise replace what the person read - a
+ * startup app with the person's rights at every later login, outside
+ * the agent's grants. An agent's change not yet drawn refuses the press,
+ * saying so; the next frame shows the new text and the person decides
+ * again. false: go on. */
+static bool refuse_unseen_agent_text(void)
+{
+    if ((dlg.kind != DIALOG_ADD && dlg.kind != DIALOG_RUN) || !dlg.agent_text_unseen)
+        return false;
+    snprintf(dlg.problem, sizeof dlg.problem,
+             "An assistant changed the command just now. Check it, then press %s again.",
+             dlg.kind == DIALOG_ADD ? "Add" : "Run");
+    return true;
+}
+
 /* The boxes whose main button only the person may press. */
 static bool dialog_person_only(enum dialog_kind kind)
 {
@@ -745,7 +774,8 @@ bool dialog_update(const struct kui_msg *m)
             refuse_not_person();
             return true;
         }
-        primary();
+        if (!refuse_unseen_agent_text())
+            primary();
         return true;
     case MSG_DLG_CANCEL:
         dialog_close();
@@ -781,6 +811,9 @@ bool dialog_update(const struct kui_msg *m)
         if (m->text != NULL) {
             size_t n = m->text_len < sizeof dlg.command - 1 ? m->text_len
                                                             : sizeof dlg.command - 1;
+            if (m->source == KUI_SOURCE_AGENT &&
+                (n != strlen(dlg.command) || memcmp(dlg.command, m->text, n) != 0))
+                dlg.agent_text_unseen = true;   /* K1693: not drawn yet */
             memcpy(dlg.command, m->text, n);
             dlg.command[n] = '\0';
         }
@@ -790,7 +823,7 @@ bool dialog_update(const struct kui_msg *m)
              * agent's submit is not a way around them; audit 17 H1). */
             if (m->source != KUI_SOURCE_PERSON)
                 refuse_not_person();
-            else
+            else if (!refuse_unseen_agent_text())
                 primary();
         } else
             dlg.problem[0] = '\0';

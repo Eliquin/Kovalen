@@ -522,6 +522,28 @@ static void test_discard_after_failed_save(void)
     settings_close(s);
     EXPECT(settings_discard(NULL), -EINVAL);
     remove_files(DOMAIN);
+    /* Audit 17 review L-6 (K1698): a reload that fails (-EAGAIN: another
+     * program's save holds the lock, a crash left .old) shows the values
+     * last read, not the defaults. */
+    EXPECT(write_text(FILE_PATH, "[x]\nkept = 1\n", 13), 0);
+    s = settings_open(DOMAIN);
+    settings_set_lock_wait(s, 20);
+    EXPECT(settings_set_int(s, "x", "kept", 7), 0);
+    EXPECT(write_text(FILE_PATH ".old", "[x]\nkept = 1\n", 13), 0);
+    EXPECT(file_delete(FILE_PATH), 0);
+    int held = file_open(FILE_PATH ".lock", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    EXPECT(held >= 0, 1);
+    EXPECT(settings_discard(s), -EAGAIN);
+    EXPECT(settings_dirty(s), 0);
+    EXPECT(settings_get_int(s, "x", "kept", 0), 1);    /* the last read, not 0 */
+    if (held >= 0)
+        handle_close(held);
+    (void)file_delete(FILE_PATH ".lock");
+    settings_refresh(s);                                /* .old comes back */
+    EXPECT(settings_get_int(s, "x", "kept", 0), 1);
+    EXPECT(file_there(FILE_PATH), 1);
+    settings_close(s);
+    remove_files(DOMAIN);
 }
 
 /* Files that aren't settings files are used as "no settings", never

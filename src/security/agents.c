@@ -354,8 +354,27 @@ int agent_file_check(const struct cred *c, struct filesystem *fs, const char *re
 {
     if (!write && system_image(fs))
         return 0;
+    /* The private folders by what a path reaches, not only how it is
+     * spelled (audit 17 review M-1, K1691): "SEARCH~1" on FAT is
+     * ".search". Asked first, with no spinlock held (it calls the
+     * driver); an answer it can't give refuses. */
+    int alias = vfs_private_alias_locked(fs, relative);
     uint64_t serial = fs->serial;       /* the caller holds fs->lock */
-    uint64_t flags = spin_lock_irqsave(&agents_lock);
+    uint64_t flags;
+    if (alias != 0) {
+        char where[sizeof ((struct agent_record *)0)->target];
+        ksnprintf(where, sizeof where, "%s:/%s", fs->type != NULL ? fs->type : "?", relative);
+        flags = spin_lock_irqsave(&agents_lock);
+        bool gone = lookup_locked(c->agent) == NULL;
+        spin_unlock_irqrestore(&agents_lock, flags);
+        record(c->agent, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ,
+               -EACCES, gone ? AGENT_RULE_REMOVED : AGENT_RULE_FOLDER_OUTSIDE, 0, c->uid, where,
+               gone ? "refused: no such agent (removed)"
+               : alias > 0 ? "refused: the person's alone (another name for it), no grant covers it"
+                           : "refused: couldn't tell whether it is the person's alone");
+        return -EACCES;
+    }
+    flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(c->agent);
     bool timed = a != NULL && a->timed > 0;
     spin_unlock_irqrestore(&agents_lock, flags);

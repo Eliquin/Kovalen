@@ -10,9 +10,18 @@
  * hand an agent the names in ~/Private, on a USB stick, in /vault - more
  * than any grant it was given. So no grant covers a folder of these names
  * (checked by path component, case folded where the file system ignores
- * case), and neither is a file in one handed to an agent: it is the
- * person's alone. The record says so (AGENT_RULE_FOLDER_OUTSIDE with its
- * own words).
+ * case): it is the person's alone. The record says so
+ * (AGENT_RULE_FOLDER_OUTSIDE with its own words).
+ *
+ * A NAME IS NOT THE FOLDER (audit 17 review M-1): FAT gives ".search" the
+ * 8.3 alias "SEARCH~1", NTFS keeps DOS names, and a lookup answers to
+ * both. So the VFS also asks what a path's parts reach: a part that opens
+ * the same entry as a private name beside it is refused like the name
+ * itself (vfs_private_alias_locked, fs/vfs.c), on every file system.
+ * Handles: a file handed to an agent (PORT_RECEIVE) and the revocation's
+ * closing are judged by the path it was opened at (vfs_file_place) with
+ * the same name rule; an agent can't open one through an alias, and the
+ * person's own programs open the index by its name.
  *
  * One list for both sides: the kernel's grant check (security/agents.c)
  * and the programs that keep such a folder (Search names its folder from
@@ -27,12 +36,21 @@
 
 #define AGENT_PRIVATE_SEARCH ".search"      /* Search's index: every name */
 
+/* The private names, `*count` of them. */
+static inline const char *const *agent_private_names(size_t *count)
+{
+    static const char *const names[] = { AGENT_PRIVATE_SEARCH };
+    *count = sizeof names / sizeof names[0];
+    return names;
+}
+
 /* Is `name` (one path component, `length` bytes, not '\0'-ended) one of
  * the private folders? */
 static inline bool agent_private_name(const char *name, size_t length, bool ignore_case)
 {
-    static const char *const names[] = { AGENT_PRIVATE_SEARCH };
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+    size_t count;
+    const char *const *names = agent_private_names(&count);
+    for (size_t i = 0; i < count; i++) {
         const char *p = names[i];
         size_t k = 0;
         for (; k < length && p[k] != '\0'; k++) {

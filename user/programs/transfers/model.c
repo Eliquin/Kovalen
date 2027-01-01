@@ -746,6 +746,11 @@ int tw_file_act(struct transfers *t, uint32_t item, uint8_t action)
     const struct tx_job_record *job = tw_chosen(t);
     if (job == NULL)
         return -ENOENT;
+    /* Item numbers are the job's own: a press drawn for another job must
+     * not reach this one's file of the same number (audit 17 review L-1,
+     * K1694). */
+    if (!tw_pressed_on_shown(t, word))
+        return -ESTALE;
     int err;
     const struct tx_file_record *f = pressed_file(t, item, MSG_FILE_ACT, action, word, &err);
     if (f == NULL)
@@ -760,6 +765,8 @@ int tw_decide(struct transfers *t, uint32_t item, uint8_t decision)
     const struct tx_job_record *job = tw_chosen(t);
     if (job == NULL)
         return -ENOENT;
+    if (!tw_pressed_on_shown(t, tw_decision_word(decision)))
+        return -ESTALE;                 /* drawn for another job (K1694) */
     int err;
     const struct tx_file_record *f = pressed_file(t, item, MSG_DECIDE, decision,
                                                   tw_decision_word(decision), &err);
@@ -775,6 +782,8 @@ int tw_decide_all(struct transfers *t, uint8_t reason, uint8_t decision)
     const struct tx_job_record *job = tw_chosen(t);
     if (job == NULL)
         return -ENOENT;
+    if (!tw_pressed_on_shown(t, tw_decision_word(decision)))
+        return -ESTALE;                 /* drawn for another job (K1694) */
     /* By reason, not by the group's place: the groups are counted again
      * at each refresh (audit 17 M2). */
     const struct tw_group *g = NULL;

@@ -163,6 +163,11 @@ bool     paste_should_ask(const char *text, size_t length);
  * bytes (on a character's boundary, "..." after), for the question; at
  * most size - 1 bytes and a '\0'. The length. */
 size_t   paste_preview(const char *text, size_t length, char *out, size_t size);
+/* A paste stopped after `at` of its `length` bytes: how many bytes from
+ * `at` finish the character begun before it (0-3; 0 at a boundary), so a
+ * stop never leaves a lone lead byte in the shell's line (audit 17 review
+ * L-5, K1697). The text is clean UTF-8 (paste_clean). */
+size_t   paste_char_tail(const char *text, size_t length, size_t at);
 
 /* ================================================================ find == */
 

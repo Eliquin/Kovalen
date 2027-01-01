@@ -82,9 +82,22 @@ int mag_save(struct mag *m, struct settings *prefs)
 void mag_keep(struct mag *m)
 {
     int err = mag_save(m, m->prefs);
-    if (err < 0)
+    m->save_failed = err < 0;
+    if (err == 0)
+        return;
+    /* Said once: no new try until the sizes change again (audit 17 review
+     * L-2, K1695: a full or read-only /config woke the Magnifier every
+     * 1.5 s). A refusal of the lens already said stays first. */
+    if (m->notice[0] == '\0') {
         snprintf(m->notice, sizeof m->notice, "The lens's size wasn't kept: %s.",
                  error_name(err));
+    } else {
+        char both[MAG_NOTICE_MAX];
+        int n = snprintf(both, sizeof both, "%s The size wasn't kept: %s.", m->notice,
+                         error_name(err));
+        if (n > 0 && (size_t)n < sizeof both)
+            strlcpy(m->notice, both, sizeof m->notice);
+    }
 }
 
 const char *mag_title(const struct mag *m)
@@ -124,6 +137,7 @@ void mag_set_width(struct mag *m, int64_t width)
     if (w != m->width) {
         m->width = w;
         m->dirty = true;
+        m->save_failed = false;         /* a new change: a new try */
         mag_ask(m);
     }
 }
@@ -134,6 +148,7 @@ void mag_set_height(struct mag *m, int64_t height)
     if (h != m->height) {
         m->height = h;
         m->dirty = true;
+        m->save_failed = false;         /* a new change: a new try */
         mag_ask(m);
     }
 }
@@ -144,6 +159,7 @@ void mag_set_zoom_index(struct mag *m, int64_t index)
     if (z != m->zoom_pct) {
         m->zoom_pct = z;
         m->dirty = true;
+        m->save_failed = false;         /* a new change: a new try */
         mag_ask(m);
     }
 }
@@ -179,5 +195,6 @@ void mag_person_keys(struct mag *m, bool on, int32_t width, int32_t height, uint
         m->height = h;
         m->zoom_pct = z;
         m->dirty = true;
+        m->save_failed = false;         /* a new change: a new try */
     }
 }

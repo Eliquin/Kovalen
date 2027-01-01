@@ -1001,6 +1001,56 @@ static void test_window(void)
         win_step(a);
     }
 
+    /* Audit 17 review L-4 (K1696): a read of the layout that fails while
+     * the disk keeps its plug is not "the disk changed". The dialog stays,
+     * says it couldn't read the layout, and OK waits; a later read that
+     * works clears the words. */
+    {
+        app.message[0] = '\0';
+        app.message_error = false;
+        CHECK_EQ(kui_post(a, MSG_ACTION, ACT_NEW_TABLE), 0);
+        win_step(a);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        if (app.dlg.typed != NULL) {
+            int f = app.dlg.field_count - 1;
+            CHECK_EQ(act(a, dialog_part("field", f, "box"), KUI_ACT_FOCUS), 0);
+            win_text(a, app.dlg.typed, (uint32_t)strlen(app.dlg.typed));
+        }
+        app.have_layout = false;                /* read_layout's failure */
+        app.layout_plug = 0;
+        app.read_plug = DISKS_FILL_PLUG;        /* ... on the same disk */
+        app.read_error = -EIO;
+        disks_layout_loaded();
+        win_step(a);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        CHECK(strstr(app.dlg.error, "Couldn't read the disk's layout again") != NULL);
+        CHECK(strstr(app.message, "changed while the dialog was open") == NULL);
+        CHECK_EQ(act(a, dialog_part("buttons", -1, "ok"), KUI_ACT_PRESS), 0);
+        win_step(a);
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);  /* OK waits */
+        CHECK(!app.job_active);
+        app.have_layout = true;                 /* read again */
+        app.layout_plug = DISKS_FILL_PLUG;
+        app.read_error = 0;
+        disks_layout_loaded();
+        CHECK_EQ(app.dlg.kind, DLG_NEW_TABLE);
+        CHECK(app.dlg.error[0] == '\0');
+        /* The same failure with another plug is a changed disk. */
+        app.have_layout = false;
+        app.layout_plug = 0;
+        app.read_plug = DISKS_FILL_PLUG + 1;
+        app.read_error = -EIO;
+        disks_layout_loaded();
+        CHECK_EQ(app.dlg.kind, DLG_NONE);
+        CHECK(strstr(app.message, "changed while the dialog was open") != NULL);
+        app.have_layout = true;
+        app.layout_plug = DISKS_FILL_PLUG;
+        app.read_plug = 0;
+        app.read_error = 0;
+        app.message[0] = '\0';
+        win_step(a);
+    }
+
     /* The person's alone (audit 17, D4): an agent can't press a dialog's
      * OK, type the confirming name or start an action that erases data -
      * kui refuses it by the element's person-only mark, and a message that

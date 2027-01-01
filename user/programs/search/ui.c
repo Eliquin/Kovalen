@@ -116,6 +116,7 @@ static void top(kui_ui *ui)
         kui_field(ui, app.text, KUI_KEY("query"), .variant = KUI_FIELD_SEARCH,
                   .width = KUI_GROW, .height = KUI_FIXED(FIELD_H), .msg = MSG_QUERY,
                   .max_length = QUERY_MAX - 1, .name = "Search",
+                  .flags = KUI_PERSON_ONLY,     /* the person's query (audit 17 review M-2) */
                   .placeholder = "Search files and folders  (words, !not, a|b, *.txt, ext:png, path:)");
     }
     /* the list's width, for the columns (an invisible line) */

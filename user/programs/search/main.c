@@ -855,19 +855,21 @@ static void on_tray(const struct kui_msg *m)
 /* What only the person may do in Search (audit 17 F5, L11; AGENTS.md):
  * open a result (it may be a program: it would run with the person's
  * rights), open its folder, copy its path or name out, show its
- * properties. An agent may type a query and read what the window shows,
- * never act on a result - those names reach past any folder it was
- * granted (a query interface filtered by its grants is K1667). The
- * results list and the menu are KUI_PERSON_ONLY too (ui.c). */
+ * properties - and (audit 17 review M-2, K1692) type a query: the results
+ * name files everywhere, past any folder an agent was granted, so an
+ * agent choosing what to look for could list what the kernel's rule on
+ * ~/.search keeps from it. An agent may read what the person's own
+ * search shows; a query interface filtered by its grants is K1667. The
+ * box, the results list and the menu are KUI_PERSON_ONLY too (ui.c); the
+ * settings window refuses an agent by itself (options_update). */
 static bool agent_refused(const struct kui_msg *m)
 {
     switch (m->msg) {
     case MSG_COMMAND:
     case MSG_PICK:
     case MSG_KEYS:
-        return true;
     case MSG_QUERY:
-        return m->value == KUI_EDIT_SUBMIT;     /* Enter opens */
+        return true;
     default:
         return false;
     }
@@ -1395,6 +1397,17 @@ int search_window_selftest(void)
         settle(a);
         expect(app.launches == before && strcmp(app.launched, launched) == 0 &&
                !app.menu_open, "an agent's open, copy and Enter do nothing");
+        /* Audit 17 review M-2 (K1692): nor does it choose what to look
+         * for - the results name files past its grants. */
+        char query_before[sizeof app.text];
+        strlcpy(query_before, app.text, sizeof query_before);
+        am = (struct kui_msg){ .size = sizeof am, .msg = MSG_QUERY, .value = KUI_EDIT_CHANGED,
+                               .text = ".", .text_len = 1, .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &am);
+        settle(a);
+        expect(strcmp(app.text, query_before) == 0, "an agent's query is refused");
+        expect(kui_act_text(ui, ui_field_id(), ".", 1, KUI_SOURCE_AGENT, 7) == -EACCES,
+               "the box is for the person");
         static char meaning[65536];
         kui_meaning(ui, meaning, sizeof meaning);
         expect(strstr(meaning, "for=person") != NULL, "the results say for=person");
@@ -1427,6 +1440,35 @@ int search_window_selftest(void)
     kui_app_deliver(a, &flip);
     settle(a);
     expect(app.prefs.hidden != hidden && app.want_walk, "Hidden files: on, and index again");
+    /* Audit 17 review M-2 (K1692): what Search collects is the person's
+     * choice. An agent's switch, refresh, Index now, Remove (a left-out
+     * place, or the last folder: the whole computer) and Add change
+     * nothing; its page change is only a look. */
+    {
+        struct search_prefs kept = app.prefs;
+        app.want_walk = false;
+        uint32_t agent_msgs[] = { MSG_OPT_SWITCH_0 + 0, MSG_OPT_SWITCH_0 + 1,
+                                  MSG_OPT_SWITCH_0 + 4, MSG_OPT_REFRESH_0, MSG_OPT_INDEX_NOW,
+                                  MSG_OPT_REMOVE_0, MSG_OPT_ADD };
+        for (size_t i = 0; i < sizeof agent_msgs / sizeof agent_msgs[0]; i++) {
+            struct kui_msg am = { .size = sizeof am, .msg = agent_msgs[i], .value = 1,
+                                  .window = w, .source = KUI_SOURCE_AGENT };
+            kui_app_deliver(a, &am);
+        }
+        struct kui_msg af = { .size = sizeof af, .msg = MSG_OPT_FIELD, .value = KUI_EDIT_SUBMIT,
+                              .text = "/res", .text_len = 4, .window = w,
+                              .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &af);
+        settle(a);
+        expect(memcmp(&kept, &app.prefs, sizeof kept) == 0 && !app.want_walk,
+               "an agent changes none of Search's settings");
+        kui_ui *oui = kui_window_ui(a, w);
+        static char options_meaning[32768];
+        if (oui != NULL)
+            kui_meaning(oui, options_meaning, sizeof options_meaning);
+        expect(oui != NULL && strstr(options_meaning, "for=person") != NULL,
+               "the settings' choices say for=person");
+    }
     expect(ow != NULL, "its elements");
     press_key(a, w, KUI_KEY_TAB, KUI_MOD_CTRL);
     settle(a);

@@ -18,6 +18,7 @@
 #include "proc/programs.h"
 #include "security/security.h"
 #include "security/agents.h"
+#include "security/agent_private.h"
 #include "mm/kheap.h"
 #include "mm/pmm.h"
 #include "lib/string.h"
@@ -357,6 +358,118 @@ static int agent_check(struct filesystem *fs, const char *relative, const struct
                        bool write)
 {
     return c->agent == 0 ? 0 : agent_file_check(c, fs, relative, write);
+}
+
+/*
+ * Lock held. Is the entry at `a` the entry at `b` (both exist)? The
+ * driver's own opens compared by identity, as the confined lookups do
+ * (beneath_check_locked): FAT's node, NTFS's record number. 1 same, 0
+ * not, or -ENOMEM / -EIO. The kernel's own look: no permission check,
+ * not counted as an open.
+ */
+static int same_entry_locked(struct filesystem *fs, const char *a, const char *b)
+{
+    struct vfs_file *probe = kzalloc(2 * sizeof *probe);
+    if (probe == NULL)
+        return -ENOMEM;
+    for (int i = 0; i < 2; i++) {
+        probe[i].fs = fs;
+        probe[i].flags = FILE_READ;
+        mutex_init(&probe[i].lock, "alias check");
+    }
+    int result = fs->ops->open(fs, a, FILE_READ, &probe[0]);
+    if (result == 0) {
+        result = fs->ops->open(fs, b, FILE_READ, &probe[1]);
+        if (result == 0) {
+            /* Both open at once: a node freed by the first close can't
+             * come back at the same address as the second. */
+            result = probe[0].type == probe[1].type &&
+                     vfs_file_identity(&probe[0]) == vfs_file_identity(&probe[1]);
+            fs->ops->close(&probe[1]);
+        }
+        fs->ops->close(&probe[0]);
+    }
+    kfree(probe);
+    if (result == -ENOENT || result == -ENOTDIR)
+        result = 0;                     /* gone between the stat and here */
+    return result;
+}
+
+/*
+ * Lock held (audit 17 review M-1, K1691). The agents' rule on private
+ * folders compares a path's SPELLING (security/agent_private.h). But a
+ * name is not the folder: FAT answers to ".search" and to its 8.3 alias
+ * "SEARCH~1" alike (fat.c, entry_named), NTFS to a DOS name, so the
+ * spelled rule alone lets "~/SEARCH~1/index" through a grant on the home.
+ * Here the rule holds for what the spelling REACHES, on every file
+ * system: for each part of the path, if its folder holds an entry of a
+ * private name, and the part is spelled otherwise, the two are opened and
+ * their identities compared. Where no private folder exists that is one
+ * stat per part, and only agents pay it (agent_file_check).
+ */
+int vfs_private_alias_locked(struct filesystem *fs, const char *relative)
+{
+    size_t count;
+    const char *const *names = agent_private_names(&count);
+    size_t length = strlen(relative);
+    if (length >= FILE_PATH_MAX)
+        return -ENAMETOOLONG;
+    char *beside = kmalloc(2 * FILE_PATH_MAX);  /* the private name's path */
+    if (beside == NULL)
+        return -ENOMEM;
+    char *part = beside + FILE_PATH_MAX;        /* the path up to this part */
+    int result = 0;
+    size_t i = 0;
+    while (result == 0 && i < length) {
+        while (i < length && relative[i] == '/')
+            i++;
+        size_t start = i;
+        while (i < length && relative[i] != '/')
+            i++;
+        if (i == start)
+            break;
+        /* Spelled as a private name: the spelled rule's (it refuses). */
+        if (agent_private_name(relative + start, i - start, true))
+            continue;
+        memcpy(part, relative, i);
+        part[i] = '\0';
+        size_t parent = start;
+        while (parent > 0 && relative[parent - 1] == '/')
+            parent--;
+        for (size_t k = 0; k < count && result == 0; k++) {
+            size_t name_length = strlen(names[k]);
+            if (parent + 1 + name_length >= FILE_PATH_MAX)
+                continue;               /* no such path can exist */
+            memcpy(beside, relative, parent);
+            size_t n = parent;
+            if (n > 0)
+                beside[n++] = '/';
+            memcpy(beside + n, names[k], name_length + 1);
+            struct file_info info;
+            int err = fs->ops->stat(fs, beside, &info);
+            if (err == -ENOENT || err == -ENOTDIR)
+                continue;               /* no private folder here */
+            if (err < 0) {
+                result = err;           /* can't tell: the caller refuses */
+                break;
+            }
+            struct file_info mine;
+            err = fs->ops->stat(fs, part, &mine);
+            if (err == -ENOENT || err == -ENOTDIR) {
+                i = length;             /* a new name: nothing below it */
+                break;
+            }
+            if (err < 0) {
+                result = err;
+                break;
+            }
+            if (mine.type != info.type || mine.type == FILE_TYPE_LINK)
+                continue;               /* a link's target was judged */
+            result = same_entry_locked(fs, beside, part);
+        }
+    }
+    kfree(beside);
+    return result;
 }
 
 static int check_traverse(struct filesystem *fs, const char *relative, const struct cred *c)

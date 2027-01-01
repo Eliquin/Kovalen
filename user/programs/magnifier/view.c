@@ -113,7 +113,8 @@ void mag_update(kui_app *app, void *state, const struct kui_msg *msg, void *user
     }
     /* Audit 17 L15: changed sizes are kept a moment after the last change
      * (one save for a slider's drag), so a killed Magnifier loses nothing. */
-    if (m->dirty && m->prefs != NULL && m->save_timer <= 0 && msg->msg != MSG_CLOSE) {
+    if (m->dirty && !m->save_failed && m->prefs != NULL && m->save_timer <= 0 &&
+        msg->msg != MSG_CLOSE) {
         int id = kui_timer_start(app, MSG_SAVE, MAG_SAVE_DELAY_MS, false);
         if (id > 0)
             m->save_timer = id;

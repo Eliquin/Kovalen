@@ -39,6 +39,7 @@
  *   security_logs_rotate_keeping_old_copies
  */
 #include "test/ktest.h"
+#include "test/ktest_disk.h"
 #include "security/agents.h"
 #include "security/security.h"
 #include "proc/process.h"
@@ -376,6 +377,99 @@ KTEST(agent_grant_never_covers_the_search_index)
     KCHECK_EQ(open_as(&f, 0, IN "/.search/index", FILE_READ), 0);
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     teardown();
+}
+
+/* Audit 17 review M-1 (K1691): a name is not the folder. FAT gives
+ * ".search" the 8.3 alias "SEARCH~1" and finds the entry by either, so a
+ * rule on spellings alone let "IN/SEARCH~1/index" through a grant on IN.
+ * The kernel compares what the parts reach (vfs_private_alias_locked):
+ * every spelling of the alias is refused - reading, listing, writing,
+ * creating inside, renaming it away - while a real folder "SEARCH" beside
+ * it (another entry) and the rest of IN stay the agent's. exFAT, with no
+ * aliases, is the control: there "SEARCH~1" is simply not there. */
+static void alias_case(struct ktest_context *ktest_ctx, enum ktest_fs kind, const char *mount)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    struct ktest_volume v;
+    int err = ktest_volume_make(&v, kind, kind == KTEST_FS_FAT32 ? "ktagfat" : "ktagexf",
+                                40u * 2048, mount);       /* FAT32 needs 65525 clusters */
+    if (err == 0)
+        err = ktest_volume_mount(&v);
+    KCHECK_EQ(err, 0);
+    if (err != 0) {
+        teardown();
+        return;
+    }
+    char in[64], path[128], to[128];
+    ksnprintf(in, sizeof in, "%s/IN", mount);
+    KCHECK_EQ(vfs_mkdir(in), 0);
+    static const char *const dirs[] = { ".search", "SEARCH", "other" };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        ksnprintf(path, sizeof path, "%s/%s", in, dirs[i]);
+        KCHECK_EQ(vfs_mkdir(path), 0);
+        ksnprintf(path, sizeof path, "%s/%s/index", in, dirs[i]);
+        struct vfs_file *file;
+        int made = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+        KCHECK_EQ(made, 0);
+        if (made == 0)
+            vfs_close(file);
+    }
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktag-alias", f.uid, UID_ROOT, &id), 0);
+    char grant[96];
+    ksnprintf(grant, sizeof grant, "write %s", in);
+    KCHECK(grant_text(id, grant) > 0);
+    /* The rest of IN, and a real folder named like the alias's basis. */
+    ksnprintf(path, sizeof path, "%s/other/index", in);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), 0);
+    ksnprintf(path, sizeof path, "%s/SEARCH/index", in);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), 0);
+    ksnprintf(path, sizeof path, "%s/.search/index", in);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), -EACCES);
+    /* (The volume's entries are root's, so the person's writes here are
+     * refused by their modes too: the reads and the listing are what
+     * show the rule; the record below says it decided.) */
+    static const char *const aliases[] = { "SEARCH~1", "search~1", "Search~1" };
+    int want = kind == KTEST_FS_FAT32 ? -EACCES : -ENOENT;
+    for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
+        ksnprintf(path, sizeof path, "%s/%s/index", in, aliases[i]);
+        KCHECK_EQ(open_as(&f, id, path, FILE_READ), want);
+        KCHECK_EQ(open_as(&f, id, path, FILE_WRITE), want);
+        ksnprintf(path, sizeof path, "%s/%s/new", in, aliases[i]);
+        KCHECK_EQ(open_as(&f, id, path, FILE_WRITE | FILE_CREATE), want);
+        ksnprintf(path, sizeof path, "%s/%s", in, aliases[i]);
+        KCHECK_EQ(open_as(&f, id, path, FILE_READ | FILE_DIRECTORY), want);
+    }
+    /* Moved away under another name it would be an ordinary folder. */
+    ksnprintf(path, sizeof path, "%s/SEARCH~1", in);
+    ksnprintf(to, sizeof to, "%s/taken", in);
+    struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+    int moved = vfs_rename(path, to);
+    cred_set_current(saved);
+    if (kind == KTEST_FS_FAT32) {
+        KCHECK_EQ(moved, -EACCES);
+        KCHECK(has_detail(id, "another name for it"));
+    } else {
+        KCHECK(moved < 0);                  /* not there at all */
+        KCHECK(!has_detail(id, "another name for it"));
+    }
+    /* The person still reaches it by either name. */
+    ksnprintf(path, sizeof path, "%s/.search/index", in);
+    KCHECK_EQ(open_as(&f, 0, path, FILE_READ), 0);
+    if (kind == KTEST_FS_FAT32) {
+        ksnprintf(path, sizeof path, "%s/SEARCH~1/index", in);
+        KCHECK_EQ(open_as(&f, 0, path, FILE_READ), 0);
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    ktest_volume_drop(&v);
+    teardown();
+}
+
+KTEST(agent_grant_never_covers_the_search_index_by_another_name)
+{
+    alias_case(ktest_ctx, KTEST_FS_FAT32, "/tmp/ktagfat");
+    alias_case(ktest_ctx, KTEST_FS_EXFAT, "/tmp/ktagexf");
 }
 
 /* ------------------------------------------------------ from a program -- */

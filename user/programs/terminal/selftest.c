@@ -533,6 +533,19 @@ static void test_paste(void)
     check_int("a long line cut before a character it would split",
               PASTE_PREVIEW_COLUMNS - 1 + 3, (long)strlen(preview));
     check("... with \"...\"", strcmp(preview + PASTE_PREVIEW_COLUMNS - 1, "...") == 0);
+    /* Audit 17 review L-5 (K1697): a paste stopped inside a character
+     * sends the rest of that character first, never a lone lead byte. */
+    static const char mixed[] = "a\xC3\xA9\xF0\x9F\x98\x80z";
+    size_t ml = sizeof mixed - 1;
+    check_int("at the start: nothing to finish", 0, (long)paste_char_tail(mixed, ml, 0));
+    check_int("after a: a boundary", 0, (long)paste_char_tail(mixed, ml, 1));
+    check_int("inside \u00e9: its last byte", 1, (long)paste_char_tail(mixed, ml, 2));
+    check_int("after \u00e9: a boundary", 0, (long)paste_char_tail(mixed, ml, 3));
+    check_int("after the emoji's lead byte: three", 3, (long)paste_char_tail(mixed, ml, 4));
+    check_int("after two of its bytes: two", 2, (long)paste_char_tail(mixed, ml, 5));
+    check_int("one byte left of it", 1, (long)paste_char_tail(mixed, ml, 6));
+    check_int("at the end: nothing", 0, (long)paste_char_tail(mixed, ml, ml));
+    check_int("a text cut short stops at its end", 1, (long)paste_char_tail(mixed, 3, 2));
     struct prefs p;
     prefs_defaults(&p);
     check("the paste question is on by default", p.paste_warning);

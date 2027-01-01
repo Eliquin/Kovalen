@@ -736,6 +736,20 @@ static void test_window(void)
         fake.files_count = saved_count;
         tw_tick(&t, true);
         step(a);
+        /* Audit 17 review L-1 (K1694): item numbers are per job. A file
+         * button or decision drawn while another job was shown never
+         * reaches this job's file of the same number. */
+        {
+            uint64_t shown = t.viewed_job;
+            int acts = fake.acts;
+            t.viewed_job = 12;              /* the last frame showed job 12 */
+            CHECK(tw_decide(&t, 6, TJ_DECIDE_RETRY) == -ESTALE);
+            CHECK(tw_decide_all(&t, TJ_REASON_CONFLICT, TJ_DECIDE_KEEP_BOTH) == -ESTALE);
+            CHECK(tw_file_act(&t, 8, TX_FILE_SKIP) == -ESTALE);
+            CHECK(fake.acts == acts && strstr(t.notice, "another job") != NULL);
+            t.viewed_job = shown;
+            CHECK(tw_decide(&t, 6, TJ_DECIDE_RETRY) == 0 && fake.acts == acts + 1);
+        }
     }
     /* Audit 17 L2: Pause and Resume are the button's word, for the job the
      * window showed; Cancel's "Keep what is done" for the job asked about. */

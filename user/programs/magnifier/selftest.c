@@ -376,9 +376,34 @@ static void test_settings(void)
         mag_init(&m, prefs);
         CHECK(m.width == 730 && m.height == 410);
     }
-    settings_close(prefs);
     char path[FILE_PATH_MAX];
     snprintf(path, sizeof path, "%s/magnifier.conf", root);
+    /* Audit 17 review L-2 (K1695): a save that fails is said once and not
+     * tried again every 1.5 s; the next change tries again. (The folder
+     * gone: every save fails.) */
+    a = headless(&m);
+    CHECK(a != NULL);
+    if (a != NULL) {
+        (void)file_delete(path);
+        (void)dir_delete(root);
+        struct kui_msg msg = { .size = sizeof msg, .msg = MSG_WIDTH, .value = 650,
+                               .source = KUI_SOURCE_PERSON };
+        CHECK(kui_app_deliver(a, &msg));
+        int timer = m.save_timer;
+        CHECK(m.dirty && timer > 0);
+        msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_SAVE, .value = timer,
+                                .source = KUI_SOURCE_PROGRAM };
+        CHECK(kui_app_deliver(a, &msg));
+        CHECK(m.dirty && m.save_failed && m.save_timer == 0);    /* no new timer */
+        CHECK_HAS(m.notice, "wasn't kept");
+        msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_HEIGHT, .value = 450,
+                                .source = KUI_SOURCE_PERSON };
+        CHECK(kui_app_deliver(a, &msg));
+        CHECK(!m.save_failed && m.save_timer > 0);                /* a change: a try */
+        kui_app_destroy(a);
+        (void)dir_create(root);
+    }
+    settings_close(prefs);
     (void)file_delete(path);
     (void)dir_delete(root);
 }

@@ -169,8 +169,10 @@ bool settings_refresh(struct settings *s);
  * failed, so what the program shows (and a later save writes) is what is
  * in the file, not a change the person was told was not saved (audit 17,
  * M1). 0; -EINVAL (NULL); -ENOMEM or -EAGAIN (a save in progress): the
- * changes are dropped all the same, the defaults show until the next
- * settings_refresh reads the file. */
+ * changes are dropped all the same, and the values of the text last read
+ * show until the next settings_refresh reads the file (audit 17 review
+ * L-6; only when even that text can't be parsed for want of memory, the
+ * defaults). */
 int settings_discard(struct settings *s);
 
 /* Are settings kept across restarts (/config on a disk)? */

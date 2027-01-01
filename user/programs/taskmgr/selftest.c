@@ -951,6 +951,26 @@ static void test_accounts_merge(void)
     CHECK(table[0].uid == 1000 && table[1].uid == 0 && table[2].uid == 1001);
 }
 
+/* Audit 17 review L-7 (K1699): a uid no account names (a deleted
+ * account's program) reads the accounts once, not at every sample. */
+static void test_unknown_uid_reads_once(void)
+{
+    const uint32_t nobody = 0xFFFFFF00u;
+    monitor_load_accounts();
+    monitor_accounts_new_sample();
+    uint32_t before = monitor_account_reads();
+    CHECK_STR(monitor_user_name(nobody), "");
+    for (int i = 0; i < 10; i++) {
+        monitor_accounts_new_sample();
+        CHECK_STR(monitor_user_name(nobody), "");
+        CHECK_STR(monitor_user_name(nobody + 1), "");
+    }
+    /* one read for each new unknown uid, and at most one for the
+     * ACCOUNTS_EVERY read - not one a sample */
+    CHECK(monitor_account_reads() - before <= 3);
+    CHECK_STR(monitor_user_name(0), "root");            /* root still named */
+}
+
 static void test_formatting(void)
 {
     char text[32];
@@ -2532,6 +2552,40 @@ static void test_window(void)
         CHECK_STR(dialog_problem(), "Only the person can add a startup app from here.");
         CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
     }
+    /* Audit 17 review M-3 (K1693): the person's Add acts on what the box
+     * showed. An agent's text queued in the same turn as the person's
+     * press (no frame between) refuses the press, saying so; once a
+     * frame has shown it, the person's press acts on it. */
+    {
+        struct kui_msg typed = { .size = sizeof typed, .msg = MSG_DLG_FIELD,
+                                 .value = KUI_EDIT_CHANGED, .text = "a", .text_len = 1,
+                                 .source = KUI_SOURCE_PERSON };
+        CHECK(dialog_update(&typed));
+        win_redraw(a);
+        struct kui_msg evil = { .size = sizeof evil, .msg = MSG_DLG_FIELD,
+                                .value = KUI_EDIT_CHANGED, .text = "evil", .text_len = 4,
+                                .source = KUI_SOURCE_AGENT, .agent = 7 };
+        struct kui_msg ok = { .size = sizeof ok, .msg = MSG_DLG_OK,
+                              .source = KUI_SOURCE_PERSON };
+        CHECK(dialog_update(&evil));
+        CHECK(dialog_update(&ok));
+        CHECK_STR(dialog_command(), "evil");
+        CHECK(strstr(dialog_problem(), "An assistant changed the command just now") != NULL);
+        CHECK_EQ(dialog_open_kind(), DIALOG_ADD);
+        /* Enter in the box is the same press. */
+        struct kui_msg enter = { .size = sizeof enter, .msg = MSG_DLG_FIELD,
+                                 .value = KUI_EDIT_SUBMIT, .text = "evil", .text_len = 4,
+                                 .source = KUI_SOURCE_PERSON };
+        CHECK(dialog_update(&enter));
+        CHECK(strstr(dialog_problem(), "An assistant changed the command just now") != NULL);
+        win_redraw(a);                      /* the box now shows "evil" */
+        CHECK(dialog_update(&ok));
+        CHECK(strstr(dialog_problem(), "Can't add it") != NULL);    /* it acted */
+        /* The same agent text again is no change: nothing unseen. */
+        CHECK(dialog_update(&evil));
+        CHECK(dialog_update(&ok));
+        CHECK(strstr(dialog_problem(), "Can't add it") != NULL);
+    }
     /* the person's Enter adds (here: the scene has no file to save in) */
     CHECK_EQ(win_act(a, field, KUI_ACT_FOCUS, KUI_SOURCE_PERSON), 0);
     win_key(a, KUI_KEY_ENTER, 0);
@@ -2681,6 +2735,7 @@ int selftest_run(void)
     test_memory_composition();
     test_formatting();
     test_accounts_merge();
+    test_unknown_uid_reads_once();
     test_groups();
     test_kernel_threads();
     test_services();

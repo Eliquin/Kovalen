@@ -490,6 +490,16 @@ static void paste_stop(struct tab *t, const char *why)
 {
     if (t->paste == NULL)
         return;
+    /* The character begun is finished first (audit 17 review L-5, K1697):
+     * a lone lead byte before the person's key would be invalid UTF-8 in
+     * the shell's line. A ring with no room for these few bytes has none
+     * for the key either. */
+    size_t tail = paste_char_tail(t->paste, t->paste_length, t->paste_sent);
+    if (tail > 0 && !t->ended && t->shell >= 0) {
+        long n = terminal_write(t->shell, t->paste + t->paste_sent, tail, TERMINAL_INPUT_TEXT);
+        if (n > 0)
+            t->paste_sent += (size_t)n < tail ? (size_t)n : tail;
+    }
     char text[160];
     snprintf(text, sizeof text, "%s %zu of %zu bytes were not pasted.", why,
              t->paste_length - t->paste_sent, t->paste_length);

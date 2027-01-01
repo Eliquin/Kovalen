@@ -87,6 +87,9 @@ struct mag {
     uint32_t zoom_pct;
     char     notice[MAG_NOTICE_MAX];/* a refusal or a change, in words   */
     bool     dirty;                 /* sizes to save                     */
+    bool     save_failed;           /* the last save failed: no new try
+                                       until the sizes change again (audit
+                                       17 review L-2, K1695)             */
     struct settings *prefs;         /* where they are kept (NULL: nowhere)*/
     int      save_timer;            /* the pending save's timer, or 0     */
 };

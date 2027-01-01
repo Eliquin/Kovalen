@@ -237,6 +237,12 @@ struct disks_app {
     uint64_t layout_plug;           /* the described disk's plug number
                                      * (abi/disk.h, THAT VERY DISK): jobs
                                      * go to that disk only (review r3) */
+    /* The last read's plug number even when its layout couldn't be read
+     * (the same before and after; 0: no answer, or the disk is gone), and
+     * that read's error (0: read). A dialog whose disk still has its plug
+     * stays open through a read that failed (audit 17 review L-4, K1696). */
+    uint64_t read_plug;
+    int      read_error;
     struct item items[ITEM_MAX];    /* table rows (with extended containers) */
     size_t   item_count;
     int      item;                  /* selected row, -1                      */

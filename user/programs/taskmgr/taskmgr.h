@@ -745,6 +745,14 @@ void monitor_load_accounts(void);
  * changes to another uid - rows point at these names. The new count. */
 size_t accounts_merge(struct account_entry *table, size_t count, size_t max,
                       struct account_entry *fresh, size_t n);
+/* A uid's account name ("" unknown), reading the table again at most once
+ * a sample and not again for a uid the last read didn't name (audit 17
+ * review L-7). monitor_accounts_new_sample starts a sample (and reads
+ * every ACCOUNTS_EVERY samples); monitor_account_reads counts the reads
+ * (the self-test's). */
+const char *monitor_user_name(uint32_t uid);
+void     monitor_accounts_new_sample(void);
+uint32_t monitor_account_reads(void);
 /* A microsecond clock (the time-stamp counter, calibrated by sample.c),
  * for measuring how long drawing and sampling take; 0 until calibrated. */
 uint64_t monitor_micros(void);

@@ -153,3 +153,14 @@ size_t paste_preview(const char *text, size_t length, char *out, size_t size)
     out[n] = '\0';
     return n;
 }
+
+size_t paste_char_tail(const char *text, size_t length, size_t at)
+{
+    size_t tail = 0;
+    /* Continuation bytes (10xxxxxx) at `at` belong to the character begun
+     * before it; a clean text has at most three. */
+    while (at > 0 && at + tail < length && tail < 3 &&
+           ((unsigned char)text[at + tail] & 0xC0) == 0x80)
+        tail++;
+    return tail;
+}

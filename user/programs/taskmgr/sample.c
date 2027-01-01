@@ -160,6 +160,13 @@ static size_t account_count;
 #define ACCOUNTS_EVERY 30               /* samples between two reads (below) */
 static bool accounts_read_this_sample;
 static uint32_t samples_since_accounts;
+/* uids the last read didn't name (audit 17 review L-7, K1699): a program
+ * of a deleted account, say. Each reads the table again only once, not
+ * every sample while it runs; every read clears them. */
+#define UNKNOWN_UIDS_MAX 16
+static uint32_t unknown_uids[UNKNOWN_UIDS_MAX];
+static size_t unknown_uid_count;
+static uint32_t account_reads;          /* SYS_ACCOUNT_LIST calls (tests) */
 
 /* The rows point at these names (proc_row.user), so the table is kept a
  * slot per uid: read again, a known uid's name is written in place (a
@@ -189,6 +196,8 @@ size_t accounts_merge(struct account_entry *table, size_t count, size_t max,
 void monitor_load_accounts(void)
 {
     samples_since_accounts = 0;
+    unknown_uid_count = 0;
+    account_reads++;
     long n = account_list(fresh, ACCOUNT_LIST_MAX);
     size_t count = n > 0 ? (size_t)(n > ACCOUNT_LIST_MAX ? ACCOUNT_LIST_MAX : n) : 0;
     account_count = accounts_merge(accounts, account_count, ACCOUNT_LIST_MAX, fresh, count);
@@ -199,20 +208,41 @@ void monitor_load_accounts(void)
  * uid not in the table reads the table again, at most once a sample
  * (sample_programs clears the flag), and every ACCOUNTS_EVERY samples it
  * is read anyway, so a renamed account is not shown by its old name for
- * long. Still unknown: "" (the table shows "uid N", --json null). */
+ * long. Still unknown: "" (the table shows "uid N", --json ""). */
 
-static const char *user_name(uint32_t uid)
+const char *monitor_user_name(uint32_t uid)
 {
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0; i < account_count; i++)
             if (accounts[i].uid == uid)
                 return accounts[i].name;
+        for (size_t i = 0; i < unknown_uid_count; i++)
+            if (unknown_uids[i] == uid)
+                return "";              /* not named by the last read */
         if (accounts_read_this_sample)
             break;
         monitor_load_accounts();
         accounts_read_this_sample = true;
     }
+    /* Still unknown after this sample's read: not asked again until the
+     * next read (a new uid, or ACCOUNTS_EVERY). A full list asks again. */
+    if (accounts_read_this_sample && unknown_uid_count < UNKNOWN_UIDS_MAX)
+        unknown_uids[unknown_uid_count++] = uid;
     return "";
+}
+
+void monitor_accounts_new_sample(void)
+{
+    accounts_read_this_sample = false;
+    if (++samples_since_accounts >= ACCOUNTS_EVERY) {
+        monitor_load_accounts();
+        accounts_read_this_sample = true;
+    }
+}
+
+uint32_t monitor_account_reads(void)
+{
+    return account_reads;
 }
 
 /* ----------------------------------------- extra facts, once per pid -- */
@@ -333,11 +363,7 @@ static void forget_extras(const struct proc_row *rows, size_t count)
 
 static void sample_programs(struct monitor *m, uint64_t now)
 {
-    accounts_read_this_sample = false;
-    if (++samples_since_accounts >= ACCOUNTS_EVERY) {
-        monitor_load_accounts();
-        accounts_read_this_sample = true;
-    }
+    monitor_accounts_new_sample();
     long n = process_list(raw_list, PROCESS_LIST_MAX);
     if (n < 0) {
         m->list_error = (int)n;         /* keep showing the last good list */
@@ -373,7 +399,7 @@ static void sample_programs(struct monitor *m, uint64_t now)
         r->handles = e->handles;
         r->cpu_time_ms = e->cpu_time_ms;
         r->start_ms = e->start_ms;
-        r->user = user_name(e->uid);
+        r->user = monitor_user_name(e->uid);
         const struct process_details *answer = NULL;
         if (m->want_io || m->want_band) {
             answer = sample_details(r, m->want_io, m->want_band);

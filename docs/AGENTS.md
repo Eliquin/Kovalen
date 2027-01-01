@@ -244,8 +244,14 @@ every file the person can see, on every disk, so a grant on the home
 would hand an agent the names in `~/Private`, on a USB stick, in
 `/vault`. No grant covers a path that passes through a folder of such a
 name (compared without case), not even a grant naming the folder itself,
-and a file in one is never handed to an agent either. The person still
-reaches it as ever.
+and a file in one is never handed to an agent either (the handed file is
+judged by the path it was opened at). A name is not the folder: FAT
+gives `.search` the 8.3 alias `SEARCH~1` and finds it by either, NTFS
+keeps DOS names, so the VFS also compares what each part of a path
+reaches with the private folder beside it, by the driver's own identity
+of the entry, and refuses any other name for it, on every file system
+(`vfs_private_alias_locked`, fs/vfs.c; audit 17 review M-1, K1691). The
+person still reaches it as ever.
 
 A refused file operation gets `-EACCES`, and the agent's record says why
 (section 3): "outside its folder grants", "its grant here is
@@ -506,11 +512,18 @@ needs a shell gets its own confined kind one day, never the person's
 (K1663).
 
 Search's results name files everywhere, past any folder an agent was
-granted, and opening one may run a program. An agent may type a query
-into Search and read what it shows, but the results list and its menu
-are `KUI_PERSON_ONLY` and Search refuses an agent's open, open folder,
-copy and Enter. A query interface whose answers an agent's grants
-filter is K1667.
+granted, and opening one may run a program. So the search box is the
+person's too (audit 17 review M-2, K1692): an agent can't choose what to
+look for, and the box, the results list and its menu are
+`KUI_PERSON_ONLY`; Search refuses an agent's query, open, open folder,
+copy and Enter. Search's settings window decides what the index collects
+(hidden names, removable drives, the folders indexed and left out, Index
+now), so only the person changes it: its cards are `KUI_PERSON_ONLY` and
+an agent's message is refused there too; an agent may only turn its
+pages to read them. What the person's own search shows is still in the
+window's meaning tree, which has no notion yet of who reads it
+(K1700). A query interface whose answers an agent's grants filter is
+K1667.
 
 Pasted text is hostile input (audit 17 F3): the Terminal takes out
 control characters (but tab and new line), C1 and bidi controls and

@@ -129,15 +129,24 @@ static void read_layout(void)
     app.item_count = 0;
     app.map_count = 0;
     app.layout_plug = 0;
+    app.read_plug = 0;
+    app.read_error = 0;
     if (app.disk < 0)
         return;
     /* The plug number before and after (review r3, finding 16): the same
      * twice, so the layout is that very disk's; a stick swapped while it
      * was read is read again at the next change (the status serial). */
     long plug = disk_plug(app.disk_name);
-    if (plug <= 0 || disk_layout(app.disk_name, &app.layout) < 0 ||
-        disk_plug(app.disk_name) != plug)
+    if (plug <= 0)
         return;
+    int err = disk_layout(app.disk_name, &app.layout);
+    if (disk_plug(app.disk_name) != plug)
+        return;
+    app.read_plug = (uint64_t)plug;     /* that disk, whatever the layout said */
+    if (err < 0) {
+        app.read_error = err;
+        return;
+    }
     disk_clean_layout(&app.layout);
     app.layout_plug = (uint64_t)plug;
     app.have_layout = true;
@@ -165,6 +174,24 @@ static bool dialog_disk_same(const struct dialog *d)
            strcmp(d->req.disk, app.disk_name) == 0;
 }
 
+/* The dialog's disk is still there under its plug, but its layout
+ * couldn't be read again (audit 17 review L-4, K1696: -ENOMEM, -EBUSY, a
+ * slow stick's -EIO): not "the disk changed". The dialog stays, says so,
+ * and OK waits for a read that works. */
+static bool dialog_disk_unread(const struct dialog *d)
+{
+    return d->plug != 0 && !app.have_layout && app.read_error < 0 &&
+           app.read_plug == d->plug && strcmp(d->req.disk, app.disk_name) == 0;
+}
+
+static const char unread_words[] = "Couldn't read the disk's layout again";
+
+static void dialog_say_unread(struct dialog *d)
+{
+    snprintf(d->error, sizeof d->error, "%s: %s. OK waits until it can be read.",
+             unread_words, error_name(app.read_error));
+}
+
 /* The dialog is about a disk that is no longer there under its name:
  * close it, start nothing, and say why. */
 static void dialog_disk_changed(void)
@@ -179,8 +206,16 @@ static void dialog_disk_changed(void)
 
 void disks_layout_loaded(void)
 {
-    if (app.dlg.kind != DLG_NONE && !dialog_disk_same(&app.dlg))
+    struct dialog *d = &app.dlg;
+    if (d->kind == DLG_NONE)
+        return;
+    if (dialog_disk_unread(d)) {
+        dialog_say_unread(d);
+    } else if (!dialog_disk_same(d)) {
         dialog_disk_changed();
+    } else if (strncmp(d->error, unread_words, sizeof unread_words - 1) == 0) {
+        d->error[0] = '\0';            /* read again: OK works */
+    }
 }
 
 static void load_layout(void)
@@ -661,6 +696,10 @@ static void dlg_accept(void)
     /* The disk the dialog was opened on, or nothing (audit 17, D1): the
      * poll closes the dialog when it sees the change, and this catches a
      * change it has not seen yet being read. */
+    if (dialog_disk_unread(d)) {
+        dialog_say_unread(d);
+        return;
+    }
     if (!dialog_disk_same(d)) {
         dialog_disk_changed();
         return;

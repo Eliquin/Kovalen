@@ -333,6 +333,12 @@ int  vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
 int  vfs_place(const char *path, char *real_out, struct filesystem **fs_out,
                uint64_t *serial_out, char *relative_out, bool *ignore_case_out);
 int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out);
+/* Lock of fs held (security/agents.c, agent_file_check). Does `relative`
+ * pass through one of the agents' private folders (security/
+ * agent_private.h) by ANOTHER name than its own - FAT's 8.3 alias
+ * "SEARCH~1" of ".search", an NTFS DOS name, whatever a driver answers
+ * to? 1 yes, 0 no, or an error (it couldn't tell: refuse). */
+int  vfs_private_alias_locked(struct filesystem *fs, const char *relative);
 
 /* A file or link (vfs_unlink_beneath) or an empty folder
  * (vfs_rmdir_beneath) below `base` removed, as vfs_unlink and vfs_rmdir
