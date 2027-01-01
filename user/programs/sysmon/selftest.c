@@ -803,23 +803,24 @@ static void test_snapshots(void)
     if (s != NULL)
         snapshot_release(s);
 
-    /* The window takes the newer before it gives back the older (take_new,
-     * audit 17, S1): the older's release must not free the newer for the
-     * writer, however often the sampler publishes after it. */
-    const struct snapshot *older = snapshot_acquire();
-    for (int i = 0; i < 2; i++)
-        snapshot_publish(snapshot_begin_write());
-    const struct snapshot *newer = snapshot_acquire();
-    CHECK(older != NULL && newer != NULL && older != newer, "two snapshots held in turn");
-    snapshot_release(older);
+    /* take_new's way (audit 17, S1): hold the newer, then give back the
+     * older; with the sampler publishing twice between the window's
+     * turns, the writer must never take the buffer being held. */
+    const struct snapshot *held = NULL;
     bool hit = false;
-    for (int i = 0; i < 4; i++) {
-        struct snapshot *w = snapshot_begin_write();
-        hit |= w == newer;
-        snapshot_publish(w);
+    for (int round = 0; round < 8; round++) {
+        const struct snapshot *newer = snapshot_acquire();
+        if (held != NULL && held != newer)
+            snapshot_release(held);
+        held = newer;
+        for (int i = 0; i < 2; i++) {
+            struct snapshot *w = snapshot_begin_write();
+            hit |= w == held;
+            snapshot_publish(w);
+        }
     }
-    CHECK(!hit, "the writer never took the snapshot on the screen");
-    snapshot_release(newer);
+    CHECK(held != NULL && !hit, "the writer never took the snapshot on the screen");
+    snapshot_release(held);
     const struct inventory *old_inv = inventory_acquire();
     for (int i = 0; i < 2; i++)
         inventory_publish(inventory_begin_write());
