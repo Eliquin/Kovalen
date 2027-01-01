@@ -29,6 +29,7 @@
  */
 #include "settingsapp.h"
 #include "security.h"
+#include "lib/password_rule.h"     /* PASSWORD_RULE_TEXT (K1435) */
 
 enum {
     ID_CHANGE_PASSWORD = 1, ID_ADD, ID_REMOVE, ID_LOGOUT, ID_LOCK,
@@ -229,10 +230,10 @@ static bool job_text(char *text, size_t size)
         else if (r == -EAGAIN)
             snprintf(text, size, "Too many wrong passwords: wait a little, then try again.");
         else if (r == -EINVAL)
-            snprintf(text, size, own.kind == JOB_OWN_PASSWORD
-                     ? "A new password has at least 4 characters, no control characters, "
-                       "and is not the built-in one."
-                     : "A password is 1-128 characters, with no control characters.");
+            /* K1435: every new password, own or set by root, meets the
+             * rule (lib/password_rule.h). */
+            snprintf(text, size, "Not that one - %s; no control characters, at most 128 "
+                     "bytes, and not the built-in one.", PASSWORD_RULE_TEXT);
         else
             snprintf(text, size, "The password could not be changed: %s.",
                      error_name((int)r));
@@ -407,7 +408,8 @@ static void view_sheet(kui_ui *ui)
             password(ui, "current", "Current password", sheet.current, ID_FIELD_CURRENT);
         password(ui, "new", "New password", sheet.fresh, ID_FIELD_NEW);
         password(ui, "again", "The same again", sheet.again, ID_FIELD_AGAIN);
-        caption(ui, "note", "At least 4 characters. Hold the eye to see what you typed.");
+        caption(ui, "note", "At least 8 characters, not a common one like \"password\". "
+                            "Hold the eye to see what you typed.");
         break;
     case SHEET_ADD:
         label(ui, "name-label", "Name");

@@ -724,8 +724,10 @@ entry has the numbers.
   ready for it is transferk (docs/TRANSFERS.md section 16, TR6): an
   agent's copy, move, delete or check is checked against its FOLDER
   grants, waits as "asking" until the person presses Allow or Deny in
-  Transfers, and runs paused after a restart. It is reachable once an
-  agent can be given transferk's port as a tool.
+  Transfers, and runs paused after a restart. An agent sees only its own
+  jobs and those wholly inside its folder grants; the person's other
+  jobs are left out of its list and refused by number (K1452). It is
+  reachable once an agent can be given transferk's port as a tool.
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
 - **The records' chain is anchored only for the current start** (G8c,

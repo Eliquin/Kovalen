@@ -324,7 +324,66 @@ static void test_names(void)
     CHECK(!accounts_password_valid("tab\there"), "a control character");
     CHECK(!accounts_new_password_acceptable("toor"), "the built-in one as a new one");
     CHECK(!accounts_new_password_acceptable("abc"), "shorter than the minimum");
-    CHECK(accounts_new_password_acceptable("abcd"), "the minimum");
+    /* K1435: 8 characters (not bytes), not one of the most common. */
+    CHECK(!accounts_new_password_acceptable("abcd"), "the old minimum");
+    CHECK(!accounts_new_password_acceptable("abcdefg"), "7 characters");
+    CHECK(accounts_new_password_acceptable("abcdefgh x"), "8 or more");
+    CHECK(!accounts_new_password_acceptable("\xC5\xBC\xC3\xB3\xC5\x82wiak"),
+          "7 characters in 10 bytes");
+    CHECK(accounts_new_password_acceptable("\xC5\xBC\xC3\xB3\xC5\x82wiaki"), "8 characters");
+    CHECK(!accounts_new_password_acceptable("password") &&
+          !accounts_new_password_acceptable("PASSWORD") &&
+          !accounts_new_password_acceptable("12345678") &&
+          !accounts_new_password_acceptable("123456789") &&
+          !accounts_new_password_acceptable("qwertyuiop") &&
+          !accounts_new_password_acceptable("11111111") &&
+          !accounts_new_password_acceptable("00000000") &&
+          !accounts_new_password_acceptable("ILoveYou") &&
+          !accounts_new_password_acceptable("kovalen1"), "the most common ones, any case");
+    CHECK(accounts_new_password_acceptable("password 2"), "not on the list");
+}
+
+/* K1435: the rule holds for every new password accountk is given -
+ * create, set and change alike, whoever asks (the kernel checks first;
+ * this is the check that holds) - while a password already in the file
+ * stays valid until its next change, and root may still be given the
+ * built-in one back (it must be changed at the next login). */
+static void test_new_passwords_follow_the_rule(void)
+{
+    start(0);
+    static struct accountk_account list[ACCOUNT_LIST_MAX];
+    memset(list, 0, sizeof list);
+    list[0].used = true;
+    list[0].default_password = true;
+    strlcpy(list[0].name, "root", sizeof list[0].name);
+    struct accountk_account *a = &list[1];
+    a->used = true;
+    strlcpy(a->name, "ktshort", sizeof a->name);
+    a->uid = a->gid = 1003;
+    a->iterations = 2;
+    for (size_t i = 0; i < sizeof a->salt; i++)
+        a->salt[i] = (uint8_t)(i * 5 + 3);
+    CHECK(pbkdf2_sha256("abcd", 4, a->salt, sizeof a->salt, 2, a->hash, sizeof a->hash) == 0,
+          "an old 4-character password's hash");
+    store_size = (int64_t)accounts_format(list, 1004, store, sizeof store);
+    accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
+    CHECK_EQ(check("ktshort", "abcd"), 0);             /* still valid */
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktshort", "abcd", "abcdefg"), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktshort", "abcd", "Password"), -EINVAL);
+    CHECK_EQ(check("ktshort", "abcd"), 0);             /* nothing changed */
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktshort", "short", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktshort", "12345678", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktshort", "toor", NULL), -EINVAL);  /* not root */
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktnew", "short", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktnew", "iloveyou", NULL), -EINVAL);
+    CHECK(listed("ktnew") == NULL, "no account made");
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktnew", "a long one", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktshort", "abcd", "abcd efgh"), 0);
+    CHECK_EQ(check("ktshort", "abcd"), -EACCES);
+    CHECK_EQ(check("ktshort", "abcd efgh"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "root", ACCOUNTK_DEFAULT_ROOT_PASSWORD, NULL), 0);
+    const struct account_svc_entry *root = listed("root");
+    CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_MUST_CHANGE), "toor back: must change");
 }
 
 static void test_root_and_the_directory(void)
@@ -376,17 +435,17 @@ static void test_create_check_change_delete(void)
     CHECK(strcmp(last_event_who, "ktalice") == 0 && strstr(last_event_text, "account created"),
           "the creation is in the security log: %s", last_event_text);
     CHECK_EQ(last_event_request, next_id - 1);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktbob", "builder", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktbob", "builder secret", NULL), 0);
     uint32_t bob = answer.uid;
     CHECK(alice >= ACCOUNT_SVC_PEOPLE_FIRST && alice <= ACCOUNT_SVC_PEOPLE_LAST, "alice's uid %u",
           alice);
     CHECK(bob != alice, "two numbers");
     CHECK_EQ(directory_count, before + 2);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktalice", "again", NULL), -EEXIST);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "Bad Name", "x", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktalice", "again secret", NULL), -EEXIST);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "Bad Name", "x secret", NULL), -EINVAL);
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "", NULL), -EINVAL);
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "tab\there", NULL), -EINVAL);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "netk", "service", NULL), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "netk", "service secret", NULL), -EINVAL);
     const struct account_svc_entry *e = listed("ktalice");
     CHECK(e != NULL && e->uid == alice && e->gid == alice && e->flags == 0,
           "each its own group, of the same number");
@@ -395,34 +454,34 @@ static void test_create_check_change_delete(void)
     CHECK_EQ(answer.uid, alice);
     CHECK_EQ(answer.gid, alice);
     CHECK_EQ(check("ktalice", "wonder lane"), -EACCES);
-    CHECK_EQ(check("ktalice", "builder"), -EACCES);
+    CHECK_EQ(check("ktalice", "builder secret"), -EACCES);
     CHECK(strcmp(last_event_who, "ktalice") == 0, "a wrong password is logged");
-    CHECK_EQ(check("nosuchuser", "builder"), -EACCES);
+    CHECK_EQ(check("nosuchuser", "builder secret"), -EACCES);
     CHECK(strcmp(last_event_who, "(unknown name)") == 0,
           "an unknown name is not written down: %s", last_event_who);
 
     /* Setting (root's `passwd NAME`): the old one goes. */
-    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktalice", "rabbit", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktalice", "rabbit secret", NULL), 0);
     CHECK_EQ(last_event_type, SECURITY_EVENT_PASSWORD_CHANGED);
     CHECK_EQ(check("ktalice", "wonder land"), -EACCES);
-    CHECK_EQ(check("ktalice", "rabbit"), 0);
-    CHECK_EQ(ask(ACCOUNT_REQ_SET, "nosuchuser", "x", NULL), -ENOENT);
+    CHECK_EQ(check("ktalice", "rabbit secret"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "nosuchuser", "x secret", NULL), -ENOENT);
 
     /* Changing (one's own `passwd`): the old one first, and a good new one. */
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "wrong", "hatter"), -EACCES);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit", "toor"), -EINVAL);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit", "abc"), -EINVAL);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit", "hatter"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "wrong", "hatter secret"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit secret", "toor"), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit secret", "abc"), -EINVAL);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktalice", "rabbit secret", "hatter secret"), 0);
     CHECK(answer.uid == 0 && answer.gid == 0, "a change grants no identity");
-    CHECK_EQ(check("ktalice", "rabbit"), -EACCES);
-    CHECK_EQ(check("ktalice", "hatter"), 0);
+    CHECK_EQ(check("ktalice", "rabbit secret"), -EACCES);
+    CHECK_EQ(check("ktalice", "hatter secret"), 0);
 
     /* Root's own: then it need not be changed any more. */
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret secret"), 0);
     const struct account_svc_entry *root = listed("root");
     CHECK(root != NULL && root->flags == 0, "root's flags after the change");
     CHECK_EQ(check("root", "toor"), -EACCES);
-    CHECK_EQ(check("root", "s3cret"), 0);
+    CHECK_EQ(check("root", "s3cret secret"), 0);
 
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "root", NULL, NULL), -EPERM);
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "netk", NULL, NULL), -ENOENT);
@@ -430,12 +489,12 @@ static void test_create_check_change_delete(void)
     CHECK(strstr(last_event_text, "account deleted") != NULL, "%s", last_event_text);
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktalice", NULL, NULL), -ENOENT);
     CHECK(listed("ktalice") == NULL, "gone from the directory");
-    CHECK_EQ(check("ktalice", "hatter"), -EACCES);
+    CHECK_EQ(check("ktalice", "hatter secret"), -EACCES);
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktbob", NULL, NULL), 0);
     CHECK_EQ(directory_count, before);
 
     /* A new account after a deleted one doesn't get a number in use. */
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "x", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "x secret", NULL), 0);
     CHECK(answer.uid >= ACCOUNT_SVC_PEOPLE_FIRST, "carol's uid");
 }
 
@@ -456,8 +515,8 @@ static void test_the_store(void)
     /* A change that can't be saved doesn't happen. */
     size_t writes = store_writes;
     store_replace_answer = -EIO;
-    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "other", NULL), -EIO);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -EIO);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "other secret", NULL), -EIO);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x secret", NULL), -EIO);
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktcarol", NULL, NULL), -EIO);
     store_replace_answer = 0;
     CHECK_EQ(store_writes, writes);
@@ -468,7 +527,7 @@ static void test_the_store(void)
      * and changes still work. */
     store_size = -ENODEV;
     accounts_reload(true);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x secret", NULL), 0);
     CHECK(listed("ktdave") != NULL, "memory only");
 }
 
@@ -526,7 +585,7 @@ static void test_a_disk_that_went_refuses_changes(void)
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "leaked one", NULL), 0);
     store_size = -ENODEV;
     CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "a new one", NULL), -ENODEV);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -ENODEV);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x secret", NULL), -ENODEV);
     CHECK_EQ(check("ktcarol", "leaked one"), 0);
     CHECK_EQ(check("ktcarol", "a new one"), -EACCES);
     CHECK(listed("ktdave") == NULL, "nothing changed");
@@ -563,7 +622,7 @@ static void test_a_disk_that_takes_no_writes(void)
     CHECK_EQ(check("ktcarol", "kept here"), 0);
     CHECK(listed("root") != NULL && listed("ktcarol") != NULL, "not locked");
     CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktcarol", "other one", NULL), -EROFS);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -EROFS);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x secret", NULL), -EROFS);
     CHECK_EQ(check("ktcarol", "kept here"), 0);
     CHECK(listed("ktdave") == NULL, "nothing changed");
     store_replace_answer = 0;
@@ -590,11 +649,11 @@ static void test_reset_root(void)
 static void test_uids_are_never_given_twice(void)
 {
     start(0);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuida", "one", NULL), 0);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "two", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuida", "one secret", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "two secret", NULL), 0);
     uint32_t b = answer.uid;
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidb", NULL, NULL), 0);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "again", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "again secret", NULL), 0);
     uint32_t b2 = answer.uid;
     CHECK(b2 > b, "made again, ktuidb gets a new uid (%u, was %u)", b2, b);
     char line[32];
@@ -603,7 +662,7 @@ static void test_uids_are_never_given_twice(void)
     /* A restart reads it: deleted again, then made again, still new. */
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidb", NULL, NULL), 0);
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "third", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidb", "third secret", NULL), 0);
     CHECK(answer.uid == b2 + 1, "after a restart, %u (not %u again)", answer.uid, b2);
 
     /* An older file (no next-uid line) is read; the next is highest + 1. */
@@ -616,7 +675,7 @@ static void test_uids_are_never_given_twice(void)
     store_size = (int64_t)(sizeof old - 1);
     accounts_reload(true);
     CHECK(listed("alice") != NULL, "an older file is read");
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidc", "x", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidc", "x secret", NULL), 0);
     CHECK_EQ(answer.uid, 1005u);
     CHECK(store_has("# next-uid 1006\n"), "and the line is written from then on");
 
@@ -627,16 +686,16 @@ static void test_uids_are_never_given_twice(void)
     store_size = (int64_t)(sizeof full - 1);
     accounts_reload(true);
     size_t writes = store_writes;
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), -ENOSPC);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x secret", NULL), -ENOSPC);
     CHECK_EQ(store_writes, writes);
     static const char last[] = "# next-uid 65533\nroot:0:0:default::\n";
     memcpy(store, last, sizeof last - 1);
     store_size = (int64_t)(sizeof last - 1);
     accounts_reload(true);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x secret", NULL), 0);
     CHECK_EQ(answer.uid, 65533u);
     CHECK_EQ(ask(ACCOUNT_REQ_DELETE, "ktuidd", NULL, NULL), 0);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x", NULL), -ENOSPC);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktuidd", "x secret", NULL), -ENOSPC);
 }
 
 static const char *const bad_files[] = {
@@ -676,8 +735,8 @@ static void test_the_file_is_read_strictly(void)
 
     /* What accountk writes it reads back, the same. */
     start(0);
-    ask(ACCOUNT_REQ_CREATE, "ktalice", "one", NULL);
-    ask(ACCOUNT_REQ_CREATE, "ktbob", "two", NULL);
+    ask(ACCOUNT_REQ_CREATE, "ktalice", "one secret", NULL);
+    ask(ACCOUNT_REQ_CREATE, "ktbob", "two secret", NULL);
     uint32_t next = 0;
     CHECK_EQ(accounts_parse(store, (size_t)store_size, list, &next), 0);
     static char again[ACCOUNT_SVC_FILE_MAX];
@@ -702,7 +761,7 @@ static void test_the_file_is_read_strictly(void)
     for (int i = 0; i < ACCOUNT_LIST_MAX + 2; i++) {
         char name[16];
         snprintf(name, sizeof name, "ktfull%d", i);
-        if (ask(ACCOUNT_REQ_CREATE, name, "x", NULL) == 0)
+        if (ask(ACCOUNT_REQ_CREATE, name, "x secret", NULL) == 0)
             made++;
         else
             CHECK_EQ(answer.result, -ENOSPC);
@@ -751,15 +810,15 @@ static void test_not_ready_is_not_yet(void)
     CHECK_EQ(throttle_prepare(), 0);
     random_not_ready = true;
     CHECK_EQ(check("ktready", "first one"), 0);
-    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktready", "new one", NULL), -ENOTREADY);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktready", "first one", "new one"), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_SET, "ktready", "new one secret", NULL), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktready", "first one", "new one secret"), -ENOTREADY);
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "second one", NULL), -ENOTREADY);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret"), -ENOTREADY);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "s3cret secret"), -ENOTREADY);
     CHECK(listed("ktlater") == NULL, "nothing made");
     CHECK_EQ(directory_count, before);
     CHECK_EQ(store_writes, writes);
     CHECK_EQ(check("ktready", "first one"), 0);
-    CHECK_EQ(check("ktready", "new one"), -EACCES);
+    CHECK_EQ(check("ktready", "new one secret"), -EACCES);
     const struct account_svc_entry *root = listed("root");
     CHECK(root != NULL && (root->flags & ACCOUNT_ENTRY_DEFAULT_PASSWORD),
           "root keeps the built-in password");
@@ -814,33 +873,33 @@ static void test_waits_grow_up_to_30_s(void)
 static void test_the_check_keeps_the_wait(void)
 {
     throttle_on(20000000);
-    ask(ACCOUNT_REQ_CREATE, "ktwait", "right", NULL);
+    ask(ACCOUNT_REQ_CREATE, "ktwait", "right secret", NULL);
     CHECK_EQ(check("ktwait", "wrong"), -EACCES);
     CHECK(strstr(last_event_text, "next try in 1 s") != NULL, "%s", last_event_text);
-    CHECK_EQ(check("ktwait", "right"), -EAGAIN);
+    CHECK_EQ(check("ktwait", "right secret"), -EAGAIN);
     CHECK_EQ(answer.wait_ms, 1000);
     CHECK(answer.uid == 0, "no identity");
     CHECK_EQ(ask(ACCOUNT_REQ_WAIT_MS, "ktwait", NULL, NULL), 0);
     CHECK_EQ(answer.wait_ms, 1000);
     clock_ms += 1000;
-    CHECK_EQ(check("ktwait", "right"), 0);
+    CHECK_EQ(check("ktwait", "right secret"), 0);
     CHECK_EQ(check("ktwait", "wrong"), -EACCES);
     CHECK_EQ(answer.wait_ms, 0);
     clock_ms += 1000;
     /* An unknown name waits the same: the waits say nothing of who exists. */
-    CHECK_EQ(check("ktnobody", "x"), -EACCES);
-    CHECK_EQ(check("ktnobody", "x"), -EAGAIN);
+    CHECK_EQ(check("ktnobody", "x secret"), -EACCES);
+    CHECK_EQ(check("ktnobody", "x secret"), -EAGAIN);
     CHECK_EQ(answer.wait_ms, 1000);
     /* A change asks for the old password: it waits too. */
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "wrong", "newone"), -EACCES);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "right", "newone"), -EAGAIN);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "wrong", "newone secret"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "ktwait", "right secret", "newone secret"), -EAGAIN);
 }
 
 /* K142: crashing or restarting accountk must not clear a wait. */
 static void test_a_restart_keeps_the_waits(void)
 {
     throttle_on(40000000);
-    ask(ACCOUNT_REQ_CREATE, "ktkeep", "right", NULL);
+    ask(ACCOUNT_REQ_CREATE, "ktkeep", "right secret", NULL);
     keeps = 0;
     CHECK_EQ(check("root", "guess1"), -EACCES);
     CHECK(keeps == 1 && kept_len > 0, "a wrong password is handed to the kernel at once");
@@ -975,9 +1034,9 @@ static void check_locked(uint32_t why, size_t writes_before, const char *what)
     CHECK(listed("ktcarol") == NULL, "%s: only root is listed", what);
     CHECK_EQ(check("root", "toor"), -EACCES);
     CHECK_EQ(check("ktcarol", "persist me"), -EACCES);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), -EROFS);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x secret", NULL), -EROFS);
     CHECK_EQ(ask(ACCOUNT_REQ_SET, "root", "anything", NULL), -EROFS);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "new one"), -EACCES);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "new one secret"), -EACCES);
     CHECK(store_writes == writes_before, "%s: nothing written", what);
 }
 
@@ -985,9 +1044,9 @@ static void test_fail_closed(void)
 {
     /* A good file with root and carol, then damaged on the disk. */
     start(0);
-    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "root pw"), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CHANGE, "root", "toor", "root pw secret"), 0);
     CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktcarol", "persist me", NULL), 0);
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdan", "dan pw", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdan", "dan pw secret", NULL), 0);
     /* Damage: a broken root line; carol's line whole, dan's twice. */
     char good[ACCOUNT_SVC_FILE_MAX];
     int64_t good_size = store_size;
@@ -1040,10 +1099,10 @@ static void test_fail_closed(void)
     CHECK_EQ(check("root", "new root"), 0);
     CHECK(store_has("root:0:0:"), "a new file is written");
     CHECK_EQ(check("ktcarol", "persist me"), 0);
-    CHECK_EQ(check("ktdan", "dan pw"), -EACCES);
+    CHECK_EQ(check("ktdan", "dan pw secret"), -EACCES);
     CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "carol kept, dan not");
     const struct account_svc_entry *carol = listed("ktcarol");
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "x", NULL), 0);
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktlater", "x secret", NULL), 0);
     CHECK(carol != NULL && answer.uid > carol->uid + 1, "no uid given twice: %u", answer.uid);
     accounts_start(ACCOUNT_SVC_BOOT_TEST | ACCOUNT_SVC_BOOT_STORE);
     CHECK_EQ(check("root", "new root"), 0);
@@ -1068,7 +1127,7 @@ static void test_fail_closed(void)
     CHECK_EQ(check("ktcarol", "persist me"), -EACCES);
     CHECK_EQ(recover_as("key-like recovery", ACCOUNT_REQ_BY_RECOVERY_KEY), 0);
     CHECK_EQ(check("ktcarol", "persist me"), 0);
-    CHECK_EQ(check("ktdan", "dan pw"), -EACCES);
+    CHECK_EQ(check("ktdan", "dan pw secret"), -EACCES);
     CHECK(listed("ktdan") == NULL, "a line twice is kept neither time");
     CHECK(store_has("ktcarol:") && !store_has("ktdan:"), "the new file has carol, not dan");
 
@@ -1109,11 +1168,11 @@ static void test_fail_closed(void)
     writes = store_writes;
     accounts_reload(true);
     check_locked(ACCOUNT_ENTRY_STORE_DAMAGED, writes, "can't keep aside");
-    CHECK_EQ(recover_as("rescued", ACCOUNT_REQ_BY_RESCUE), 0);
-    CHECK_EQ(check("root", "rescued"), 0);
+    CHECK_EQ(recover_as("rescued secret", ACCOUNT_REQ_BY_RESCUE), 0);
+    CHECK_EQ(check("root", "rescued secret"), 0);
     CHECK(store_writes == writes && memcmp(store, "garbage\n", 8) == 0,
           "the damaged file is not written over");
-    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x", NULL), 0);   /* memory only */
+    CHECK_EQ(ask(ACCOUNT_REQ_CREATE, "ktdave", "x secret", NULL), 0);   /* memory only */
     CHECK(store_writes == writes, "memory only after it");
 }
 
@@ -1319,6 +1378,7 @@ int accountk_selftest(void)
     test_old_hashes_are_made_stronger();
     test_a_disk_that_went_refuses_changes();
     test_root_set_to_the_built_in_password_must_change();
+    test_new_passwords_follow_the_rule();
     test_uids_are_never_given_twice();
     test_requests_from_a_broken_kernel();
     test_fail_closed();

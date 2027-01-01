@@ -131,6 +131,13 @@ struct ts_job {
                                          * journal, nothing done (TR6)    */
     bool     reloaded;                  /* an agent's, read back after a
                                          * restart: no agent's any more  */
+    /* K1452: what an agent may see of it - the verdict for agent
+     * `sight_agent` under the grants whose fingerprint is `sight_print`
+     * (main thread; agent_sees). The paths never change, so a verdict
+     * lasts until the agent's grants do. */
+    uint32_t sight_agent;
+    uint64_t sight_print;
+    bool     sight_ok;
     bool     person_paused;             /* paused by the person, or held
                                          * with its agent: an agent may
                                          * not resume it                  */
@@ -1348,6 +1355,8 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
     unlock(s);
 }
 
+static bool agent_sees(struct ts_service *s, uint32_t agent, struct ts_job *job);
+
 /* The job's progress to the watchers: to those of every change, and to
  * those of state changes when its state changed - or, `only` not NULL,
  * to that one client (a watch just turned on). */
@@ -1380,7 +1389,8 @@ static bool send_progress(struct ts_service *s, struct ts_job *job, struct ts_cl
     for (int i = 0; i < TX_CLIENTS_MAX; i++) {
         struct ts_client *c = &s->clients[i];
         if (c->used && (c->watching == TX_WATCH_ALL ||
-                        (c->watching == TX_WATCH_STATES && state_changed)))
+                        (c->watching == TX_WATCH_STATES && state_changed)) &&
+            agent_sees(s, c->agent, job))
             send_to(s, c, &p, sizeof p, -1);
     }
     return true;
@@ -1506,6 +1516,90 @@ static void folder_of(const char *path, char *out, size_t size)
     else if (slash != NULL)
         *slash = '\0';
 }
+
+/* K1452 (owner's rule, 31 December 2026): what an agent may see. The
+ * person's programs see every job. An agent sees the jobs it asked for
+ * itself (not one read back after a restart: agent numbers come again
+ * after a boot), and of the others only those whose every path - each
+ * source and the destination (a check's list; a delete has none) - is
+ * inside its read grants, looked up as the kernel judges a grant (no
+ * link, no other disk on the way: granted). Anything else is left out
+ * of its list and its watch, and asking about it by number is refused
+ * (TX_RULE_GRANTS): a job's title, paths and file names are the
+ * person's (docs/AI.md 3.1: narrow permissions).
+ *
+ * The grants are read once per round (one message, or one tick: a
+ * grant taken back counts from the next one), and each job keeps its
+ * verdict for the grants it was made under: a job's paths never change,
+ * so the lookups (a system call per path) run once per job and grant
+ * set. Like the running jobs' check (K818), a link put on the way later
+ * is judged at the agent's next grant change. */
+static bool sight_grants(struct ts_service *s, uint32_t agent, size_t *count, uint64_t *print)
+{
+    if (s->sight_agent != agent || s->sight_round != s->round) {
+        size_t n = 0;
+        int err = s->os->agent_folders(s->os->ctx, agent, s->sight, TS_GRANTS_MAX, &n);
+        if (n > TS_GRANTS_MAX)
+            n = TS_GRANTS_MAX;
+        s->sight_agent = agent;
+        s->sight_round = s->round;
+        s->sight_count = err < 0 ? 0 : n;
+        s->sight_ok = err >= 0;
+        /* FNV-1a over the grants as they are now. */
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i < s->sight_count; i++) {
+            s->sight[i].path[TJ_PATH_MAX - 1] = '\0';
+            for (const char *c = s->sight[i].path; ; c++) {
+                h = (h ^ (uint8_t)*c) * 1099511628211ull;
+                if (*c == '\0')
+                    break;
+            }
+            h = (h ^ (s->sight[i].write ? 2u : 1u)) * 1099511628211ull;
+        }
+        s->sight_print = h;
+    }
+    *count = s->sight_count;
+    *print = s->sight_print;
+    return s->sight_ok;
+}
+
+static bool agent_sees(struct ts_service *s, uint32_t agent, struct ts_job *job)
+{
+    if (agent == 0 || (job->agent == agent && !job->reloaded))
+        return true;
+    if (s->os->agent_folders == NULL || s->os->beneath == NULL || job->sources == NULL)
+        return false;
+    size_t count;
+    uint64_t print;
+    if (!sight_grants(s, agent, &count, &print) || count == 0)
+        return false;                   /* not running, or no folder grant */
+    if (job->sight_agent == agent && job->sight_print == print)
+        return job->sight_ok;
+    bool ok = true;
+    /* By name first (no system call), then each path looked up. */
+    for (int pass = 0; pass < 2 && ok; pass++) {
+        for (uint32_t i = 0; i <= job->source_count && ok; i++) {
+            const char *path = i == 0 ? (job->op == TJ_DELETE ? NULL : job->dest)
+                                      : job->sources[i - 1];
+            if (path == NULL)
+                continue;
+            if (path[0] != '/')
+                ok = false;
+            else if (pass == 0)
+                ok = covered_by_any(s->sight, count, path, false);
+            else
+                ok = granted(s, s->sight, count, path, false) == 0;
+        }
+    }
+    job->sight_agent = agent;
+    job->sight_print = print;
+    job->sight_ok = ok;
+    return ok;
+}
+
+static const char *const NOT_IN_SIGHT =
+    "That job is outside the agent's folder grants: an agent sees only its own jobs "
+    "and those wholly inside its grants.";
 
 /* An agent's job, against its folder grants (docs/AGENTS.md section 2):
  * every source read (written for a move or a delete: it goes), the
@@ -1932,16 +2026,18 @@ static void do_answer(struct ts_service *s, struct ts_client *c, uint16_t type,
     ts_tick(s);
 }
 
-static void do_list(struct ts_service *s, struct ts_client *c, uint32_t rq)
+/* `agent`: who asks (0: the person's program), K1452. */
+static void do_list(struct ts_service *s, struct ts_client *c, uint32_t rq, uint32_t agent)
 {
-    size_t n = s->job_count;
-    struct tx_job_record *records = calloc(n > 0 ? n : 1, sizeof *records);
+    struct tx_job_record *records = calloc(s->job_count > 0 ? s->job_count : 1, sizeof *records);
     if (records == NULL) {
         refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
         return;
     }
-    for (size_t i = 0; i < n; i++)
-        fill_record(s, s->jobs[i], &records[i]);
+    size_t n = 0;                       /* an agent: only what it may see */
+    for (size_t i = 0; i < s->job_count; i++)
+        if (agent_sees(s, agent, s->jobs[i]))
+            fill_record(s, s->jobs[i], &records[n++]);
     int h = share(s, records, n * sizeof *records);
     free(records);
     if (h < 0) {
@@ -2652,6 +2748,7 @@ static bool agent_place(struct ts_service *s, uint32_t agent)
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
                 int attach)
 {
+    s->round++;                         /* grants read afresh (agent_sees) */
     struct tx_header h;
     if (size < sizeof h) {
         /* A shorter header: an older protocol (version 1's was 8 bytes).
@@ -2809,8 +2906,11 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         do_job_new(s, c, &m, attach, who->agent);
         goto out;
     }
+    /* Who looks (K1452): the agent the kernel recorded for this message,
+     * or the one its connection said hello as. */
+    uint32_t looker = who->agent != 0 ? who->agent : c->agent;
     if (h.type == TX_LIST) {
-        do_list(s, c, h.request);
+        do_list(s, c, h.request, looker);
         goto out;
     }
     if (h.type == TX_WATCH) {
@@ -2828,7 +2928,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
          * at once. (send_to may drop c: then the rest finds it unused.) */
         uint32_t told = 0, there = 0;
         for (uint32_t i = 0; i < s->job_count && m.on != TX_WATCH_OFF && c->used; i++) {
-            if (m.on == TX_WATCH_STATES && ended(s->jobs[i]))
+            if ((m.on == TX_WATCH_STATES && ended(s->jobs[i])) ||
+                !agent_sees(s, looker, s->jobs[i]))
                 continue;
             there++;
             told += send_progress(s, s->jobs[i], c);
@@ -2855,6 +2956,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         struct ts_job *job = find_job(s, id);
         if (job == NULL) {
             refuse(s, c, h.request, -ENOENT, TX_RULE_NO_JOB, "No such job.");
+        } else if (!agent_sees(s, looker, job)) {
+            refuse(s, c, h.request, -EPERM, TX_RULE_GRANTS, NOT_IN_SIGHT);
         } else if (h.type == TX_FILES) {
             struct tx_files m;
             memcpy(&m, msg, sizeof m);
@@ -2877,7 +2980,12 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                job == NULL ? "No such job." : "Malformed request.");
         goto out;
     }
-    /* An agent changes only its own jobs (reading is open to it). */
+    /* An agent reads only what it may see (K1452) and changes only its
+     * own jobs. */
+    if (!agent_sees(s, looker, job)) {
+        refuse(s, c, h.request, -EPERM, TX_RULE_GRANTS, NOT_IN_SIGHT);
+        goto out;
+    }
     if (who->agent != 0 && !reads_only(h.type) && (job->agent != who->agent || job->reloaded)) {
         refuse(s, c, h.request, -EPERM, TX_RULE_AGENT, "That job isn't this agent's.");
         goto out;
@@ -2960,6 +3068,7 @@ static void hold_agents_jobs(struct ts_service *s)
 
 void ts_tick(struct ts_service *s)
 {
+    s->round++;                         /* grants read afresh (agent_sees) */
     uint64_t now = s->os->now_ms(s->os->ctx);
     /* Threads that ended. */
     for (uint32_t i = 0; i < s->job_count; i++) {

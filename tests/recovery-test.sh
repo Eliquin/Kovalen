@@ -93,15 +93,15 @@ type fsck /disk
 expect No problems found.
 type users create alice
 expect New password:
-type first1
+type first123
 expect The same again:
-type first1
+type first123
 expect Account 'alice' created
 type passwd alice
 expect New password:
-type second2
+type second22
 expect The same again:
-type second2
+type second22
 expect The password of alice was changed
 EOF
 }
@@ -111,9 +111,9 @@ steps_release() {
     cat <<'EOF'
 expect still has the built-in password. Choose a new one now
 expect New password:
-type rescue1
+type rescue12
 expect The same again:
-type rescue1
+type rescue12
 expect Password changed
 expect root@kovalen:
 type bootcheck

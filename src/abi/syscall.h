@@ -170,7 +170,8 @@ enum syscall_number {
      * during the wait gets -EAGAIN at once (LOGIN_WAIT says how long).
      * LOGIN_TRY answers LOGIN_CHANGE_REQUIRED (1) for root with its
      * built-in password: no login until LOGIN_CHANGE(name, old, new) has
-     * set a new one (at least 4 characters, not the built-in one);
+     * set a new one (the rule of src/lib/password_rule.h: at least 8
+     * characters, not a most common one; not the built-in one; K1435);
      * LOGIN_CHANGE logs in like a right LOGIN_TRY. LOGIN_WAIT(name):
      * milliseconds left to wait for that name (login screen and desktop
      * only). */
@@ -380,9 +381,10 @@ enum syscall_number {
                                          * password, logged in, not an
                                          * agent. -EACCES wrong old one,
                                          * -EAGAIN wait, -EINVAL the new one
-                                         * is not acceptable (shorter than
-                                         * LOGIN_NEW_PASSWORD_MIN, or the
-                                         * built-in one)                  */
+                                         * is not acceptable (fewer than 8
+                                         * characters, a most common one,
+                                         * or the built-in one; K1435:
+                                         * lib/password_rule.h)           */
 #define LOGIN_ROOT_DIALOG 11u           /* (NULL, NULL, pid) the session's
                                          * desktop only (K488): the
                                          * /bin/portalk it just started for
@@ -424,9 +426,9 @@ enum syscall_number {
                                          * December 2026, K1401). Checked
                                          * before root's password: -EINVAL
                                          * missing or not the same twice,
-                                         * -ERANGE shorter than
-                                         * LOGIN_NEW_PASSWORD_MIN
-                                         * characters, a control byte or
+                                         * -ERANGE fewer than 8 characters
+                                         * or a most common one (K1435),
+                                         * a control byte or
                                          * root's built-in one (nothing
                                          * counted against root). Kept by
                                          * the kernel and handed to the job
@@ -468,7 +470,14 @@ enum syscall_number {
                                          * who asks, for what, root's password */
 #define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
-#define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
+#define LOGIN_NEW_PASSWORD_MIN 4        /* FROZEN at 4 (v1.lock: the app interface
+                                         * may not change a value). The rule for
+                                         * new passwords is stricter since K1435:
+                                         * PASSWORD_MIN_CHARACTERS (8) and not a
+                                         * most common one (src/lib/
+                                         * password_rule.h); a shorter one is
+                                         * refused with -EINVAL. Don't use this
+                                         * to judge a new password.          */
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor" (told
                                            only to root, the login screen and
                                            the person logged in, K889) */

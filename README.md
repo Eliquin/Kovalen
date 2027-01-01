@@ -1384,7 +1384,8 @@ log in. Check the user name and password.") and the field shakes; no name
 is filled in, and Caps Lock is pointed out. The first time there is
 one account, the administrator: name **root**, password **toor**. Logging
 in with it, the screen asks at once for a new password of your own (at
-least 4 characters, not `toor`), twice, and only then goes on to the
+least 8 characters, not one of the most common passwords such as
+"password" or "12345678", not `toor`), twice, and only then goes on to the
 desktop - at the console, the same questions. Until root has a password
 of its own this happens at every login. (Without a FAT32 disk the
 accounts live in memory, so that is every boot.) Root makes the others:

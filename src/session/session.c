@@ -46,6 +46,7 @@
 #include "fs/vfs.h"
 #include "fs/tree.h"
 #include "security/security.h"
+#include "lib/password_rule.h"         /* PASSWORD_RULE_TEXT (K1435) */
 
 #define DESKTOP_PROGRAM "desktop"
 #define LOGIN_PROGRAM   "login"
@@ -476,7 +477,7 @@ static bool console_forced_change(const char *name, const char *old_password)
 {
     char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n%s still has the built-in password. Choose a new one now\n"
-            "(at least %d characters, not the built-in one).\n", name, LOGIN_NEW_PASSWORD_MIN);
+            "(%s; not the built-in one).\n", name, PASSWORD_RULE_TEXT);
     for (int tries = 0; tries < 5; tries++) {
         kprintf("New password: ");
         enum shell_secret first = shell_read_secret(fresh, sizeof fresh);
@@ -493,8 +494,8 @@ static bool console_forced_change(const char *name, const char *old_password)
         if (!same) {
             kprintf("The two don't match.\n");
         } else if (!account_new_password_acceptable(fresh)) {
-            kprintf("Not that one: at least %d characters, no control characters, and not "
-                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+            kprintf("Not that one - %s; no control characters, and not the built-in "
+                    "password.\n", PASSWORD_RULE_TEXT);
         } else {
             int err = account_change_password(name, old_password, fresh);
             secure_zero(fresh, sizeof fresh);
@@ -672,9 +673,9 @@ static bool rescue_recovery(struct cred *who)
     if (!session_rescue_active() || vault_known() || account_store_locked() == 0)
         return false;
     char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
-    kprintf("\nRecovery: choose root's new password (at least %d characters, not the\n"
-            "built-in one). The people whose lines in the damaged file are whole get their\n"
-            "accounts back; a new accounts file is written.\n", LOGIN_NEW_PASSWORD_MIN);
+    kprintf("\nRecovery: choose root's new password (%s;\n"
+            "not the built-in one). The people whose lines in the damaged file are whole get\n"
+            "their accounts back; a new accounts file is written.\n", PASSWORD_RULE_TEXT);
     for (int tries = 0; tries < 5; tries++) {
         kprintf("New password for root: ");
         enum shell_secret first = shell_read_secret(fresh, sizeof fresh);
@@ -691,8 +692,8 @@ static bool rescue_recovery(struct cred *who)
         if (!same) {
             kprintf("The two don't match.\n");
         } else if (!account_new_password_acceptable(fresh)) {
-            kprintf("Not that one: at least %d characters, no control characters, and not "
-                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+            kprintf("Not that one - %s; no control characters, and not the built-in "
+                    "password.\n", PASSWORD_RULE_TEXT);
         } else {
             int err = account_recover_root(fresh, ACCOUNT_REQ_BY_RESCUE);
             int checked = err == 0 ? account_check_password("root", fresh, who) : err;

@@ -131,6 +131,12 @@ void ktest_skip(struct ktest_context *ctx, const char *format, ...)
  * runs). At most KTEST_AT_END_MAX at once; false when full (the caller
  * then cleans up itself). Outside a test both say false and do nothing.
  */
+/* The test account "ktuser" (uid 1000), made at the start of a test run
+ * (kernel.c): its password, which meets the rule for new passwords
+ * (K1435: at least 8 characters, not a most common one). User-space test
+ * programs (runastest) spell it out. */
+#define KTUSER_PASSWORD "ktuser password"
+
 #define KTEST_AT_END_MAX 8
 bool ktest_at_end(void (*fn)(void *arg), void *arg);
 void ktest_at_end_cancel(void (*fn)(void *arg), void *arg);

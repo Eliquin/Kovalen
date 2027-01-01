@@ -1431,7 +1431,10 @@ static void test_per_file_buttons(void)
             other[others++] = f->item;
     }
     CHECK(folder != TJ_NONE && first != TJ_NONE && others == 2);
-    CHECK(files(&agent, job, 0, TX_FILTER_LEFT) == 0);         /* agents may look */
+    /* K1452: an agent sees only its own jobs and those inside its folder
+     * grants (this service has none for it): the person's job is not
+     * its to look at, by number either. */
+    CHECK(files(&agent, job, 0, TX_FILTER_LEFT) == -EPERM && last.rule == TX_RULE_GRANTS);
     /* Refusals, each with its rule. */
     CHECK(file_act(&agent, job, first, TX_FILE_STOP) == -EPERM && last.rule == TX_RULE_AGENT);
     CHECK(file_act(&p, job, folder, TX_FILE_SKIP) == -EINVAL && last.rule == TX_RULE_NOT_ALLOWED);
@@ -2421,7 +2424,8 @@ static void test_undo_in_service(void)
     struct prog agent = program(&s, ME, 7, PID + 1);
     CHECK(hello(&agent) == 0);
     CHECK(job_ref(&agent, TX_UNDO, copy, 0) == -EPERM && last.rule == TX_RULE_AGENT);
-    CHECK(job_ref(&agent, TX_SUMS, copy, 0) == 0);              /* (reading is fine) */
+    /* K1452: reading the person's job outside its grants: refused. */
+    CHECK(job_ref(&agent, TX_SUMS, copy, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
     ts_stop(&s);
 
     /* A restart keeps the marks: undone, and what each undo undoes. */
@@ -2485,7 +2489,8 @@ static void test_undo_in_service(void)
     }
     struct prog looker = program(&s, ME, 7, PID + 2);
     CHECK(hello(&looker) == 0);
-    CHECK(job_ref(&looker, TX_LEFT, lu, 0) == 0);               /* (reading is fine) */
+    /* K1452: the person's job, outside the agent's grants: not its to read. */
+    CHECK(job_ref(&looker, TX_LEFT, lu, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
     ts_stop(&s);
     /* ... and after a restart (the journal again). */
     CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
@@ -2816,7 +2821,8 @@ static void test_agent_jobs(void)
     CHECK(!exists("/a/dst/src") && jfile(job, false) == NULL);   /* memory only */
     /* Only the person answers; nothing else moves it. */
     CHECK(control(&a, TX_ALLOW, job) == -EPERM && last.rule == TX_RULE_AGENT);
-    CHECK(control(&other, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    /* (Agent 5 isn't running: it sees none of another's jobs, K1452.) */
+    CHECK(control(&other, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_GRANTS);
     CHECK(control(&p, TX_RESUME, job) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     CHECK(job_ref(&p, TX_CANCEL_REMOVE, job, 0) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     CHECK(job_ref(&p, TX_SUMS, job, 0) == -EINVAL);
@@ -2924,9 +2930,12 @@ static void test_agent_jobs(void)
     CHECK(control(&a, TX_RESUME, job) == -EPERM && last.rule == TX_RULE_AGENT);
     /* Its own job it may pause and cancel; not another's. */
     uint64_t mine = job;
-    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0);
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
     CHECK(control(&a, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_AGENT);
     CHECK(reaches(&p, job, TX_FINISHED));
+    drop(find("/a/dst/src/one.txt"));
+    drop(find("/a/dst/src/two.txt"));
+    drop(find("/a/dst/src"));
     CHECK(control(&a, TX_CANCEL, mine) == 0 && reaches(&p, mine, TX_CANCELLED));
     /* K818: its grant taken back while its job runs: the job is held at
      * the next tick, not when it ends, and only the person resumes it. */
@@ -3008,6 +3017,12 @@ static void test_agent_jobs(void)
         ts_tick(&s);
     }
     CHECK(state_of(&p, 60, &r) == TX_PAUSED && r.agent == 9 && marked_paused(60));
+    /* Read back, an agent's job is no longer its own (K1452): outside
+     * its grants it doesn't see it; inside them it sees it, and still
+     * can't control it. */
+    CHECK(control(&a, TX_CANCEL, 61) == -EPERM && last.rule == TX_RULE_GRANTS &&
+          state_of(&a, 61, NULL) == 0 && state_of(&p, 61, NULL) == TX_FINISHED);
+    grants_are("/a/srcx", "/b/dst");
     CHECK(control(&a, TX_CANCEL, 61) == -EPERM && last.rule == TX_RULE_AGENT &&
           strstr(last.text, "isn't this agent's") != NULL);
     /* The table is full: an agent's ask pushes out none of the person's
@@ -3018,6 +3033,103 @@ static void test_agent_jobs(void)
     CHECK(control(&p, TX_RESUME, 60) == 0 && reaches(&p, 60, TX_FINISHED));
     ts_stop(&s);
     answer(&p, 0);
+    CHECK(shms_open() == 0);
+}
+
+/* K1452 (owner's rule): an agent lists, watches and asks about only the
+ * jobs it asked for itself and those whose every path is inside its
+ * folder grants (looked up as the kernel judges a grant: no link on the
+ * way). The rest of the person's jobs - their titles, paths and names -
+ * are left out of its list and its watch, and asked about by number are
+ * refused with TX_RULE_GRANTS. The person's programs see every job. */
+static bool progress_for(struct prog *p, uint64_t job)
+{
+    struct port *q = port_of(p->port);
+    for (int k = 0; k < q->count; k++) {
+        struct tx_progress pr;
+        if (q->inbox[k].size != sizeof pr)
+            continue;
+        memcpy(&pr, q->inbox[k].data, sizeof pr);
+        if (pr.header.type == TX_EV_PROGRESS && pr.job == job)
+            return true;
+    }
+    return false;
+}
+
+static void test_agent_sees_only_its_share(void)
+{
+    svc_world();
+    struct ts_os os = fake_os;
+    os.agent_folders = f_agent_folders;
+    os.beneath = f_beneath;
+    os.agents_may_ask = f_agents_may_ask;
+    agent_alive = true;
+    agents_ask = true;
+    grants_are("/a/src", "/a/dst");
+    put_dir("/a/dst/real");
+    struct node *ln = make("/a/dst/ln", TJ_LINK);       /* a link inside a grant */
+    CHECK(ln != NULL);
+    if (ln != NULL)
+        snprintf(ln->target, TJ_PATH_MAX, "%s", "/b/dst");
+    struct ts_service s;
+    CHECK(ts_init(&s, &os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    struct prog a = program(&s, ME, 9, PID + 1);
+    CHECK(hello(&p) == 0 && hello(&a) == 0);
+    /* The agent watches every job from the start. */
+    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = TX_WATCH_ALL };
+    CHECK(ask(&a, &w, sizeof w, -1) == 0);
+
+    uint64_t outside, inside, linked, own;
+    /* The person's job to another disk: not the agent's to see. */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &outside) == 0);
+    /* Every path inside its grants: it sees it. */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst/real", "/a/src/one.txt", &inside) == 0);
+    /* Inside by name, but through a link: not inside as the kernel judges. */
+    CHECK(job_new(&p, TJ_CHECK, TJ_ASK, "/a/dst/ln/list.b2", "/a/src", &linked) == 0);
+    /* Its own job, allowed by the person. */
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src/two.txt", &own) == 0);
+    own = last.job;
+    CHECK(control(&p, TX_ALLOW, own) == 0);
+    CHECK(reaches(&p, outside, TX_FINISHED) && reaches(&p, inside, TX_FINISHED) &&
+          reaches(&p, own, TX_FINISHED));
+    for (int i = 0; i < 5; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    /* Its watch told it of its share only. */
+    CHECK(!progress_for(&a, outside) && !progress_for(&a, linked));
+    CHECK(progress_for(&a, inside) && progress_for(&a, own));
+    /* Its list: the same. */
+    CHECK(state_of(&a, outside, NULL) == 0 && state_of(&a, linked, NULL) == 0);
+    CHECK(state_of(&a, inside, NULL) == TX_FINISHED && state_of(&a, own, NULL) == TX_FINISHED);
+    /* The person sees everything. */
+    CHECK(state_of(&p, outside, NULL) == TX_FINISHED && state_of(&p, linked, NULL) != 0);
+    /* By number: refused with the rule, every read. */
+    CHECK(job_ref(&a, TX_PATHS, outside, 0) == -EPERM && last.rule == TX_RULE_GRANTS &&
+          strstr(last.text, "folder grants") != NULL);
+    CHECK(job_ref(&a, TX_ITEMS, outside, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(job_ref(&a, TX_SUMS, linked, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(job_ref(&a, TX_LEFT, outside, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(files(&a, outside, 0, TX_FILTER_TOPS) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(job_ref(&a, TX_PATHS, inside, 0) == 0 && job_ref(&a, TX_PATHS, own, 0) == 0);
+    CHECK(files(&a, inside, 0, TX_FILTER_TOPS) == 0);
+    /* A watch turned on now is told of its share only, and says so. */
+    CHECK(ask(&a, &w, sizeof w, -1) == 0 && last.count == 2 && last.next == 2);
+    /* Its grants taken back: only its own job is left in its sight. */
+    grants_are(NULL, NULL);
+    CHECK(state_of(&a, inside, NULL) == 0 && state_of(&a, own, NULL) == TX_FINISHED);
+    CHECK(job_ref(&a, TX_PATHS, inside, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    /* ... and given again: back. */
+    grants_are("/a/src", "/a/dst");
+    CHECK(state_of(&a, inside, NULL) == TX_FINISHED);
+    /* An agent that isn't running sees its own jobs, no other. */
+    agent_alive = false;
+    CHECK(state_of(&a, inside, NULL) == 0 && state_of(&a, own, NULL) == TX_FINISHED);
+    agent_alive = true;
+    ts_stop(&s);
+    answer(&p, 0);
+    answer(&a, 0);
     CHECK(shms_open() == 0);
 }
 
@@ -3197,6 +3309,7 @@ int main(void)
     test_undo_puts_back();
     test_check_in_service();
     test_agent_jobs();
+    test_agent_sees_only_its_share();
     test_goes_on_when_the_disk_is_back();
     test_agents_cannot_fill_the_table();
     test_never_runnable_job_fails_clearly();
