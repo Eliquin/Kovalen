@@ -279,7 +279,44 @@ static void test_window(void)
     step(a);
     kui_meaning(ui, meaning, sizeof meaning);
     CHECK_HAS(meaning, "Turned off with Super+Esc.");
+    /* Audit 17 F1: the desktop took the lens away by itself; the person's
+     * "on" again must be asked anew (it equals the last ask, but the
+     * desktop has answered since), not dropped as "asked already". */
+    uint32_t before_on = kui_app_magnify_asked(a, NULL, NULL, NULL, NULL);
+    CHECK(kui_act(ui, control(NULL, "switch"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(m.want_on);
+    CHECK(kui_app_magnify_asked(a, &on, NULL, NULL, NULL) == before_on + 1 && on);
+    /* A refusal, then on again: asked anew too. */
+    desktop_says(a, false, WM_MAG_NOT_PERSON, "the screen is locked");
+    CHECK(!m.want_on);
+    step(a);
+    CHECK(kui_act(ui, control(NULL, "switch"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(m.want_on);
+    CHECK(kui_app_magnify_asked(a, &on, NULL, NULL, NULL) == before_on + 2 && on);
+    /* With no answer since, the same ask is still sent only once. */
+    mag_ask(&m);
+    CHECK(kui_app_magnify_asked(a, NULL, NULL, NULL, NULL) == before_on + 2);
     kui_app_destroy(a);
+
+    /* Audit 17 L15: an ask kui refuses (here: no kui_magnifier) is said,
+     * and the switch shows what is true - not "Turning the lens on..."
+     * for ever. */
+    struct kui_app_def bare = { .size = sizeof bare, .state = &m, .view = mag_view,
+                                .update = mag_update };
+    kui_app *b = NULL;
+    CHECK(kui_app_create(&bare, &b) == 0);
+    if (b != NULL) {
+        mag_init(&m, NULL);
+        m.app = b;
+        mag_set_on(&m, true);
+        CHECK(!m.want_on && m.answered);
+        CHECK_HAS(m.notice, "Can't ask for the lens: not allowed.");
+        CHECK(strcmp(mag_title(&m), "Magnifier is off") == 0);
+        kui_app_destroy(b);
+        m.app = NULL;
+    }
 }
 
 /* ------------------------------------------------------------ settings -- */
@@ -311,6 +348,34 @@ static void test_settings(void)
     mag_init(&m, prefs);
     CHECK(m.width == KUI_MAG_WIDTH_MAX && m.height == KUI_MAG_HEIGHT_MIN);
     CHECK(m.zoom_pct == 400 || m.zoom_pct == 500);
+    /* Audit 17 L15: a change is kept a moment later, without the window
+     * closing (a killed Magnifier kept nothing before). */
+    mag_init(&m, prefs);
+    kui_app *a = headless(&m);
+    CHECK(a != NULL);
+    if (a != NULL) {
+        struct kui_msg msg = { .size = sizeof msg, .msg = MSG_WIDTH, .value = 730,
+                               .source = KUI_SOURCE_PERSON };
+        CHECK(kui_app_deliver(a, &msg));
+        CHECK(m.dirty && m.save_timer > 0);
+        int timer = m.save_timer;
+        msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_HEIGHT, .value = 410,
+                                .source = KUI_SOURCE_PERSON };
+        CHECK(kui_app_deliver(a, &msg));
+        CHECK(m.save_timer == timer);               /* one save for a drag */
+        msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_SAVE, .value = timer,
+                                .source = KUI_SOURCE_PERSON };
+        CHECK(kui_app_deliver(a, &msg));            /* not a control's */
+        CHECK(m.dirty);
+        msg.source = KUI_SOURCE_PROGRAM;
+        CHECK(kui_app_deliver(a, &msg));
+        CHECK(!m.dirty && m.save_timer == 0 && m.notice[0] == '\0');
+        kui_app_destroy(a);
+        settings_close(prefs);
+        prefs = settings_open_in(root, "magnifier");
+        mag_init(&m, prefs);
+        CHECK(m.width == 730 && m.height == 410);
+    }
     settings_close(prefs);
     char path[FILE_PATH_MAX];
     snprintf(path, sizeof path, "%s/magnifier.conf", root);

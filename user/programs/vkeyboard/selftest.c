@@ -260,9 +260,12 @@ static void test_layout_told(void)
         return;
     CHECK(strcmp(st.layout, "us") == 0, "starts on us: %s", st.layout);
     st.test_layout = "de";
+    uint32_t looks = st.looks;
     told(app, WM_KEYS_ON, "Notes", "", 0, 0);
     CHECK(strcmp(st.layout, "de") == 0, "the desktop's word brought the new layout: %s",
           st.layout);
+    CHECK(st.looks == looks + 1, "one look at the system per word (audit 17 L14): %u",
+          (unsigned)(st.looks - looks));
     st.test_layout = NULL;
     kui_app_destroy(app);
 }

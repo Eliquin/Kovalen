@@ -1116,6 +1116,8 @@ include tools/fuzz/taskmgr/fuzz.mk
 include tools/fuzz/wav/fuzz.mk
 # ... and of Notepad's text encodings (K559); adds fuzz-notepad-quick.
 include tools/fuzz/notepad/fuzz.mk
+# ... and of the Terminal's grid, paste and tab label (audit 17 L5).
+include tools/fuzz/terminal/fuzz.mk
 # ... and of a shortcut file's text; adds fuzz-shortcut-quick.
 include tools/fuzz/shortcut/fuzz.mk
 # ... and of the transfer engine's journal, read and resumed (TR1); adds

@@ -13,13 +13,15 @@
  *     view.c      drawing: the text (only rows that changed, from a cache
  *                 of drawn cells), the tab strip, the find bar, the
  *                 scroll bar
- *     menu.c      the right-click menu
- *     dialog.c    the Preferences dialog
+ *     ui.c        the view (kui): the strip, the find bar, the menu, the
+ *                 Preferences dialog and the paste question
+ *     paste.c     pasted text made safe, and the paste fed to the shell
  *     selftest.c  `terminal --selftest`: all of the models, without a window
  *     bench.c     `terminal --flood` and `terminal --bench`: measuring
  *
- * The shell itself runs in the kernel (src/shell), a new one for every
- * TAB: SYS_TERMINAL_OPEN starts it and gives us a handle. What it (and
+ * The shell is /bin/kosh (user/programs/kosh), a new one for every TAB,
+ * started by the kernel as this window's child (audit 13):
+ * SYS_TERMINAL_OPEN starts it and gives us a handle. What it (and
  * every program it runs) prints, we read from the handle and put on that
  * tab's grid; what is typed, we write to the handle (proc/terminal.h).
  * Closing a tab closes its handle: the shell ends, its programs stop.
@@ -72,6 +74,8 @@ struct grid {
     int          param_count;
     uint32_t     utf8;              /* the character so far                */
     int          utf8_left;         /* continuation bytes still to come    */
+    uint32_t     utf8_min;          /* the least the sequence may encode
+                                       (shorter forms are overlong)        */
     char         osc[GRID_OSC_MAX]; /* an ESC ] code being collected       */
     size_t       osc_length;
     /* What programs told us with ESC ] codes (see grid.c). */
@@ -137,6 +141,28 @@ void grid_word_at(const struct grid *g, struct grid_pos at, struct grid_pos *fro
  * onto), [*from, *to). */
 void grid_line_at(const struct grid *g, uint64_t line, struct grid_pos *from,
                   struct grid_pos *to);
+
+/* =============================================================== paste == */
+
+#define PASTE_MAX        (1024u * 1024u)    /* bytes at most; more is refused */
+#define PASTE_LARGE      5120u      /* more than this asks first (Windows
+                                       Terminal's largePasteWarning)       */
+#define PASTE_PREVIEW_LINES   4     /* the question shows this much of it  */
+#define PASTE_PREVIEW_COLUMNS 72
+
+/* Make pasted text safe for a shell, in place (paste.c has the rules: no
+ * control characters but tab and new line, "\r\n" -> "\n", no C1 or bidi
+ * controls, no invalid UTF-8, a single line without its Enter). The new
+ * length. */
+size_t   paste_clean(char *text, size_t length);
+/* Lines in it (a last line without '\n' counts). */
+uint32_t paste_lines(const char *text, size_t length);
+/* Ask before pasting it: a new line left in it, or more than PASTE_LARGE. */
+bool     paste_should_ask(const char *text, size_t length);
+/* Its first PASTE_PREVIEW_LINES lines, each cut at PASTE_PREVIEW_COLUMNS
+ * bytes (on a character's boundary, "..." after), for the question; at
+ * most size - 1 bytes and a '\0'. The length. */
+size_t   paste_preview(const char *text, size_t length, char *out, size_t size);
 
 /* ================================================================ find == */
 
@@ -235,6 +261,8 @@ struct prefs {
     bool              bell_flash;
     bool              bell_sound;
     bool              copy_on_select;
+    bool              paste_warning;        /* ask before several lines or
+                                               a lot of text (audit 17 F3) */
     enum right_click  right_click;
     int32_t           width, height;        /* the window's, remembered    */
 };
@@ -282,6 +310,10 @@ struct tab {
     size_t        find_cursor, find_anchor;
     uint64_t      bells_seen;
     uint64_t      title_seen;       /* grid.title_changes shown            */
+    /* A paste going in (audit 17 F2): fed as the shell's input ring has
+     * room, never cut; a key the person types stops what is left. */
+    char         *paste;            /* malloc'd, NULL: none                */
+    size_t        paste_length, paste_sent;
 };
 
 struct tab_list {

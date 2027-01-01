@@ -99,10 +99,25 @@ void mag_update(kui_app *app, void *state, const struct kui_msg *msg, void *user
                 mag_answer(m, i->on != 0, i->reason, i->text);
         }
         break;
+    case MSG_SAVE:
+        if (msg->source == KUI_SOURCE_PERSON)
+            break;                      /* the timer's, never a control's */
+        m->save_timer = 0;
+        mag_keep(m);
+        break;
     case MSG_CLOSE:
         kui_quit(app, 0);
         break;
     default:
         break;
+    }
+    /* Audit 17 L15: changed sizes are kept a moment after the last change
+     * (one save for a slider's drag), so a killed Magnifier loses nothing. */
+    if (m->dirty && m->prefs != NULL && m->save_timer <= 0 && msg->msg != MSG_CLOSE) {
+        int id = kui_timer_start(app, MSG_SAVE, MAG_SAVE_DELAY_MS, false);
+        if (id > 0)
+            m->save_timer = id;
+        else
+            mag_keep(m);                /* no timer to spare: keep them now */
     }
 }

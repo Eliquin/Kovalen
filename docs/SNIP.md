@@ -87,6 +87,12 @@ capture ends.
   happened and why not ("No snip: the screen is locked.").
 - A faked answer (a `WM_EV_SNIP` not from the desktop, or of the wrong
   size) is ignored.
+- **Never stuck** (audit 17 L3): when the ask can't reach the desktop
+  (kui says so at once: `KUI_WHAT_SNIP` with `.raw` NULL and the error)
+  or no answer comes within the delay plus 120 s (the desktop restarted),
+  "taking" ends with the reason and New works again; a late answer is
+  still taken. The clipboard's limit in the notices comes from
+  `CLIPBOARD_ITEM_LIMIT` (64 MB), never a stale number (L4).
 
 ## The protocol
 
@@ -103,7 +109,9 @@ height, text; the picture's shared memory as the message's handle).
   model (ways, delays, settings), the answers and their lines, Copy's
   BMP decoded back to the same pixels, a whole 1920 x 1080 snip
   copied, one over 64 MB refused, the PNG decoded back to the same pixels, agents
-  refused New, a faked answer ignored, and five golden images (empty,
+  refused New, a faked answer ignored, an unsent ask and a missing
+  answer ending "taking" (audit 17 L3), the clipboard's limit in words
+  from `CLIPBOARD_ITEM_LIMIT` (L4), and five golden images (empty,
   a snip, light, high contrast, a refusal). `snip_refuses_unknown_arguments`.
 - KTEST `desktop_lets_the_person_snip_and_refuses_everyone_else`, on the
   real desktop and framebuffer: `wmtest snip-stranger` refused as the

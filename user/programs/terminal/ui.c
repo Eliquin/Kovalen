@@ -436,7 +436,7 @@ static void menu(kui_ui *ui)
 #undef ADD
     kui_menu(ui, .key = kui_key_n("menu", app.menu_generation), .msg = MSG_MENU,
              .placement = KUI_PLACE_AT, .at_x = app.menu_x, .at_y = app.menu_y,
-             .width = KUI_FIXED(264), .name = "Terminal") {
+             .width = KUI_FIXED(264), .name = "Terminal", .flags = KUI_PERSON_ONLY) {
         for (int i = 0; i < n; i++) {
             if (items[i].label == NULL) {
                 kui_menu_separator(ui);
@@ -514,92 +514,111 @@ static void preferences(kui_ui *ui)
     if (!app.prefs_open)
         return;
     const struct prefs *p = &app.prefs;
-    int32_t h = 64 + 24 + CARD_H + 30 + 8 * ROW_H + 20 + 32 + PREFS_MARGIN;
+    int32_t h = 64 + 24 + CARD_H + 30 + 9 * ROW_H + 8 + 32 + PREFS_MARGIN;
     int32_t w = PREFS_W < window_points_w() - 16 ? PREFS_W : window_points_w() - 16;
-    if (h > window_points_h() - 16)
+    /* Too short for them all: the settings scroll, and room is kept on
+     * the right for the scroll bar, so it never covers a switch. */
+    int32_t bar = 0;
+    if (h > window_points_h() - 16) {
         h = window_points_h() - 16;
+        bar = 12;
+    }
     kui_dialog_open(ui, KUI_P(.key = kui_key_n("prefs", app.prefs_generation), .msg = MSG_PREFS,
                               .width = KUI_FIXED(w), .height = KUI_FIXED(h),
                               .pad = { .left = PREFS_MARGIN, .top = 18, .right = PREFS_MARGIN,
-                                       .bottom = PREFS_MARGIN }),
+                                       .bottom = PREFS_MARGIN },
+                              .flags = KUI_PERSON_ONLY),
                     "Preferences");
     kui_column(ui, KUI_KEY("content"), .width = KUI_GROW, .height = KUI_GROW, .gap = 0) {
-        kui_text(ui, "Colours", KUI_KEY("colours"), .width = KUI_GROW, .height = KUI_FIXED(24));
-        int32_t gap = (w - 2 * PREFS_MARGIN - SCHEME_COUNT * CARD_W) / (SCHEME_COUNT - 1);
-        if (gap < 4)
-            gap = 4;
-        int current = scheme_index(p->scheme);
-        kui_row(ui, KUI_KEY("schemes"), .width = KUI_GROW, .gap = (uint16_t)gap) {
-            for (int i = 0; i < SCHEME_COUNT; i++) {
-                card_index_of[i] = i;
-                card_painters[i] = (struct kui_painter){ .paint_state = paint_card,
-                                                         .user = &card_index_of[i],
-                                                         .version = (uint64_t)(current + 1) };
-                kui_column(ui, KUI_KEY_N("scheme", (uint64_t)i), .gap = 4) {
-                    kui_custom(ui, KUI_KEY("card"), .width = KUI_FIXED(CARD_W),
-                               .height = KUI_FIXED(CARD_H), .painter = &card_painters[i],
-                               .msg = MSG_SCHEME_0 + (uint32_t)i, .flags = KUI_FOCUSABLE,
-                               .name = schemes[i].name, .checked = i == current);
-                    kui_text(ui, schemes[i].name, KUI_KEY("name"), .width = KUI_FIXED(CARD_W),
-                             .text_align = KUI_CENTER,
-                             .font = KUI_FONT(i == current ? KUI_F_STRONG : KUI_F_CAPTION),
-                             .color = KUI_TOKEN(i == current ? KUI_C_TEXT : KUI_C_TEXT_2));
+        /* The settings scroll when the window is too short for them all
+         * (audit 17: the paste row made them taller than a 540-point
+         * window); Close stays in view below. */
+        kui_scroll(ui, KUI_KEY("settings"), .width = KUI_GROW, .height = KUI_GROW, .gap = 0,
+                   .pad = { .right = (uint16_t)bar }) {
+            kui_text(ui, "Colours", KUI_KEY("colours"), .width = KUI_GROW, .height = KUI_FIXED(24));
+            int32_t gap = (w - 2 * PREFS_MARGIN - bar - SCHEME_COUNT * CARD_W) / (SCHEME_COUNT - 1);
+            if (gap < 4)
+                gap = 4;
+            int current = scheme_index(p->scheme);
+            kui_row(ui, KUI_KEY("schemes"), .width = KUI_GROW, .gap = (uint16_t)gap) {
+                for (int i = 0; i < SCHEME_COUNT; i++) {
+                    card_index_of[i] = i;
+                    card_painters[i] = (struct kui_painter){ .paint_state = paint_card,
+                                                             .user = &card_index_of[i],
+                                                             .version = (uint64_t)(current + 1) };
+                    kui_column(ui, KUI_KEY_N("scheme", (uint64_t)i), .gap = 4) {
+                        kui_custom(ui, KUI_KEY("card"), .width = KUI_FIXED(CARD_W),
+                                   .height = KUI_FIXED(CARD_H), .painter = &card_painters[i],
+                                   .msg = MSG_SCHEME_0 + (uint32_t)i, .flags = KUI_FOCUSABLE,
+                                   .name = schemes[i].name, .checked = i == current);
+                        kui_text(ui, schemes[i].name, KUI_KEY("name"), .width = KUI_FIXED(CARD_W),
+                                 .text_align = KUI_CENTER,
+                                 .font = KUI_FONT(i == current ? KUI_F_STRONG : KUI_F_CAPTION),
+                                 .color = KUI_TOKEN(i == current ? KUI_C_TEXT : KUI_C_TEXT_2));
+                    }
                 }
             }
+            kui_box(ui, .height = KUI_FIXED(8));
+
+            static const char *const sizes[] = { "14", "16" };
+            row_open(ui, "size", "Text size", false);
+                choices(ui, MSG_FONT_0, sizes, 2, p->font_size == PREFS_FONT_LARGE);
+            kui_close(ui);
+
+            /* in enum cursor_shape's order */
+            static const char *const shapes[] = { "Block", "Bar", "Underline" };
+            row_open(ui, "cursor", "Cursor", false);
+                choices(ui, MSG_CURSOR_0, shapes, 3, (int)p->cursor);
+            kui_close(ui);
+
+            row_open(ui, "blink", "Cursor blinks", false);
+                kui_switch(ui, "", KUI_KEY("on"), .checked = p->cursor_blink, .msg = MSG_PREF_BLINK,
+                           .name = "Cursor blinks");
+            kui_close(ui);
+
+            static const char *const lengths[] = { "1000", "2000", "5000", "10000" };
+            int length_index = 0;
+            for (int i = 0; i < PREFS_SCROLLBACK_CHOICES; i++)
+                if (prefs_scrollback_choices[i] == p->scrollback)
+                    length_index = i;
+            row_open(ui, "scrollback", "Scrollback (lines per tab)", false);
+                choices(ui, MSG_SCROLLBACK_0, lengths, PREFS_SCROLLBACK_CHOICES, length_index);
+            kui_close(ui);
+
+            row_open(ui, "flash", "Bell flashes the window", false);
+                kui_switch(ui, "", KUI_KEY("on"), .checked = p->bell_flash, .msg = MSG_PREF_FLASH,
+                           .name = "Bell flashes the window");
+            kui_close(ui);
+
+            row_open(ui, "sound",
+                     app.has_audio ? "Bell plays a sound" : "Bell plays a sound (no sound device)",
+                     !app.has_audio);
+                kui_switch(ui, "", KUI_KEY("on"), .checked = p->bell_sound && app.has_audio,
+                           .msg = MSG_PREF_SOUND, .name = "Bell plays a sound",
+                           .flags = app.has_audio ? 0 : KUI_DISABLED,
+                           .tooltip = app.has_audio ? NULL : "There is no sound device.");
+            kui_close(ui);
+
+            row_open(ui, "copy", "Copy text as soon as it is selected", false);
+                kui_switch(ui, "", KUI_KEY("on"), .checked = p->copy_on_select,
+                           .msg = MSG_PREF_COPY_SELECT,
+                           .name = "Copy text as soon as it is selected");
+            kui_close(ui);
+
+            row_open(ui, "paste", "Ask before pasting several lines or a lot of text", false);
+                kui_switch(ui, "", KUI_KEY("on"), .checked = p->paste_warning,
+                           .msg = MSG_PREF_PASTE_ASK,
+                           .name = "Ask before pasting several lines or a lot of text");
+            kui_close(ui);
+
+            /* in enum right_click's order */
+            static const char *const clicks[] = { "Menu", "Copy & Paste" };
+            row_open(ui, "right", "Right-click", false);
+                choices(ui, MSG_CLICK_0, clicks, 2, (int)p->right_click);
+            kui_close(ui);
         }
+
         kui_box(ui, .height = KUI_FIXED(8));
-
-        static const char *const sizes[] = { "14", "16" };
-        row_open(ui, "size", "Text size", false);
-            choices(ui, MSG_FONT_0, sizes, 2, p->font_size == PREFS_FONT_LARGE);
-        kui_close(ui);
-
-        /* in enum cursor_shape's order */
-        static const char *const shapes[] = { "Block", "Bar", "Underline" };
-        row_open(ui, "cursor", "Cursor", false);
-            choices(ui, MSG_CURSOR_0, shapes, 3, (int)p->cursor);
-        kui_close(ui);
-
-        row_open(ui, "blink", "Cursor blinks", false);
-            kui_switch(ui, "", KUI_KEY("on"), .checked = p->cursor_blink, .msg = MSG_PREF_BLINK,
-                       .name = "Cursor blinks");
-        kui_close(ui);
-
-        static const char *const lengths[] = { "1000", "2000", "5000", "10000" };
-        int length_index = 0;
-        for (int i = 0; i < PREFS_SCROLLBACK_CHOICES; i++)
-            if (prefs_scrollback_choices[i] == p->scrollback)
-                length_index = i;
-        row_open(ui, "scrollback", "Scrollback (lines per tab)", false);
-            choices(ui, MSG_SCROLLBACK_0, lengths, PREFS_SCROLLBACK_CHOICES, length_index);
-        kui_close(ui);
-
-        row_open(ui, "flash", "Bell flashes the window", false);
-            kui_switch(ui, "", KUI_KEY("on"), .checked = p->bell_flash, .msg = MSG_PREF_FLASH,
-                       .name = "Bell flashes the window");
-        kui_close(ui);
-
-        row_open(ui, "sound",
-                 app.has_audio ? "Bell plays a sound" : "Bell plays a sound (no sound device)",
-                 !app.has_audio);
-            kui_switch(ui, "", KUI_KEY("on"), .checked = p->bell_sound && app.has_audio,
-                       .msg = MSG_PREF_SOUND, .name = "Bell plays a sound",
-                       .flags = app.has_audio ? 0 : KUI_DISABLED,
-                       .tooltip = app.has_audio ? NULL : "There is no sound device.");
-        kui_close(ui);
-
-        row_open(ui, "copy", "Copy text as soon as it is selected", false);
-            kui_switch(ui, "", KUI_KEY("on"), .checked = p->copy_on_select,
-                       .msg = MSG_PREF_COPY_SELECT, .name = "Copy text as soon as it is selected");
-        kui_close(ui);
-
-        /* in enum right_click's order */
-        static const char *const clicks[] = { "Menu", "Copy & Paste" };
-        row_open(ui, "right", "Right-click", false);
-            choices(ui, MSG_CLICK_0, clicks, 2, (int)p->right_click);
-        kui_close(ui);
-
-        kui_box(ui, .height = KUI_GROW);
         kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW) {
             kui_box(ui, .width = KUI_GROW);
             kui_button(ui, "Close", KUI_KEY("close"), .variant = KUI_BUTTON_PRIMARY,
@@ -607,6 +626,67 @@ static void preferences(kui_ui *ui)
         }
     }
     kui_close(ui);
+}
+
+/* ------------------------------------------------------ paste question -- */
+
+/* Audit 17 F3: text with several lines, or a lot of it, is asked about
+ * before it reaches the shell (each line runs as a command as it
+ * arrives), as Windows Terminal does. It shows how much and the first
+ * lines; Paste is the person's alone, Cancel and Esc anyone's. */
+static void paste_question(kui_ui *ui)
+{
+    if (app.paste_tab == NULL || app.paste_text == NULL)
+        return;
+    static char preview[PASTE_PREVIEW_LINES * (PASTE_PREVIEW_COLUMNS + 4) + 1];
+    paste_preview(app.paste_text, app.paste_length, preview, sizeof preview);
+    char size[32], what[200];
+    if (app.paste_length < 1024)
+        snprintf(size, sizeof size, "%zu bytes", app.paste_length);
+    else
+        snprintf(size, sizeof size, "%zu KB", (app.paste_length + 1023) / 1024);
+    if (app.paste_lines > 1)
+        snprintf(what, sizeof what, "This text has %u lines (%s). Each line runs as a command "
+                 "as soon as it reaches the shell.", (unsigned)app.paste_lines, size);
+    else
+        snprintf(what, sizeof what, "This is a lot of text (%s). It goes to the shell as if "
+                 "typed.", size);
+    int32_t w = 480 < window_points_w() - 16 ? 480 : window_points_w() - 16;
+    kui_dialog_open(ui, KUI_P(.key = kui_key_n("paste", app.paste_generation),
+                              .msg = MSG_PASTE_NO, .width = KUI_FIXED(w),
+                              .pad = { .left = PREFS_MARGIN, .top = 18, .right = PREFS_MARGIN,
+                                       .bottom = PREFS_MARGIN },
+                              .flags = KUI_PERSON_ONLY),
+                    "Paste into the shell?");
+    kui_column(ui, KUI_KEY("content"), .width = KUI_GROW, .gap = 10) {
+        kui_text(ui, what, KUI_KEY("what"), .width = KUI_GROW, .flags = KUI_WRAP);
+        kui_text(ui, preview, KUI_KEY("preview"), .width = KUI_GROW, .flags = KUI_WRAP,
+                 .font = KUI_FONT(KUI_F_CAPTION), .color = KUI_TOKEN(KUI_C_TEXT_2),
+                 .name = "The text's first lines");
+        if (app.paste_lines > PASTE_PREVIEW_LINES) {
+            char more[64];
+            snprintf(more, sizeof more, "... and %u more lines.",
+                     (unsigned)(app.paste_lines - PASTE_PREVIEW_LINES));
+            kui_text(ui, more, KUI_KEY("more"), .font = KUI_FONT(KUI_F_CAPTION),
+                     .color = KUI_TOKEN(KUI_C_TEXT_3));
+        }
+        kui_row(ui, KUI_KEY("buttons"), .width = KUI_GROW, .gap = 8) {
+            kui_box(ui, .width = KUI_GROW);
+            kui_button(ui, "Cancel", KUI_KEY("cancel"), .msg = MSG_PASTE_NO);
+            kui_button(ui, "Paste", KUI_KEY("yes"), .variant = KUI_BUTTON_PRIMARY,
+                       .msg = MSG_PASTE_YES, .flags = KUI_PERSON_ONLY);
+        }
+    }
+    kui_close(ui);
+}
+
+kui_id ui_paste_yes_id(void)
+{
+    kui_id id = kui_child_id(0, kui_key("kui-root"));
+    id = kui_child_id(id, kui_key_n("paste", app.paste_generation));
+    id = kui_child_id(id, kui_key("content"));
+    id = kui_child_id(id, kui_key("buttons"));
+    return kui_child_id(id, kui_key("yes"));
 }
 
 /* ---------------------------------------------------------------- view -- */
@@ -658,7 +738,9 @@ void terminal_view(kui_ui *ui, const void *state, void *user)
                              (uint64_t)app.scrollbar.hot << 1 ^ (uint64_t)app.scrollbar.dragging ^
                              (uint64_t)app.view.scheme->background << 20;
 
-    kui_column(ui, KUI_KEY("terminal"), .width = KUI_GROW, .height = KUI_GROW) {
+    /* The person's alone, all of it (audit 17 F4; app.h). */
+    kui_column(ui, KUI_KEY("terminal"), .width = KUI_GROW, .height = KUI_GROW,
+               .flags = KUI_PERSON_ONLY) {
         strip(ui);
         kui_row(ui, KUI_KEY("body"), .width = KUI_GROW, .height = KUI_GROW) {
             kui_custom(ui, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_GROW,
@@ -677,4 +759,5 @@ void terminal_view(kui_ui *ui, const void *state, void *user)
     notice(ui);
     menu(ui);
     preferences(ui);
+    paste_question(ui);
 }

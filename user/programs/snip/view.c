@@ -151,6 +151,14 @@ static void saved(struct snip *s, const struct kui_msg *m)
     snip_notice(s, false, "Saved.");
 }
 
+/* The answer came (or the ask failed): its time-out is over. */
+static void stop_waiting(struct snip *s, kui_app *app)
+{
+    if (s->wait_timer > 0 && app != NULL)
+        (void)kui_timer_stop(app, s->wait_timer);
+    s->wait_timer = 0;
+}
+
 /* --------------------------------------------------------------- update -- */
 
 void snip_update(kui_app *app, void *state, const struct kui_msg *msg, void *user)
@@ -162,8 +170,14 @@ void snip_update(kui_app *app, void *state, const struct kui_msg *msg, void *use
     if (id == MSG_NEW || id == MSG_SUMMON) {
         /* New, Ctrl+N, or Super+Shift+S while running (the desktop's
          * summon, which kui marks as the person's): the person's alone */
-        if (msg->source == KUI_SOURCE_PERSON)
-            (void)snip_ask(s);
+        if (msg->source == KUI_SOURCE_PERSON && snip_ask(s) == 0 && app != NULL) {
+            /* Audit 17 L3: the answer is waited for, not for ever. */
+            if (s->wait_timer > 0)
+                (void)kui_timer_stop(app, s->wait_timer);
+            int t = kui_timer_start(app, MSG_WAIT,
+                                    (snip_delays[s->delay] + SNIP_ANSWER_WAIT_S) * 1000u, false);
+            s->wait_timer = t > 0 ? t : 0;
+        }
     } else if (id >= MSG_MODE && id < MSG_MODE + 3) {
         if (!s->taking)
             snip_set_mode(s, id - MSG_MODE);
@@ -171,13 +185,7 @@ void snip_update(kui_app *app, void *state, const struct kui_msg *msg, void *use
         if (!s->taking)
             snip_set_delay(s, id - MSG_DELAY);
     } else if (id == MSG_COPY) {
-        int err = snip_copy(s);
-        if (err == -EFBIG)
-            snip_notice(s, true, "Too big for the clipboard (it holds 4 MB): Save keeps it.");
-        else if (err < 0 && err != -ENOENT)
-            snip_notice(s, true, "Not copied: %s.", error_name(err));
-        else if (err == 0)
-            snip_notice(s, false, "Copied to the clipboard.");
+        snip_copy_notice(s, snip_copy(s));
     } else if (id == MSG_SAVE) {
         ask_save(s, app);
     } else if (id == MSG_CHOOSER) {
@@ -189,9 +197,23 @@ void snip_update(kui_app *app, void *state, const struct kui_msg *msg, void *use
         if (msg->source == KUI_SOURCE_PROGRAM && msg->what == KUI_WHAT_SNIP &&
             msg->raw != NULL && msg->raw_size == sizeof(struct wm_snip_info)) {
             const struct wm_snip_info *i = msg->raw;
+            stop_waiting(s, app);
             snip_answer(s, i->result, i->pixels, i->width, i->height, i->text);
             if (i->result == WM_SNIP_OK && app != NULL)
                 (void)kui_bring_to_front(app);
+        } else if (msg->source == KUI_SOURCE_PROGRAM && msg->what == KUI_WHAT_SNIP &&
+                   msg->raw == NULL && msg->value < 0 && msg->value >= INT32_MIN) {
+            /* kui couldn't send the ask at all (audit 17 L3) */
+            stop_waiting(s, app);
+            snip_unsent(s, (int)msg->value);
+        }
+    } else if (id == MSG_WAIT) {
+        /* the timer's alone (a control never sends it), and only the
+         * current one: an old timer's late message is nothing */
+        if (msg->source == KUI_SOURCE_PROGRAM && s->wait_timer > 0 &&
+            msg->value == s->wait_timer) {
+            s->wait_timer = 0;
+            snip_timed_out(s);
         }
     }
 }

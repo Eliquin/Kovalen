@@ -317,6 +317,61 @@ static void test_window(void)
     CHECK(kui_act(ui, control("copy"), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == 0);
     step(a);
     CHECK(clipboard_has(CLIPBOARD_IMAGE));
+
+    /* Audit 17 L3: the ask never reached the desktop (kui says so with
+     * .raw NULL and the error): New works again, the reason is said. */
+    CHECK(kui_act(ui, control("new"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(s.taking && s.wait_timer > 0);
+    msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_SNIP, .what = KUI_WHAT_SNIP,
+                            .source = KUI_SOURCE_AGENT, .value = -EPIPE };
+    CHECK(kui_app_deliver(a, &msg));                /* not an agent's to say */
+    CHECK(s.taking);
+    msg.source = KUI_SOURCE_PROGRAM;
+    CHECK(kui_app_deliver(a, &msg));
+    CHECK(!s.taking && s.wait_timer == 0 && s.notice_bad && s.have);
+    CHECK_HAS(s.notice, "The desktop couldn't be asked for a snip: ");
+    /* ... or no answer ever comes (the desktop restarted): after the wait
+     * New works again; only the current timer's message counts. */
+    step(a);
+    CHECK(kui_act(ui, control("new"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(s.taking && s.wait_timer > 0);
+    int timer = s.wait_timer;
+    msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_WAIT, .value = timer,
+                            .source = KUI_SOURCE_PERSON };
+    CHECK(kui_app_deliver(a, &msg));
+    msg.source = KUI_SOURCE_AGENT;
+    CHECK(kui_app_deliver(a, &msg));
+    msg = (struct kui_msg){ .size = sizeof msg, .msg = MSG_WAIT, .value = timer + 99,
+                            .source = KUI_SOURCE_PROGRAM };
+    CHECK(kui_app_deliver(a, &msg));
+    CHECK(s.taking);
+    msg.value = timer;
+    CHECK(kui_app_deliver(a, &msg));
+    CHECK(!s.taking && s.wait_timer == 0 && s.notice_bad);
+    CHECK_HAS(s.notice, "The desktop didn't answer.");
+    step(a);
+    kui_meaning(ui, meaning, sizeof meaning);
+    CHECK_HAS(meaning, "The desktop didn't answer.");
+    /* A late answer is still taken. */
+    desktop_says(a, WM_SNIP_OK, pattern, PW, PH, "", KUI_SOURCE_PROGRAM);
+    CHECK(!s.taking && s.have && s.version == 2);
+    step(a);
+    /* An answer in time ends the wait's timer. */
+    CHECK(kui_act(ui, control("new"), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0);
+    step(a);
+    CHECK(s.wait_timer > 0);
+    desktop_says(a, WM_SNIP_CANCELLED, NULL, 0, 0, "", KUI_SOURCE_PROGRAM);
+    CHECK(!s.taking && s.wait_timer == 0);
+
+    /* Audit 17 L4: the clipboard's limit in words is CLIPBOARD_ITEM_LIMIT
+     * (64 MB, K795), for a new snip and the Copy button alike. */
+    char limit[32];
+    snprintf(limit, sizeof limit, "it holds %u MB", (unsigned)(CLIPBOARD_ITEM_LIMIT >> 20));
+    snip_copy_notice(&s, -EFBIG);
+    CHECK_HAS(s.notice, limit);
+    CHECK(CLIPBOARD_ITEM_LIMIT >> 20 == 64);
     snip_free(&s);
     kui_app_destroy(a);
 }

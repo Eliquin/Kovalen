@@ -59,6 +59,52 @@ void tabs_cycle(struct tab_list *l, int direction)
     l->active = next;
 }
 
+/* Copy at most n bytes of `in` into out (size bytes with its '\0') as
+ * text safe to show as a title (audit 17 L2): only whole, valid UTF-8
+ * characters (RFC 3629), none of the C0 or C1 controls, DEL or the bidi
+ * controls that reorder what is shown (U+061C, U+200E, U+200F, U+202A-U+202E,
+ * U+2066-U+2069); never a character cut at the end. A program names its
+ * tab, so what it says is hostile. */
+static void safe_label(char *out, size_t size, const char *in, size_t n)
+{
+    size_t o = 0, i = 0;
+    while (i < n && in[i] != '\0') {
+        uint8_t b = (uint8_t)in[i];
+        size_t len;
+        uint32_t c, min;
+        if (b < 0x80) {
+            len = 1, c = b, min = 0;
+        } else if (b >= 0xC2 && b <= 0xDF) {
+            len = 2, c = b & 0x1Fu, min = 0x80;
+        } else if (b >= 0xE0 && b <= 0xEF) {
+            len = 3, c = b & 0x0Fu, min = 0x800;
+        } else if (b >= 0xF0 && b <= 0xF4) {
+            len = 4, c = b & 0x07u, min = 0x10000;
+        } else {
+            i++;
+            continue;
+        }
+        size_t k = 1;
+        for (; k < len && i + k < n && ((uint8_t)in[i + k] & 0xC0) == 0x80; k++)
+            c = (c << 6) | ((uint8_t)in[i + k] & 0x3Fu);
+        if (k < len) {
+            i++;                        /* cut short: dropped */
+            continue;
+        }
+        bool bad = c < min || c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F) ||
+                   (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF || c == 0x061C || c == 0x200E ||
+                   c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069);
+        if (!bad) {
+            if (o + len + 1 > size)
+                break;                  /* full: nothing cut in half */
+            memcpy(out + o, in + i, len);
+            o += len;
+        }
+        i += len;
+    }
+    out[o] = '\0';
+}
+
 void tab_label(const struct tab *t, char *out, size_t size)
 {
     if (size == 0)
@@ -82,12 +128,10 @@ void tab_label(const struct tab *t, char *out, size_t size)
             strlcpy(out, "/", size);
             return;
         }
-        size_t n = length - start < size - 1 ? length - start : size - 1;
-        memcpy(out, title + start, n);
-        out[n] = '\0';
+        safe_label(out, size, title + start, length - start);
         return;
     }
-    strlcpy(out, title, size);
+    safe_label(out, size, title, strlen(title));
 }
 
 /* -------------------------------------------------------- selecting -- */

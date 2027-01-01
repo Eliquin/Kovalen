@@ -80,6 +80,8 @@
 #define BEEP_FRAMES   (48000 / 12)  /* about 80 ms                         */
 #define DEFAULT_COLS  90
 #define DEFAULT_ROWS  28
+#define PASTE_RETRY_MS 20           /* a paste waiting for room in the
+                                       shell's input ring tries again      */
 
 struct app app;
 
@@ -241,7 +243,11 @@ static struct grid_pos cell_at(struct tab *t, int32_t x, int32_t y, bool round)
 static void update_title(void)
 {
     struct tab *t = tabs_active(&app.tabs);
-    char label[64], title[KUI_TITLE_MAX];
+    /* The program's part is cut so " - Terminal" always fits (audit 17
+     * L2): a program can't push the marker out of the taskbar and
+     * Alt+Tab. tab_label keeps it valid UTF-8, without controls. */
+    static const char suffix[] = " \xE2\x80\x94 Terminal";
+    char label[KUI_TITLE_MAX - sizeof suffix + 1], title[KUI_TITLE_MAX];
     if (t == NULL) {
         strlcpy(title, "Terminal", sizeof title);
     } else {
@@ -249,7 +255,7 @@ static void update_title(void)
         if (strcmp(label, "Terminal") == 0)
             strlcpy(title, "Terminal", sizeof title);
         else
-            snprintf(title, sizeof title, "%s \xE2\x80\x94 Terminal", label);
+            snprintf(title, sizeof title, "%s%s", label, suffix);
     }
     if (app.kui != NULL && kui_set_title(app.kui, title) < 0)
         kui_set_title(app.kui, "Terminal");     /* a program's odd title */
@@ -276,10 +282,15 @@ static void watch(struct tab *t)
         kui_watch(app.kui, t->shell, MSG_SHELL);
 }
 
+static void paste_question_end(void);
+
 static void tab_destroy(struct tab *t)
 {
     if (t == NULL)
         return;
+    if (app.paste_tab == t)
+        paste_question_end();           /* asked for this tab: it is gone */
+    free(t->paste);
     /* Closing the handle hangs up: the shell ends, its programs stop. */
     if (t->shell >= 0) {
         if (app.kui != NULL)
@@ -415,12 +426,15 @@ static void copy_selection(struct tab *t, bool keep)
         t->selected = false;
 }
 
+/* The window's own short text to the shell (the installed app's command
+ * typed in at the start: far under the 1 KB input ring). Not for pastes:
+ * they go through paste() below. */
 static void send_text(struct tab *t, const char *text, size_t length)
 {
     while (length > 0 && t->shell >= 0) {
         long taken = terminal_write(t->shell, text, length, TERMINAL_INPUT_TEXT);
         if (taken <= 0)
-            return;                     /* full: the rest is dropped */
+            return;
         text += taken;
         length -= (size_t)taken;
     }
@@ -437,23 +451,155 @@ static bool reads_raw(const struct tab *t)
     return mode.depth > 0 && !(mode.flags & CONSOLE_LINE_MODE);
 }
 
+/* ------------------------------------------------------------ paste -- */
+
+/* Audit 17 F2, F3. A paste is made safe (paste.c), asked about when it
+ * has several lines or is large (the question, ui.c), then FED to the
+ * shell as its input ring (1 KB, proc/terminal.h) has room: after each of
+ * the shell's outputs and on a short timer, never cut, never dropped. A
+ * key the person types while it goes in stops what is left (the person
+ * wins), and says how much wasn't sent. */
+
+static bool any_paste(void)
+{
+    for (int i = 0; i < app.tabs.count; i++)
+        if (app.tabs.tabs[i]->paste != NULL)
+            return true;
+    return false;
+}
+
+static void paste_timer_update(void)
+{
+    if (any_paste()) {
+        if (app.paste_timer == 0)
+            timer(&app.paste_timer, MSG_PASTE_MORE, PASTE_RETRY_MS, true);
+    } else {
+        timer_stop(&app.paste_timer);
+    }
+}
+
+static void paste_drop(struct tab *t)
+{
+    free(t->paste);
+    t->paste = NULL;
+    t->paste_length = t->paste_sent = 0;
+}
+
+/* What is left is not sent; the person hears how much. */
+static void paste_stop(struct tab *t, const char *why)
+{
+    if (t->paste == NULL)
+        return;
+    char text[160];
+    snprintf(text, sizeof text, "%s %zu of %zu bytes were not pasted.", why,
+             t->paste_length - t->paste_sent, t->paste_length);
+    paste_drop(t);
+    app_notice(text);
+    paste_timer_update();
+}
+
+static void paste_feed(struct tab *t)
+{
+    while (t->paste != NULL && t->paste_sent < t->paste_length) {
+        if (t->ended || t->shell < 0) {
+            paste_stop(t, "The shell ended.");
+            return;
+        }
+        long n = terminal_write(t->shell, t->paste + t->paste_sent,
+                                t->paste_length - t->paste_sent, TERMINAL_INPUT_TEXT);
+        if (n == 0)
+            break;                      /* full: more when there is room */
+        if (n < 0) {
+            char why[96];
+            snprintf(why, sizeof why, "The paste stopped: %s.", error_name((int)n));
+            paste_stop(t, why);
+            return;
+        }
+        t->paste_sent += (size_t)n > t->paste_length - t->paste_sent
+                             ? t->paste_length - t->paste_sent : (size_t)n;
+    }
+    if (t->paste != NULL && t->paste_sent >= t->paste_length)
+        paste_drop(t);
+    paste_timer_update();
+}
+
+static void paste_start(struct tab *t, char *text, size_t length)
+{
+    t->paste = text;                    /* ours now */
+    t->paste_length = length;
+    t->paste_sent = 0;
+    t->back = 0;
+    t->selected = false;
+    paste_feed(t);
+}
+
+static void paste_question_end(void)
+{
+    free(app.paste_text);
+    app.paste_text = NULL;
+    app.paste_length = 0;
+    app.paste_lines = 0;
+    app.paste_tab = NULL;
+}
+
+static bool tab_alive(const struct tab *t)
+{
+    for (int i = 0; i < app.tabs.count; i++)
+        if (app.tabs.tabs[i] == t)
+            return true;
+    return false;
+}
+
+/* The person's answer to the question: paste it, or not. */
+static void paste_answer(bool yes)
+{
+    struct tab *t = app.paste_tab;
+    char *text = app.paste_text;
+    size_t length = app.paste_length;
+    app.paste_text = NULL;              /* taken */
+    paste_question_end();
+    if (!yes || t == NULL || !tab_alive(t) || t->ended || t->shell < 0 || t->paste != NULL) {
+        free(text);
+        return;
+    }
+    paste_start(t, text, length);
+}
+
 static void paste(struct tab *t)
 {
     if (t->ended || t->shell < 0)
         return;
+    if (t->paste != NULL || app.paste_tab != NULL) {
+        app_notice("The last paste is still going in: wait for it, or type a key to stop it.");
+        return;
+    }
     size_t length;
     char *text = clipboard_get_text(&length, NULL);
     if (text == NULL)
         return;
-    /* Windows line ends become plain ones; a pasted line ends with Enter
-     * (the kernel makes it '\r' for a program that wants Enter so). */
-    size_t n = 0;
-    for (size_t i = 0; i < length; i++)
-        if (text[i] != '\r')
-            text[n++] = text[i];
-    send_text(t, text, n);
-    free(text);
-    t->back = 0;
+    if (length > PASTE_MAX) {
+        free(text);
+        char why[120];
+        snprintf(why, sizeof why, "That is too much text to paste (more than %u KB).",
+                 PASTE_MAX / 1024u);
+        app_notice(why);
+        return;
+    }
+    length = paste_clean(text, length);
+    if (length == 0) {
+        free(text);
+        app_notice("Nothing to paste: the text held only control characters.");
+        return;
+    }
+    if (app.prefs.paste_warning && paste_should_ask(text, length)) {
+        app.paste_tab = t;              /* the question (ui.c) asks first */
+        app.paste_text = text;
+        app.paste_length = length;
+        app.paste_lines = paste_lines(text, length);
+        app.paste_generation++;
+        return;
+    }
+    paste_start(t, text, length);
 }
 
 /* ------------------------------------------------------------- find -- */
@@ -847,6 +993,10 @@ static void raw_key(const struct input_event *e)
     }
     if (is_modifier(e->key) || t->ended || t->shell < 0)
         return;                         /* nothing to type into */
+    /* A key while a paste goes in: the person wins, the rest is not sent
+     * (audit 17 F2) - Ctrl+C then interrupts as ever. */
+    if (t->paste != NULL)
+        paste_stop(t, "Paste stopped by a key:");
     /* Typing: back to the bottom, the selection goes. */
     t->back = 0;
     t->selected = false;
@@ -1119,6 +1269,8 @@ static void shell_ready(int handle)
         size_t budget = t == tabs_active(&app.tabs) ? READ_BUDGET : READ_BUDGET / 4;
         bool alive = on_shell(t, budget);
         notice_changes();
+        if (alive && t->paste != NULL)
+            paste_feed(t);              /* the shell took some: room again */
         if (!alive) {
             /* `exit`: that tab goes (the window with the last one). */
             t->ended = true;
@@ -1139,6 +1291,12 @@ static void terminal_update(kui_app *a, void *state, const struct kui_msg *m, vo
     (void)state;
     (void)user;
     struct tab *t = tabs_active(&app.tabs);
+    /* Audit 17 F4: the person's shell is the person's alone. Every
+     * element is KUI_PERSON_ONLY (ui.c); an agent's message that gets
+     * here anyway types, pastes, clears and changes nothing. Timers and
+     * the shell's readiness are the program's own (PROGRAM). */
+    if (m->source == KUI_SOURCE_AGENT)
+        return;
     if (m->msg >= MSG_SCHEME_0 && m->msg < MSG_CHOICES_END) {
         pref_choice(m->msg);
         return;
@@ -1266,6 +1424,28 @@ static void terminal_update(kui_app *a, void *state, const struct kui_msg *m, vo
     case MSG_CLOSE:
         kui_quit(app.kui, 0);
         break;
+    case MSG_PASTE_MORE:
+        for (int i = 0; i < app.tabs.count; i++)
+            if (app.tabs.tabs[i]->paste != NULL)
+                paste_feed(app.tabs.tabs[i]);
+        paste_timer_update();
+        break;
+    case MSG_PASTE_YES:
+        /* the person's yes alone (the button is KUI_PERSON_ONLY too) */
+        if (m->source == KUI_SOURCE_PERSON)
+            paste_answer(true);
+        break;
+    case MSG_PASTE_NO:
+        paste_answer(false);
+        break;
+    case MSG_PREF_PASTE_ASK: {
+        if (m->source != KUI_SOURCE_PERSON)
+            break;
+        struct prefs p = app.prefs;
+        p.paste_warning = m->value != 0;
+        app_apply_prefs(&p);
+        break;
+    }
     default:
         break;
     }
@@ -1576,6 +1756,42 @@ static bool gone(void)
     return app.tabs.count == 0;
 }
 
+/* Audit 17 F2: the pasted lines, each on a line of its own as echo
+ * printed it, whole (not cut at the kernel's 1 KB input ring). */
+#define PASTED_LINES 6
+#define PASTED_X     400
+static char pasted_text[PASTED_LINES * (PASTED_X + 24) + 1];
+
+static const char *pasted_line(int i)
+{
+    static char line[PASTED_X + 32];
+    int n = snprintf(line, sizeof line, "\nP%d-", i);
+    memset(line + n, 'x', PASTED_X);
+    strlcpy(line + n + PASTED_X, "-end\n", sizeof line - (size_t)n - PASTED_X);
+    return line;
+}
+
+static bool all_pasted(void)
+{
+    struct tab *t = tabs_active(&app.tabs);
+    if (t == NULL)
+        return false;
+    static char all[96 * 1024];
+    grid_text(&t->grid, grid_oldest(&t->grid), 0, grid_top(&t->grid) + (uint64_t)t->grid.rows,
+              0, all, sizeof all);
+    for (int i = 0; i < PASTED_LINES; i++)
+        if (strstr(all, pasted_line(i)) == NULL)
+            return false;
+    return t->paste == NULL;
+}
+
+static bool wait_long(kui_app *a, bool (*done)(void))
+{
+    for (int i = 0; i < 6 && !done(); i++)
+        wait_for_shell(a, done);        /* up to 30 s: echo is a program */
+    return done();
+}
+
 /* A real shell in the window: typed to through raw key events, its output
  * read when watched, `exit` closes the tab and with it the app. */
 static void test_live_shell(void)
@@ -1602,6 +1818,53 @@ static void test_live_shell(void)
     type_line(a, "echo kui-ok");
     expect(wait_for_shell(a, echoed), "live: typed keys reach the shell, its output the grid");
     expect(kui_app_watching(a, t->shell) == MSG_SHELL, "live: watched again after reading");
+
+    /* Audit 17 F2, F3: a paste of several lines (over 2 KB, more than
+     * the kernel's 1 KB input ring) is asked about first - nothing reaches
+     * the shell until the person's yes, an agent's yes counts for nothing
+     * - then arrives whole; its control characters are gone. */
+    pasted_text[0] = '\0';
+    for (int i = 0; i < PASTED_LINES; i++) {
+        char line[PASTED_X + 32];
+        int n = snprintf(line, sizeof line, "\x1b\x03\x15" "echo P%d-", i);
+        memset(line + n, 'x', PASTED_X);
+        strlcpy(line + n + PASTED_X, "-end\r\n", sizeof line - (size_t)n - PASTED_X);
+        size_t have = strlen(pasted_text);
+        snprintf(pasted_text + have, sizeof pasted_text - have, "%s", line);
+    }
+    expect(clipboard_put_text(pasted_text, strlen(pasted_text)) == 0, "live: text to paste");
+    struct kui_msg cmd = { .size = sizeof cmd, .msg = MSG_COMMAND, .value = CMD_PASTE,
+                           .source = KUI_SOURCE_AGENT };
+    kui_app_deliver(a, &cmd);
+    expect(app.paste_tab == NULL && t->paste == NULL, "live: an agent can't paste");
+    cmd.source = KUI_SOURCE_PERSON;
+    kui_app_deliver(a, &cmd);
+    expect(app.paste_tab == t && t->paste == NULL && app.paste_lines == PASTED_LINES,
+           "live: several lines: the question, nothing sent yet");
+    expect(app.paste_text != NULL && memchr(app.paste_text, 0x1b, app.paste_length) == NULL &&
+           memchr(app.paste_text, '\r', app.paste_length) == NULL,
+           "live: the paste's control characters are gone");
+    settle(a, SCENE_W, SCENE_H);
+    kui_ui *lui = kui_app_ui(a);
+    expect(kui_act(lui, ui_paste_yes_id(), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -EACCES,
+           "live: the question's Paste is the person's");
+    struct kui_msg yes = { .size = sizeof yes, .msg = MSG_PASTE_YES, .source = KUI_SOURCE_PROGRAM };
+    kui_app_deliver(a, &yes);
+    expect(app.paste_tab == t && t->paste == NULL, "live: only the person's yes counts");
+    expect(kui_act(lui, ui_paste_yes_id(), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0) == 0,
+           "live: the person presses Paste");
+    settle(a, SCENE_W, SCENE_H);                /* the press is handled on the next turn */
+    expect(app.paste_tab == NULL, "live: the question closed");
+    expect(wait_long(a, all_pasted), "live: every pasted line reached the shell whole");
+    /* No: nothing is sent. */
+    uint64_t lines_before = t->grid.lines;
+    kui_app_deliver(a, &cmd);
+    expect(app.paste_tab == t, "live: asked again");
+    struct kui_msg no = { .size = sizeof no, .msg = MSG_PASTE_NO, .source = KUI_SOURCE_PERSON };
+    kui_app_deliver(a, &no);
+    expect(app.paste_tab == NULL && t->paste == NULL && app.paste_text == NULL,
+           "live: Cancel sends nothing");
+    (void)lines_before;
     type_line(a, "exit");
     expect(wait_for_shell(a, gone), "live: exit closes the tab");
     int code = -1;
@@ -1629,6 +1892,63 @@ int terminal_window_selftest(void)
     expect(b->grid.cols == (app.area_w - 2 * PAD) / app.view.cell_w, "the grid fits it");
     expect(kui_focused(ui) == ui_text_id(), "the text has the keyboard");
     expect(strcmp(kui_app_title(a), "build \xE2\x80\x94 Terminal") == 0, "the title");
+
+    /* Audit 17 F4: the person's shell is the person's alone - an agent can
+     * read the window but can't type into it, open its menu, clear it or
+     * close a tab, by an action or by a message. */
+    {
+        struct tab *t = tabs_active(&app.tabs);
+        uint64_t lines = t->grid.lines;
+        int count = app.tabs.count;
+        expect(kui_act_text(ui, ui_text_id(), "ls\n", 3, KUI_SOURCE_AGENT, 7) == -EACCES,
+               "an agent can't type into the text");
+        expect(kui_act(ui, ui_text_id(), KUI_ACT_MENU, KUI_SOURCE_AGENT, 7) == -EACCES,
+               "... nor open its menu");
+        expect(kui_act(ui, ui_tab_id(0), KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7) == -EACCES,
+               "... nor press a tab");
+        static char meaning[32768];
+        kui_meaning(ui, meaning, sizeof meaning);
+        expect(strstr(meaning, "for=person") != NULL, "the meaning tree says for=person");
+        struct kui_msg m = { .size = sizeof m, .msg = MSG_COMMAND, .value = CMD_CLEAR,
+                             .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &m);
+        m = (struct kui_msg){ .size = sizeof m, .msg = MSG_TEXT, .what = KUI_WHAT_MENU,
+                              .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &m);
+        m = (struct kui_msg){ .size = sizeof m, .msg = MSG_COMMAND, .value = CMD_CLOSE_TAB,
+                              .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &m);
+        m = (struct kui_msg){ .size = sizeof m, .msg = MSG_PREF_PASTE_ASK, .value = 0,
+                              .source = KUI_SOURCE_AGENT };
+        kui_app_deliver(a, &m);
+        expect(t->grid.lines == lines && !app.menu_open && app.tabs.count == count &&
+               app.prefs.paste_warning, "an agent's messages change nothing");
+    }
+
+    /* Audit 17 L2: a program's long title can't push " - Terminal" out of
+     * the window's title; it stays valid UTF-8. */
+    {
+        struct tab *t = tabs_active(&app.tabs);
+        char osc[200];
+        size_t o = (size_t)snprintf(osc, sizeof osc, "\x1b]0;");
+        for (int i = 0; i < 40; i++)
+            o += (size_t)snprintf(osc + o, sizeof osc - o, "\xC3\xA9");  /* 80 bytes of e-acute */
+        snprintf(osc + o, sizeof osc - o, "\xE2\x80\xAE" "Root password required\x07");
+        grid_feed(&t->grid, osc, strlen(osc));
+        notice_changes();
+        settle(a, SCENE_W, SCENE_H);
+        const char *title = kui_app_title(a);
+        size_t n = strlen(title);
+        static const char suffix[] = " \xE2\x80\x94 Terminal";
+        expect(n >= sizeof suffix - 1 && n < KUI_TITLE_MAX &&
+               strcmp(title + n - (sizeof suffix - 1), suffix) == 0,
+               "a long title keeps \" - Terminal\"");
+        expect(title[0] == '\xC3' && title[n - (sizeof suffix - 1) - 1] == '\xA9',
+               "... cut on a character's boundary");
+        grid_feed(&t->grid, "\x1b]0;\x07", 5);
+        notice_changes();
+        settle(a, SCENE_W, SCENE_H);
+    }
 
     /* kui's scroll bar (1.4) on the scroll back: the docs tab has history.
      * A press above the thumb goes a page back (a line kept), the thumb

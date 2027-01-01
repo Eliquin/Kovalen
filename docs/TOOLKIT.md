@@ -1248,8 +1248,11 @@ the 1.0 record still holds. `kui_version_minor()` is 8.
   reason) - the answer to each ask, and Super+Esc taking it away.
 - **`kui_magnify(app, on, width, height, zoom_pct)`**: the lens on or
   off with a view of width x height pixels (100-1200 x 60-900) at
-  100-3200 percent; sent on kui_run's next turn, only when it changed;
-  -EINVAL out of range, -EPERM without `kui_magnifier`. The desktop
+  100-3200 percent; sent on kui_run's next turn, only when it changed
+  or the desktop answered since the last ask (it may have taken the
+  lens away by itself - Super+Esc, a refusal, the lock - so "on" again
+  must go out; audit 17 F1); -EINVAL out of range, -EPERM without
+  `kui_magnifier`. The desktop
   draws the lens and listens only to the system's Magnifier.
 - Headless, nothing is sent: `kui_app_magnify_asked` hands a self-test
   what was asked and its serial.
@@ -1259,7 +1262,9 @@ Also in 1.9, for Snip (docs/SNIP.md):
 - **`kui_snipper(app, msg)`** (in setup): `update` gets `msg` with
   `KUI_WHAT_SNIP` (34) for each snip's answer (`.raw` a `struct
   wm_snip_info`: the result, the size and, when taken, the pixels -
-  valid only during update; `.value` the result).
+  valid only during update; `.value` the result). `.raw` NULL with a
+  negative `.value`: the ask couldn't be sent to the desktop at all
+  (that error; audit 17 L3) - no answer will come for it.
 - **`kui_snip(app, mode, delay_s)`**: ask the desktop to let the person
   snip (`KUI_SNIP_RECTANGLE`, `_WINDOW`, `_SCREEN`; 0-10 s); sent on
   kui_run's next turn; -EINVAL, -EPERM without `kui_snipper`. The

@@ -706,8 +706,19 @@ static void snip_asks(struct runner *r)
     if (serial == r->snip_serial)
         return;
     int err = wm_snip(mode, delay);
-    if (err != -EAGAIN)
-        r->snip_serial = serial;
+    if (err == -EAGAIN)
+        return;                         /* the queue was full: next turn */
+    r->snip_serial = serial;
+    if (err < 0) {
+        /* Audit 17 L3: the ask never reached the desktop (it is gone or
+         * restarting, or refused the send), so no answer will come: the
+         * app hears why at once - .raw NULL, .value the error - rather
+         * than waiting for an answer that never comes. */
+        struct kui_msg m = { .size = sizeof m, .msg = kui_app_snipper(r->app),
+                             .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SNIP,
+                             .value = err };
+        (void)kui_app_deliver(r->app, &m);
+    }
 }
 
 /* 1.13: moving a window by its body (K786), carried out at once - the

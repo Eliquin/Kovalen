@@ -237,9 +237,19 @@ Names on file systems that ignore case (FAT, exFAT, NTFS) are compared
 without case; another alias of a name (an 8.3 short name) is refused,
 never allowed.
 
+**Folders no grant covers** (audit 17 F5, `security/agent_private.h`):
+some folders the system keeps for the person summarise places far
+outside them. Search's index (`~/.search`) lists the name and path of
+every file the person can see, on every disk, so a grant on the home
+would hand an agent the names in `~/Private`, on a USB stick, in
+`/vault`. No grant covers a path that passes through a folder of such a
+name (compared without case), not even a grant naming the folder itself,
+and a file in one is never handed to an agent either. The person still
+reaches it as ever.
+
 A refused file operation gets `-EACCES`, and the agent's record says why
-(section 3): "outside its folder grants", or "its grant here is
-read-only".
+(section 3): "outside its folder grants", "its grant here is
+read-only", or "the person's alone, no grant covers it".
 
 ### 2.2 The network
 
@@ -481,6 +491,32 @@ the settings file an agent could write. It can read the keyboard's
 meaning tree: where keys go now ("Types into Notepad" or "Keys off" and
 why), the layout, which keys are held or locked, and whether hover to
 type is on.
+
+### 2.6a The Terminal and Search's results are a person's (audit 17)
+
+A Terminal window is the person's own shell, with all of the person's
+rights: whatever reaches it runs as them. The kernel already refuses an
+agent `SYS_TERMINAL_OPEN` and handles of a terminal; the window itself
+is now the person's too. Every element of it - the text, the tabs, the
+menu, Preferences, the paste question - is `KUI_PERSON_ONLY`, and the
+Terminal's update ignores every agent's message besides, so an agent
+can't type, paste, clear, close a tab or change a setting (such as the
+paste question). It can read the window's meaning tree. An agent that
+needs a shell gets its own confined kind one day, never the person's
+(K1663).
+
+Search's results name files everywhere, past any folder an agent was
+granted, and opening one may run a program. An agent may type a query
+into Search and read what it shows, but the results list and its menu
+are `KUI_PERSON_ONLY` and Search refuses an agent's open, open folder,
+copy and Enter. A query interface whose answers an agent's grants
+filter is K1667.
+
+Pasted text is hostile input (audit 17 F3): the Terminal takes out
+control characters (but tab and new line), C1 and bidi controls and
+invalid UTF-8, and asks the person before text with several lines (each
+runs as a command as it arrives) or over 5 KB reaches the shell; the
+question's Paste is person-only.
 
 ### 2.7 Human Only (planned: K847-K850; owner, 28 December 2026)
 

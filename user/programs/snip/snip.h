@@ -22,8 +22,9 @@
  * by the person. Super+Shift+S starts `snip --new` from anywhere.
  *
  * A new snip goes to the clipboard at once (as Windows does), when it
- * fits there (the clipboard holds a BMP of at most 4 MB - CLIPBOARD_ITEM_
- * MAX; a bigger snip says so and can still be saved). Save writes a PNG
+ * fits there (the clipboard holds a BMP of at most 64 MB -
+ * CLIPBOARD_ITEM_LIMIT, K795; a bigger snip says so and can still be
+ * saved). Save writes a PNG
  * through the system's Save dialog (a safe save: the old file stays
  * whole until the new one is complete).
  *
@@ -68,13 +69,21 @@ enum {
     MSG_KEYS,                       /* Ctrl+N, Ctrl+C, Ctrl+S              */
     MSG_CHOICES,
     MSG_SUMMON,                     /* Super+Shift+S with Snip running     */
+    MSG_WAIT,                       /* audit 17 L3: no answer in time      */
 };
+
+/* Audit 17 L3: how long New waits for the desktop's answer past the delay
+ * (the person's time to choose): after it `taking` ends with a notice, so
+ * a desktop that restarted or never answered can't leave New disabled. A
+ * late answer is still taken. */
+#define SNIP_ANSWER_WAIT_S 120u
 
 struct snip {
     kui_app           *app;         /* NULL in the self-test's model tests */
     uint32_t           mode;        /* KUI_SNIP_RECTANGLE .. SCREEN        */
     uint32_t           delay;       /* index into snip_delays              */
     bool               taking;      /* asked the desktop; no answer yet    */
+    int                wait_timer;  /* MSG_WAIT's timer while taking, or 0 */
     bool               have;        /* `picture` holds a snip              */
     struct gfx_surface picture;     /* our own copy (gfx_surface_alloc)    */
     uint64_t           version;     /* KUI_IMAGE's: grows with each snip   */
@@ -96,6 +105,11 @@ void        snip_set_delay(struct snip *s, uint32_t index);
 int         snip_ask(struct snip *s);
 void        snip_answer(struct snip *s, uint32_t result, const uint32_t *pixels, int32_t width,
                         int32_t height, const char *text);
+/* The ask never reached the desktop (kui's negative .value, audit 17 L3)
+ * or no answer came in time: `taking` ends, the notice says why. */
+void        snip_unsent(struct snip *s, int err);
+void        snip_timed_out(struct snip *s);
+void        snip_copy_notice(struct snip *s, int err);
 int         snip_copy(struct snip *s);
 int         snip_write_png(const struct snip *s, int handle);
 void        snip_status(const struct snip *s, char *out, size_t size);
