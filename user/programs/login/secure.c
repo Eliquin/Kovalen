@@ -162,16 +162,6 @@ static struct gfx_surface *surface(void)
     return wm_window_surface(sc.window);
 }
 
-/* Characters, not bytes (LOGIN_NEW_PASSWORD_MIN counts characters). */
-static size_t utf8_characters(const char *text)
-{
-    size_t n = 0;
-    for (; *text != '\0'; text++)
-        if (((unsigned char)*text & 0xC0) != 0x80)
-            n++;
-    return n;
-}
-
 static void wipe_field(char *field, size_t size)
 {
     volatile char *p = field;
@@ -519,9 +509,8 @@ static void root_answer(bool allow)
     if (create) {
         /* The new account's password first (K1401): the same rules the
          * dialog had - and the kernel checks them again. */
-        if (utf8_characters(sc.fresh) < LOGIN_NEW_PASSWORD_MIN) {
-            strlcpy(sc.message, "Give the new account a password of at least 4 characters",
-                    sizeof sc.message);
+        if (!login_new_password_ok(sc.fresh)) {     /* K1481: the rule, up front */
+            strlcpy(sc.message, LOGIN_PASSWORD_RULE_SHORT, sizeof sc.message);
             sc.root_focus = LOGIN_ROOT_NEW;
             return;
         }
@@ -583,8 +572,7 @@ static void root_answer(bool allow)
         sc.root_focus = LOGIN_ROOT_AGAIN;
         break;
     case -ERANGE:                       /* short, or the accounts' rule */
-        strlcpy(sc.message, "That password can't be used: at least 4 characters, and not "
-                "root's built-in one", sizeof sc.message);
+        strlcpy(sc.message, LOGIN_PASSWORD_RULE_SHORT, sizeof sc.message);
         sc.root_focus = LOGIN_ROOT_NEW;
         break;
     case -ENOTREADY:                    /* Ctrl+Alt+Del not seen by the kernel */

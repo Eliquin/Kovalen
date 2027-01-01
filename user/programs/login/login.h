@@ -477,6 +477,25 @@ void login_secure_golden_view(struct login_secure_view *v, int32_t width, int32_
  * chosen and Sign out under the pointer, each normal and high contrast. */
 /* The normal two are the pictures secure.c drew before K1424, pixel for
  * pixel (checked against its old drawing code, 1 January 2027). */
+/* The password rule (src/lib/password_rule.h, K1435), short enough for
+ * the login screen's hint line and the secure screen's 64-byte message;
+ * K1481: the screens judge a new password with password_rule_met. */
+#include "lib/password_rule.h"
+#define LOGIN_PASSWORD_RULE_SHORT "At least 8 characters, and not a common password"
+_Static_assert(PASSWORD_MIN_CHARACTERS == 8, "LOGIN_PASSWORD_RULE_SHORT says 8");
+/* May `password` be chosen as a new one here? The rule, and not root's
+ * built-in "toor" (the kernel and accountk refuse both again). */
+static inline bool login_new_password_ok(const char *password)
+{
+    const char *toor = "toor";              /* (no string.h here: every includer) */
+    const char *p = password;
+    while (*p != '\0' && *p == *toor) {
+        p++;
+        toor++;
+    }
+    return password_rule_met(password) && !(*p == '\0' && *toor == '\0');
+}
+
 #define LOGIN_GOLDEN_SECURE_SIGN_IN     0x4b21c6c23602e117ull
 #define LOGIN_GOLDEN_SECURE_SIGN_IN_HC  0x262338e8ba472d9full
 #define LOGIN_GOLDEN_SECURE_MENU        0x9a6eb69d2d55522dull

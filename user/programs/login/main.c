@@ -440,7 +440,7 @@ static void draw_hint(struct gfx_surface *s)
         static const char *const hints[] = {
             "Type your user name, then Enter",
             "Esc: another user",
-            "At least 4 characters, and not the built-in password",
+            LOGIN_PASSWORD_RULE_SHORT,
             "Type the new password again (Esc: start over)",
         };
         text = hints[step];
@@ -624,8 +624,8 @@ static void try_change(void)
     wipe(again);
     if (err == -EINVAL) {
         step = STEP_NEW;
-        say("Choose another one: at least 4 characters, no control characters, and not the "
-            "built-in password.", true);
+        say("Choose another one: " PASSWORD_RULE_TEXT ", no control characters, and not "
+            "the built-in one.", true);
         return;
     }
     if (err == -ENOTREADY) {
@@ -702,9 +702,12 @@ static void go(void)
         try_login();
         return;
     case STEP_NEW:
-        if (strlen(password) < LOGIN_NEW_PASSWORD_MIN || strcmp(password, "toor") == 0) {
+        /* K1481: the rule the kernel and accountk apply (characters, not
+         * bytes; not a common password), refused here before anything is
+         * sent, naming it. */
+        if (!login_new_password_ok(password)) {
             wipe(password);
-            say("Choose another one: at least 4 characters, and not the built-in password.",
+            say("Choose another one: " PASSWORD_RULE_TEXT ", and not the built-in one.",
                 true);
             return;
         }

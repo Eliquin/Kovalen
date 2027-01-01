@@ -1408,6 +1408,24 @@ static void test_secure_screen(void)
     gfx_surface_free(&s);
 }
 
+/* ------------------------------------------------ a new password's rule -- */
+
+/* K1481: the login screen's forced change and the secure screen's new
+ * account judge a new password by the kernel's rule (K1435: 8 characters
+ * counted as characters, not a common one) and not root's built-in one -
+ * no longer 4 bytes. */
+static void test_new_password_rule(void)
+{
+    CHECK(!login_new_password_ok("abcd"));                 /* the old 4 */
+    CHECK(!login_new_password_ok("abcdefg"));
+    CHECK(!login_new_password_ok("\xc5\xbc\xc3\xb3\xc5\x82wiak")); /* 7 characters, 10 bytes */
+    CHECK(login_new_password_ok("\xc5\xbc\xc3\xb3\xc5\x82wiaki"));
+    CHECK(!login_new_password_ok("Password"));             /* a common one */
+    CHECK(!login_new_password_ok("toor"));
+    CHECK(login_new_password_ok("sunny day"));
+    CHECK(strlen(LOGIN_PASSWORD_RULE_SHORT) < 64);          /* fits the secure message */
+}
+
 int main(int argc, char **argv)
 {
     if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "--out") == 0))) {
@@ -1421,6 +1439,7 @@ int main(int argc, char **argv)
     test_face();
     test_curtain();
     test_secure_screen();
+    test_new_password_rule();
     test_blur();
     test_root_prompt();
     test_keys();

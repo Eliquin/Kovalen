@@ -14,6 +14,7 @@
  */
 #include "command.h"
 #include "security.h"
+#include "lib/password_rule.h"     /* password_rule_met, PASSWORD_RULE_TEXT */
 
 static struct command c = {
     .name = "passwd",
@@ -137,6 +138,15 @@ int main(int argc, char **argv)
         command_wipe(current, sizeof current);
         return command_end(&c);
     }
+    /* K1481: the rule the kernel and accountk apply, checked before
+     * anything is sent (the kernel checks it again). */
+    if (!password_rule_met(fresh)) {
+        command_wipe(current, sizeof current);
+        command_wipe(fresh, sizeof fresh);
+        command_error(&c, -EINVAL, "that new password can't be used: %s; nothing was changed",
+                      PASSWORD_RULE_TEXT);
+        return command_end(&c);
+    }
     int err = root ? account_password_set(name, fresh) : login_password(current, fresh);
     command_wipe(current, sizeof current);
     command_wipe(fresh, sizeof fresh);
@@ -147,9 +157,8 @@ int main(int argc, char **argv)
     else if (err == -EAGAIN)
         command_error(&c, err, "too many wrong passwords; wait a little and try again");
     else if (err == -EINVAL)
-        command_error(&c, err, "that new password can't be used: at least %d characters, "
-                               "no control characters, and not the built-in one",
-                      LOGIN_NEW_PASSWORD_MIN);
+        command_error(&c, err, "that new password can't be used: %s, no control "
+                               "characters, and not the built-in one", PASSWORD_RULE_TEXT);
     else if (err == -EPERM)
         command_error(&c, err, "only the person logged in changes their own password here "
                                "(or root, anyone's)");
