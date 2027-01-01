@@ -70,6 +70,16 @@
  * the stage changes; the kernel's state is still read once a second. Wrong
  * passwords make the next try wait, as at the login screen (the kernel
  * says how long: LOGIN_WAIT).
+ *
+ * WHAT IS DRAWN (securedraw.c, K1424, K1441, K1443): every stage but the
+ * root prompt is drawn from a plain view of this program's state
+ * (struct login_secure_view), in the locked person's high contrast when
+ * it is on, and never with the version. The sign-in, the menu and the
+ * root prompt are drawn again only when their view changed - a key, the
+ * pointer, the wait's countdown, the randomness line, the shake - not
+ * once a second regardless (audit 16, R2-4); a change inside the
+ * sign-in's field and the lines under it, or the menu's items, redraws
+ * and sends only that box.
  */
 #include "kovalen.h"
 #include "gfx/gfx.h"
@@ -82,29 +92,21 @@
 #include "login.h"
 
 #define FIELD_MAX       128
-#define FIELD_W         300
-#define FIELD_H         36
-#define AVATAR_R        48.0f
-#define MENU_W          260
-#define MENU_H          40
-#define MENU_GAP        10
 #define TICK_MS         1000
 #define SHAKE_FRAME_MS  40      /* the field's shake after a wrong password */
 
-#define TEXT            gfx_rgb(0xFF, 0xFF, 0xFF)
-#define TEXT_DIM        gfx_rgb(0xC5, 0xC5, 0xC5)
-#define ALARM           gfx_rgb(0xFF, 0x8A, 0x80)
-#define ACCENT          gfx_rgb(0x2D, 0x7D, 0xD2)
-
 enum stage { MENU, CURTAIN, SIGN_IN, LEAVING, ROOT };
 enum item { ITEM_LOCK, ITEM_SIGN_OUT, ITEM_CANCEL, ITEMS };
-
-static const char *const item_names[ITEMS] = { "Lock", "Sign out", "Cancel" };
+_Static_assert(ITEMS == LOGIN_SECURE_ITEMS, "securedraw.c draws the same items");
 
 static struct {
     struct wm_window  *window;
     struct login_backdrop backdrop;     /* sharp and blurred (backdrop.c)   */
-    const struct gfx_font *font, *font_hint, *font_large, *font_huge;
+    /* What is on the screen now (K1441): the view last drawn for the
+     * sign-in or the menu, or the root prompt's; nothing is drawn again
+     * while it is the same. */
+    struct login_secure_view shown;
+    struct login_root_view shown_root;
     /* THE CURTAIN (face.c): the locked person's look, the time shown and
      * where everything is; `drawn` is the stage last drawn, so a stage
      * change draws everything. */
@@ -158,16 +160,6 @@ static int32_t shake_offset(void)
 static struct gfx_surface *surface(void)
 {
     return wm_window_surface(sc.window);
-}
-
-/* Characters, not bytes (LOGIN_NEW_PASSWORD_MIN counts characters). */
-static size_t utf8_characters(const char *text)
-{
-    size_t n = 0;
-    for (; *text != '\0'; text++)
-        if (((unsigned char)*text & 0xC0) != 0x80)
-            n++;
-    return n;
 }
 
 static void wipe_field(char *field, size_t size)
@@ -242,155 +234,52 @@ static void make_backgrounds(void)
 
 /* ------------------------------------------------------------ layout -- */
 
-static int32_t centre_y(void)
+/* What the sign-in, the menu and the "Signing out" line show now
+ * (securedraw.c draws it; K1424: in the locked person's high contrast). */
+static void secure_view(struct login_secure_view *v)
 {
-    return surface()->height / 2;
-}
-
-static struct gfx_rect field_rect(void)
-{
-    return gfx_rect_make((surface()->width - FIELD_W) / 2 + shake_offset(), centre_y() + 40,
-                         FIELD_W, FIELD_H);
+    struct gfx_surface *s = surface();
+    memset(v, 0, sizeof *v);            /* compared whole (K1441): no stray bytes */
+    v->width = s->width;
+    v->height = s->height;
+    v->stage = sc.stage == SIGN_IN ? LOGIN_SECURE_DRAW_SIGN_IN
+             : sc.stage == MENU    ? LOGIN_SECURE_DRAW_MENU
+             : sc.stage == CURTAIN ? LOGIN_SECURE_DRAW_CURTAIN
+                                   : LOGIN_SECURE_DRAW_LEAVING;
+    v->high_contrast = sc.curtain.look.high_contrast;
+    strlcpy(v->name, sc.name, sizeof v->name);
+    strlcpy(v->message, sc.message, sizeof v->message);
+    strlcpy(v->status, sc.status, sizeof v->status);
+    if (sc.stage == SIGN_IN) {
+        v->typed = strlen(sc.password);
+        v->checking = sc.checking;
+        v->caps_lock = sc.caps_lock;
+        v->wait_s = (uint32_t)((waiting_ms() + 999) / 1000);
+        v->shake = shake_offset();
+        /* While the random generator is not ready (randomness.c; looked
+         * at again whenever the view is). */
+        login_randomness_read(&v->randomness);
+    } else if (sc.stage == MENU) {
+        v->selected = sc.selected;
+        v->hover = sc.hover;
+    }
 }
 
 static struct gfx_rect go_rect(void)
 {
-    struct gfx_rect f = field_rect();
-    return gfx_rect_make(f.x + f.w - FIELD_H, f.y, FIELD_H, FIELD_H);
-}
-
-static struct gfx_rect item_rect(int i)
-{
-    int32_t top = centre_y() - (ITEMS * (MENU_H + MENU_GAP)) / 2 + 30;
-    return gfx_rect_make((surface()->width - MENU_W) / 2, top + i * (MENU_H + MENU_GAP), MENU_W,
-                         MENU_H);
+    struct login_secure_view v;
+    secure_view(&v);
+    return login_secure_go_rect(&v);
 }
 
 static int item_at(int32_t x, int32_t y)
 {
-    for (int i = 0; i < ITEMS; i++)
-        if (gfx_rect_contains(item_rect(i), x, y))
-            return i;
-    return -1;
+    struct login_secure_view v;
+    secure_view(&v);
+    return login_secure_item_at(&v, x, y);
 }
 
 /* ------------------------------------------------------------ drawing -- */
-
-static void draw_background(struct gfx_surface *s, bool blurred)
-{
-    login_draw_backdrop(s, &sc.backdrop, blurred);
-}
-
-static void draw_curtain(struct gfx_surface *s)
-{
-    login_draw_curtain(s, &sc.backdrop, &sc.curtain, &sc.face);
-    login_draw_version(s, s->width - 18, s->height - 14);
-}
-
-static void draw_avatar(struct gfx_surface *s, int32_t cy)
-{
-    float cx = (float)s->width / 2.0f;
-    gfx_fill_circle(s, cx, (float)cy, AVATAR_R, ACCENT);
-    gfx_draw_circle(s, cx, (float)cy, AVATAR_R, 2.0f, gfx_rgba(255, 255, 255, 0x60));
-    char initial[2] = { sc.name[0] != '\0' ? sc.name[0] : '?', 0 };
-    if (initial[0] >= 'a' && initial[0] <= 'z')
-        initial[0] = (char)(initial[0] - 'a' + 'A');
-    gfx_draw_text_in(s, sc.font_huge, gfx_rect_make((int32_t)cx - 40, cy - 20, 80, 40), initial,
-                     GFX_ALIGN_CENTER, TEXT);
-}
-
-static void draw_sign_in(struct gfx_surface *s)
-{
-    draw_background(s, true);
-    draw_avatar(s, centre_y() - 72);
-    gfx_draw_text_in(s, sc.font_large, gfx_rect_make(0, centre_y() - 8, s->width, 28), sc.name,
-                     GFX_ALIGN_CENTER, TEXT);
-
-    struct gfx_rect f = field_rect();
-    gfx_fill_round_rect(s, f, FIELD_H / 2, gfx_rgba(255, 255, 255, 0x22));
-    gfx_draw_round_rect(s, f, FIELD_H / 2, 1, gfx_rgba(255, 255, 255, 0x50));
-    struct gfx_rect text = gfx_rect_make(f.x + 18, f.y, f.w - 18 - FIELD_H, f.h);
-    size_t length = strlen(sc.password);
-    if (sc.checking) {
-        gfx_draw_text_in(s, sc.font, text, "Checking...", GFX_ALIGN_LEFT, TEXT_DIM);
-    } else if (length == 0) {
-        gfx_draw_text_in(s, sc.font, text, "Password", GFX_ALIGN_LEFT, TEXT_DIM);
-        gfx_draw_vline(s, text.x, f.y + 10, f.h - 20, TEXT);
-    } else {
-        /* Dots - and not even one per character beyond what fits. */
-        size_t n = length;
-        int32_t max = (text.w - 6) / 12;
-        if ((int32_t)n > max)
-            n = (size_t)max;
-        for (size_t i = 0; i < n; i++)
-            gfx_fill_circle(s, (float)text.x + 5.0f + (float)i * 12.0f,
-                            (float)f.y + (float)f.h / 2.0f, 4.0f, TEXT);
-        gfx_draw_vline(s, text.x + (int32_t)n * 12 + 2, f.y + 10, f.h - 20, TEXT);
-    }
-    uint64_t wait = (waiting_ms() + 999) / 1000;
-    struct gfx_rect g = go_rect();
-    float gx = (float)g.x + (float)g.w / 2.0f, gy = (float)g.y + (float)g.h / 2.0f;
-    gfx_fill_circle(s, gx, gy, 13.0f,
-                    length > 0 && wait == 0 ? ACCENT : gfx_rgba(255, 255, 255, 0x20));
-    gfx_draw_line_smooth(s, gx - 6.0f, gy, gx + 5.0f, gy, 1.9f, TEXT);
-    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy - 4.0f, 1.9f, TEXT);
-    gfx_draw_line_smooth(s, gx + 5.0f, gy, gx + 1.0f, gy + 4.0f, 1.9f, TEXT);
-
-    char line[96];
-    const char *hint = sc.message[0] != '\0' ? sc.message : "Locked - type your password";
-    bool alarm = sc.message[0] != '\0';
-    if (sc.caps_lock && !sc.checking) {
-        /* First: it is why a right password fails (as at login, main.c). */
-        if (sc.message[0] != '\0')
-            snprintf(line, sizeof line, "Caps Lock is on. %s", sc.message);
-        else
-            strlcpy(line, "Caps Lock is on", sizeof line);
-        hint = line;
-        alarm = true;
-    } else if (wait > 0) {
-        if (sc.message[0] != '\0')
-            snprintf(line, sizeof line, "%s - try again in %lu s", sc.message,
-                     (unsigned long)wait);
-        else
-            snprintf(line, sizeof line, "Too many wrong passwords. Try again in %lu s.",
-                     (unsigned long)wait);
-        hint = line;
-        alarm = true;
-    }
-    gfx_draw_text_in(s, sc.font_hint, gfx_rect_make(0, f.y + f.h + 14, s->width,
-                                                     sc.font_hint->line_height),
-                     hint, GFX_ALIGN_CENTER, alarm ? ALARM : TEXT_DIM);
-    /* While the random generator is not ready (randomness.c; looked at
-     * again on every key and once a second with the clock). */
-    struct login_randomness randomness;
-    login_randomness_read(&randomness);
-    login_draw_randomness(s, s->width / 2, f.y + f.h + 14 + sc.font_hint->line_height + 18,
-                          FIELD_W, sc.font, &randomness, NULL);
-    login_draw_version(s, s->width - 18, s->height - 14);
-}
-
-static void draw_menu(struct gfx_surface *s)
-{
-    draw_background(s, true);
-    struct gfx_rect first = item_rect(0);
-    draw_avatar(s, first.y - 110);
-    gfx_draw_text_in(s, sc.font_large, gfx_rect_make(0, first.y - 50, s->width, 28), sc.name,
-                     GFX_ALIGN_CENTER, TEXT);
-    for (int i = 0; i < ITEMS; i++) {
-        struct gfx_rect r = item_rect(i);
-        bool hot = i == sc.selected || i == sc.hover;
-        gfx_fill_round_rect(s, r, 6, i == sc.selected ? gfx_rgba(255, 255, 255, 0x40)
-                                     : hot ? gfx_rgba(255, 255, 255, 0x28)
-                                           : gfx_rgba(255, 255, 255, 0x14));
-        if (i == sc.selected)
-            gfx_draw_round_rect(s, r, 6, 1, gfx_rgba(255, 255, 255, 0x90));
-        gfx_draw_text_in(s, sc.font_large, r, item_names[i], GFX_ALIGN_CENTER, TEXT);
-    }
-    struct gfx_rect last = item_rect(ITEMS - 1);
-    gfx_draw_text_in(s, sc.font, gfx_rect_make(0, last.y + last.h + 18, s->width, 20),
-                     sc.message[0] != '\0' ? sc.message : "Up and Down to choose, Enter to go",
-                     GFX_ALIGN_CENTER, sc.message[0] != '\0' ? ALARM : TEXT_DIM);
-}
 
 /* THE ROOT PROMPT's view of what is on now (rootprompt.c draws it). */
 static void root_view(struct login_root_view *v)
@@ -419,7 +308,9 @@ static void root_view(struct login_root_view *v)
     v->checking = sc.checking;
     v->caps_lock = sc.caps_lock && !sc.checking;
     v->wait_s = (uint32_t)((waiting_ms() + 999) / 1000);
-    v->closes_s = sc.root.seconds_left;
+    /* Shown only in its last 30 s (rootprompt.c): before that 0, so the
+     * seconds ticking down redraw nothing (K1441). */
+    v->closes_s = sc.root.seconds_left <= 30 ? sc.root.seconds_left : 0;
     strlcpy(v->message, sc.message, sizeof v->message);
 }
 
@@ -482,25 +373,74 @@ static bool root_refresh(void)
     return true;
 }
 
+/* The whole frame, drawn and sent. */
 static void draw(void)
 {
     struct gfx_surface *s = surface();
-    if (sc.stage == CURTAIN)
-        curtain_refresh();
+    /* The look (high contrast) is read for every stage, not only the
+     * curtain's: the sign-in and the menu follow it too (K1424). */
+    curtain_refresh();
     sc.drawn = sc.stage;
     sc.drawn_once = true;
-    switch (sc.stage) {
-    case CURTAIN: draw_curtain(s); break;
-    case SIGN_IN: draw_sign_in(s); break;
-    case MENU:    draw_menu(s); break;
-    case ROOT:    draw_root(s); break;
-    case LEAVING:
-        draw_background(s, true);
-        gfx_draw_text_in(s, sc.font_large, gfx_rect_make(0, centre_y() - 14, s->width, 28),
-                         sc.status, GFX_ALIGN_CENTER, TEXT);
-        break;
+    if (sc.stage == ROOT) {
+        draw_root(s);
+        root_view(&sc.shown_root);
+    } else {
+        secure_view(&sc.shown);
+        login_draw_secure(s, &sc.backdrop, &sc.shown, &sc.curtain, &sc.face);
     }
     wm_window_present(sc.window, NULL, 0);
+}
+
+/*
+ * Draw again only what changed (K1441, audit 16 R2-4). The sign-in, the
+ * menu and the root prompt: nothing when their view is the one on the
+ * screen; a change only inside the sign-in's field and the lines under
+ * it (the dots, the wait, the caps warning, the message, the shake), or
+ * only in the menu's items and its line, redraws that box alone, clipped,
+ * and sends only it; anything else (another stage, the size, the look,
+ * the name) the whole frame. The curtain has its own rule (curtain_tick).
+ */
+static void refresh(void)
+{
+    if (!sc.drawn_once || sc.drawn != sc.stage || sc.stage == CURTAIN ||
+        sc.stage == LEAVING) {
+        draw();
+        return;
+    }
+    struct gfx_surface *s = surface();
+    if (sc.stage == ROOT) {
+        struct login_root_view v;
+        root_view(&v);
+        if (memcmp(&v, &sc.shown_root, sizeof v) != 0)
+            draw();
+        return;
+    }
+    if (curtain_refresh() == 2) {       /* the look or the size */
+        draw();
+        return;
+    }
+    struct login_secure_view v;
+    secure_view(&v);
+    if (memcmp(&v, &sc.shown, sizeof v) == 0)
+        return;                         /* nothing the person sees changed */
+    /* What stays the same outside the moving box: the stage, the size,
+     * the look and the name; in the menu the message only moves inside
+     * its box too. */
+    bool same_frame = v.width == sc.shown.width && v.height == sc.shown.height &&
+                      v.high_contrast == sc.shown.high_contrast &&
+                      strcmp(v.name, sc.shown.name) == 0;
+    struct gfx_rect area = v.stage == LOGIN_SECURE_DRAW_SIGN_IN ? login_secure_sign_in_damage(&v)
+                                                                : login_secure_menu_damage(&v);
+    if (!same_frame || area.w <= 0 || area.h <= 0) {
+        draw();
+        return;
+    }
+    sc.shown = v;
+    gfx_set_clip(s, area);
+    login_draw_secure(s, &sc.backdrop, &sc.shown, &sc.curtain, &sc.face);
+    gfx_reset_clip(s);
+    wm_window_present(sc.window, &area, 1);
 }
 
 /* ----------------------------------------------------------- actions -- */
@@ -569,9 +509,8 @@ static void root_answer(bool allow)
     if (create) {
         /* The new account's password first (K1401): the same rules the
          * dialog had - and the kernel checks them again. */
-        if (utf8_characters(sc.fresh) < LOGIN_NEW_PASSWORD_MIN) {
-            strlcpy(sc.message, "Give the new account a password of at least 4 characters",
-                    sizeof sc.message);
+        if (!login_new_password_ok(sc.fresh)) {     /* K1481: the rule, up front */
+            strlcpy(sc.message, LOGIN_PASSWORD_RULE_SHORT, sizeof sc.message);
             sc.root_focus = LOGIN_ROOT_NEW;
             return;
         }
@@ -633,8 +572,7 @@ static void root_answer(bool allow)
         sc.root_focus = LOGIN_ROOT_AGAIN;
         break;
     case -ERANGE:                       /* short, or the accounts' rule */
-        strlcpy(sc.message, "That password can't be used: at least 4 characters, and not "
-                "root's built-in one", sizeof sc.message);
+        strlcpy(sc.message, LOGIN_PASSWORD_RULE_SHORT, sizeof sc.message);
         sc.root_focus = LOGIN_ROOT_NEW;
         break;
     case -ENOTREADY:                    /* Ctrl+Alt+Del not seen by the kernel */
@@ -747,7 +685,7 @@ static void key(const struct input_event *e)
     if (caps != sc.caps_lock) {
         sc.caps_lock = caps;
         if (sc.stage == SIGN_IN && (e->action == KEY_ACTION_RELEASE || sc.checking))
-            draw();                     /* the warning comes or goes */
+            refresh();                  /* the warning comes or goes */
     }
     /* The root prompt counts no key before it is armed, nor a key held
      * from before (K1400 review F5). */
@@ -884,7 +822,7 @@ static void key(const struct input_event *e)
     case LEAVING:
         return;
     }
-    draw();
+    refresh();
 }
 
 static void pointer(const struct input_event *e)
@@ -903,10 +841,10 @@ static void pointer(const struct input_event *e)
             redraw = true;
         }
         if (redraw)
-            draw();
+            refresh();
     } else if (sc.stage == SIGN_IN && up && gfx_rect_contains(go_rect(), e->x, e->y)) {
         try_unlock();
-        draw();
+        refresh();
     } else if (sc.stage == ROOT) {
         struct login_root_view v;
         root_view(&v);
@@ -923,7 +861,7 @@ static void pointer(const struct input_event *e)
             redraw = true;
         }
         if (redraw)
-            draw();
+            refresh();
     }
 }
 
@@ -973,7 +911,7 @@ static void curtain_tick(void)
         return;
     }
     gfx_set_clip(s, area);
-    draw_curtain(s);
+    login_draw_curtain(s, &sc.backdrop, &sc.curtain, &sc.face);   /* no version (K1443) */
     gfx_reset_clip(s);
     wm_window_present(sc.window, &area, 1);
 }
@@ -1003,7 +941,7 @@ static void tick(void)
     if (sc.stage == CURTAIN)
         curtain_tick();
     else
-        draw();
+        refresh();                      /* only if something shown changed (K1441) */
 }
 
 /* When to tick next: once a second for the kernel's state, sooner on the
@@ -1058,10 +996,6 @@ int secure_main(void)
         printf("login --secure: can't take the screen: %s\n", error_name(err));
         return 1;
     }
-    sc.font = gfx_font_get(GFX_FONT_SANS, 13);
-    sc.font_hint = gfx_font_get(GFX_FONT_SANS, 16);    /* the line under the field */
-    sc.font_large = gfx_font_get(GFX_FONT_SANS, 20);
-    sc.font_huge = gfx_font_get(GFX_FONT_SANS, 28);
     sc.hover = -1;
     make_backgrounds();
     go_to(mode == LOGIN_SECURE_LOCKED ? CURTAIN : mode == LOGIN_SECURE_ROOT ? ROOT : MENU);
@@ -1086,7 +1020,7 @@ int secure_main(void)
         if (r < 0)
             break;
         if (r == 0 && sc.shake_start != 0) {
-            draw();
+            refresh();
             if (uptime_ms() < next_tick)
                 continue;
         }

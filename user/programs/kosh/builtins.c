@@ -55,8 +55,11 @@ static int builtin_cd(const char *const *argv, size_t argc)
     /* Failing to note them changes nothing about where we are. */
     vars_set("OLDPWD", 6, before);
     vars_set("PWD", 3, kosh.cwd);
-    if (argc == 2 && strcmp(argv[1], "-") == 0)
-        printf("%s\n", kosh.cwd);
+    if (argc == 2 && strcmp(argv[1], "-") == 0) {
+        static char shown[SAFE_NAME_SIZE(FILE_PATH_MAX)];
+        safe_name(kosh.cwd, shown, sizeof shown);      /* as text (K1445) */
+        printf("%s\n", shown);
+    }
     return 0;
 }
 
@@ -104,8 +107,10 @@ static int builtin_jobs(const char *const *argv, size_t argc)
         const struct kosh_job *job = &kosh.jobs[i];
         if (!job->used)
             continue;
+        char text[SAFE_NAME_SIZE(sizeof job->text)];
+        safe_text(job->text, text, sizeof text);        /* as text (K1445) */
         printf("[%u] process %lld: %s\n", job->number, (long long)job->pids[job->count - 1],
-               job->text);
+               text);
         shown++;
     }
     if (shown == 0)
@@ -157,7 +162,9 @@ static int builtin_help(const char *const *argv, size_t argc)
     while ((r = dir_read(dir, &entry)) > 0) {
         if (entry.type == FILE_TYPE_DIR || entry.name[0] == '.')
             continue;
-        printf("  %-16s", entry.name);
+        char name[SAFE_NAME_SIZE(sizeof entry.name)];
+        safe_name(entry.name, name, sizeof name);      /* as text (K1445) */
+        printf("  %-16s", name);
         if (++column == 4) {
             printf("\n");
             column = 0;
@@ -177,7 +184,9 @@ static int builtin_help(const char *const *argv, size_t argc)
         printf("Installed apps (by name, after /bin; 'apps' lists them with versions):\n");
         column = 0;
         for (size_t i = 0; i < count; i++) {
-            printf("  %-16s", apps[i].name);
+            char name[SAFE_NAME_SIZE(sizeof apps[i].name)];
+            safe_name(apps[i].name, name, sizeof name);
+            printf("  %-16s", name);
             if (++column == 4) {
                 printf("\n");
                 column = 0;

@@ -239,6 +239,41 @@ static void say_missing_keys(const struct disk_homes_status *st)
                   (st->flags & DISK_HOMES_NAMES_CUT) ? " ..." : "", first);
 }
 
+/*
+ * A setup's recovery key that was never handed out (K1447, audit 16 L10):
+ * the setup finished while nothing followed it - its window closed, or
+ * `homes setup` was ended - so the key, shown only once, is still waiting
+ * in the kernel. Plain `homes` hands it out now, the same way the setup
+ * would have: on the screen only, or inside --json when the output goes
+ * to a program (as "pending_recovery_key"). The kernel hands the key over once and wipes it then, so
+ * it is asked for only where it can really be shown: at the screen, the
+ * foreground program (a screen-only write of nothing is allowed), or
+ * --json into a pipe or file; `homes > FILE` without --json never takes
+ * it. Only root may read it (and no agent); anyone else: nothing said.
+ */
+static void pending_recovery_key(void)
+{
+    bool redirected = command_output_redirected();
+    if (c.json ? !redirected
+               : redirected || syscall3(SYS_CONSOLE_WRITE, "", 0, CONSOLE_WRITE_SCREEN_ONLY) != 0)
+        return;
+    struct disk_keep_status ks;
+    if (disk_keep_status(&ks) < 0)
+        return;
+    if (ks.state == DISK_KEEP_FINISHED && ks.recovery_key[0] != '\0') {
+        if (c.json) {
+            /* Its own name: "recovery_key" is already whether one exists. */
+            json_string(&c, "pending_recovery_key", ks.recovery_key);
+        } else {
+            command_print(&c, "\nThe last 'homes setup' finished, but its recovery key was "
+                              "never shown (what followed it\nended first). It is shown now, "
+                              "this one time.\n");
+            show_recovery_key(ks.recovery_key);
+        }
+    }
+    command_wipe(&ks, sizeof ks);
+}
+
 static int status(void)
 {
     struct disk_homes_status st;
@@ -270,6 +305,7 @@ static int status(void)
             json_string(&c, "without_key", st.without_key);
             json_bool(&c, "names_cut", st.flags & DISK_HOMES_NAMES_CUT);
         }
+        pending_recovery_key();
         return command_end(&c);
     }
     if (st.flags & DISK_HOMES_RELEASED) {
@@ -310,6 +346,7 @@ static int status(void)
     if (st.flags & DISK_HOMES_ROOT_IS_KEY)
         command_print(&c, "root's password is still the RECOVERY KEY (a login used it to open "
                           "the homes):\nchoose a new one with 'passwd'.\n");
+    pending_recovery_key();
     return command_end(&c);
 }
 

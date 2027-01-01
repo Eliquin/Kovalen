@@ -16,6 +16,7 @@
 #include "lib/errno.h"
 #include "lib/time.h"
 #include "abi/disk.h"
+#include "lib/safe_name.h"
 
 /* ------------------------------------------------------------ output -- */
 
@@ -56,6 +57,24 @@ void command_write(struct command *c, const void *data, size_t size)
     }
 }
 
+/*
+ * THE TERMINAL SEES TEXT, NEVER COMMANDS (audit 16, L3; K1445). A name
+ * from a disk or a program may hold terminal control bytes (ESC, BEL, the
+ * C1 controls): printed raw inside a message - "Deleted NAME", "can't
+ * open NAME", a disk's label - it would clear the screen, draw a fake
+ * prompt or set the Terminal's title. So every line the commands print
+ * with command_print and command_would, every error line, and every
+ * question they ask go through safe_text (lib/safe_name.h): line breaks,
+ * carriage returns and tabs stay, anything else a terminal could act on
+ * is written as \xHH or \u00HH. What a command hands on as data - cat's
+ * bytes, echo's words, `clip > FILE` - goes through command_write, raw;
+ * the JSON escapes its own strings.
+ */
+static size_t safe_line(const char *text, char *out, size_t size)
+{
+    return safe_text(text, out, size);
+}
+
 void command_would(struct command *c, const char *format, ...)
 {
     char text[1024];
@@ -67,7 +86,8 @@ void command_would(struct command *c, const char *format, ...)
         n = sizeof text - 1;
     text[n] = '\0';
     if (!c->json) {
-        command_write(c, text, n);
+        char safe[SAFE_NAME_SIZE(sizeof text)];
+        command_write(c, safe, safe_line(text, safe, sizeof safe));
         command_write(c, "\n", 1);
         return;
     }
@@ -92,7 +112,9 @@ void command_print(struct command *c, const char *format, ...)
     va_end(args);
     if (n >= sizeof text)
         n = sizeof text - 1;            /* a line this long is cut */
-    command_write(c, text, n);
+    text[n] = '\0';
+    char safe[SAFE_NAME_SIZE(sizeof text)];
+    command_write(c, safe, safe_line(text, safe, sizeof safe));
 }
 
 int command_print_secret(struct command *c, const char *text)
@@ -117,8 +139,14 @@ int command_print_secret(struct command *c, const char *text)
 static void write_error_text(struct command *c, const char *text, size_t n)
 {
     command_flush(c);
-    if (file_write(2, text, n) < 0)
-        console_write(text, n);
+    char raw[2048], safe[SAFE_NAME_SIZE(sizeof raw)];     /* a longer line is cut */
+    if (n >= sizeof raw)
+        n = sizeof raw - 1;
+    memcpy(raw, text, n);
+    raw[n] = '\0';
+    n = safe_line(raw, safe, sizeof safe);
+    if (file_write(2, safe, n) < 0)
+        console_write(safe, n);
 }
 
 static uint32_t console_flags(void)
@@ -324,7 +352,9 @@ static int read_typed_line(const char *prompt, char *out, size_t size, bool echo
     err = console_mode(CONSOLE_MODE_SET, &hidden);
     if (err < 0)
         return err;
-    console_write(prompt, strlen(prompt));
+    char cut[1024], safe[SAFE_NAME_SIZE(sizeof cut)];
+    strlcpy(cut, prompt, sizeof cut);
+    console_write(safe, safe_line(cut, safe, sizeof safe));
     /* Line mode hands over one whole line (or what fits; the rest comes
      * with the next reads, up to its '\n'). */
     size_t length = 0;

@@ -426,6 +426,81 @@ int32_t login_draw_randomness(struct gfx_surface *s, int32_t centre_x, int32_t y
                               const struct gfx_font *font, const struct login_randomness *r,
                               const struct login_palette *p);
 
+/* THE SECURE SCREEN'S PICTURES (securedraw.c): what secure.c draws, from
+ * a plain view of its state, so the selftest and the host check draw the
+ * same. The sign-in and the menu follow the locked person's high
+ * contrast (K1424); no stage shows the version (K1443). */
+#define LOGIN_SECURE_FIELD_W    300
+#define LOGIN_SECURE_FIELD_H    36
+#define LOGIN_SECURE_MENU_W     260
+#define LOGIN_SECURE_MENU_H     40
+#define LOGIN_SECURE_MENU_GAP   10
+#define LOGIN_SECURE_ITEMS      3       /* Lock, Sign out, Cancel             */
+enum login_secure_draw_stage {
+    LOGIN_SECURE_DRAW_CURTAIN, LOGIN_SECURE_DRAW_SIGN_IN, LOGIN_SECURE_DRAW_MENU,
+    LOGIN_SECURE_DRAW_LEAVING,
+};
+struct login_secure_view {
+    int32_t  width, height;
+    int      stage;                     /* LOGIN_SECURE_DRAW_*                */
+    bool     high_contrast;             /* the locked person's (K580)         */
+    char     name[32];                  /* who is logged in                   */
+    size_t   typed;                     /* SIGN_IN: bytes in the field (dots) */
+    bool     checking, caps_lock;
+    uint32_t wait_s;                    /* SIGN_IN: seconds until the next try */
+    int32_t  shake;                     /* SIGN_IN: the field's offset now    */
+    char     message[64];
+    char     status[64];                /* LEAVING: "Signing out..."          */
+    int      selected, hover;           /* MENU: the keys' and the pointer's  */
+    struct login_randomness randomness; /* SIGN_IN: the line under it         */
+};
+struct login_backdrop;
+struct login_curtain;
+struct login_face;
+/* The whole frame; `curtain` and `face` are the curtain's (CURTAIN only). */
+void login_draw_secure(struct gfx_surface *s, const struct login_backdrop *b,
+                       const struct login_secure_view *v, const struct login_curtain *curtain,
+                       const struct login_face *face);
+struct gfx_rect login_secure_field_rect(const struct login_secure_view *v);
+struct gfx_rect login_secure_go_rect(const struct login_secure_view *v);
+struct gfx_rect login_secure_item_rect(const struct login_secure_view *v, int i);
+int  login_secure_item_at(const struct login_secure_view *v, int32_t x, int32_t y);
+/* The sign-in's changing part (the field, the line under it, the
+ * randomness line): what a key, the wait or the shake redraws (K1441). */
+struct gfx_rect login_secure_sign_in_damage(const struct login_secure_view *v);
+/* The menu's: its items and the line under them. */
+struct gfx_rect login_secure_menu_damage(const struct login_secure_view *v);
+void login_secure_golden_view(struct login_secure_view *v, int32_t width, int32_t height,
+                              int stage);
+/* The golden pictures (800 x 600, on the gradient; tests/host/login_test.c
+ * and `login --selftest`): the sign-in with three dots, the menu with Lock
+ * chosen and Sign out under the pointer, each normal and high contrast. */
+/* The normal two are the pictures secure.c drew before K1424, pixel for
+ * pixel (checked against its old drawing code, 1 January 2027). */
+/* The password rule (src/lib/password_rule.h, K1435), short enough for
+ * the login screen's hint line and the secure screen's 64-byte message;
+ * K1481: the screens judge a new password with password_rule_met. */
+#include "lib/password_rule.h"
+#define LOGIN_PASSWORD_RULE_SHORT "At least 8 characters, and not a common password"
+_Static_assert(PASSWORD_MIN_CHARACTERS == 8, "LOGIN_PASSWORD_RULE_SHORT says 8");
+/* May `password` be chosen as a new one here? The rule, and not root's
+ * built-in "toor" (the kernel and accountk refuse both again). */
+static inline bool login_new_password_ok(const char *password)
+{
+    const char *toor = "toor";              /* (no string.h here: every includer) */
+    const char *p = password;
+    while (*p != '\0' && *p == *toor) {
+        p++;
+        toor++;
+    }
+    return password_rule_met(password) && !(*p == '\0' && *toor == '\0');
+}
+
+#define LOGIN_GOLDEN_SECURE_SIGN_IN     0x4b21c6c23602e117ull
+#define LOGIN_GOLDEN_SECURE_SIGN_IN_HC  0x262338e8ba472d9full
+#define LOGIN_GOLDEN_SECURE_MENU        0x9a6eb69d2d55522dull
+#define LOGIN_GOLDEN_SECURE_MENU_HC     0xc233ad747ddd31c1ull
+
 /* The login screen's two stages (main.c). */
 enum login_stage { LOGIN_STAGE_FIRST, LOGIN_STAGE_SIGN_IN };
 

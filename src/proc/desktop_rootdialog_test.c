@@ -345,6 +345,17 @@ static void create_delete_body(struct ktest_context *ktest_ctx, bool built_in, b
     KCHECK(step_asking != NULL);
     KCHECK(dialog_up());
     KCHECK(secure_screen_ready());
+    /* K1441 (audit 16, R2-4): a secure screen nobody touches sends no
+     * frames - it once drew and sent the whole screen every second. The
+     * request's own countdown shows only in its last 30 s. */
+    uint64_t frames_before, pixels_before, frames_after, pixels_after;
+    display_cover_presents(&frames_before, &pixels_before);
+    thread_sleep_ms(3500);
+    display_cover_presents(&frames_after, &pixels_after);
+    kprintf("root dialog test: the quiet secure screen sent %llu frames (%llu pixels) in 3.5 s\n",
+            (unsigned long long)(frames_after - frames_before),
+            (unsigned long long)(pixels_after - pixels_before));
+    KCHECK_EQ(frames_after - frames_before, 0u);
     tap(KEY_ESCAPE);
     KCHECK_EQ(finish_asking(10000), 10);
     KCHECK(secure_screen_gone(5000));

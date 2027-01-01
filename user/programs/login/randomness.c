@@ -18,9 +18,16 @@
  * screen reads counts only.
  *
  * The drawing is a function of its numbers alone, so `login --selftest`
- * draws it into a picture in memory and checks the picture (selftest.c).
+ * draws it into a picture in memory and checks the picture (selftest.c),
+ * and the host check draws the secure screen's sign-in with it
+ * (tests/host/login_test.c, built with KUI_HOST: without the kernel's
+ * answer, login_randomness_read).
  */
+#ifdef KUI_HOST
+#include <string.h>
+#else
 #include "kovalen.h"
+#endif
 #include "gfx/gfx.h"
 #include "gfx/font.h"
 #include "login.h"
@@ -29,6 +36,7 @@
 const char login_randomness_text[] =
     "Move the mouse and type freely for a while - it makes your keys unpredictable";
 
+#ifndef KUI_HOST
 bool login_randomness_read(struct login_randomness *out)
 {
     struct hwinfo_random r;
@@ -45,6 +53,7 @@ bool login_randomness_read(struct login_randomness *out)
     out->goal = r.ready_bits > 0 ? r.ready_bits : HWINFO_RANDOM_READY_BITS;
     return true;
 }
+#endif
 
 bool login_randomness_shown(const struct login_randomness *r)
 {

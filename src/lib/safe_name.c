@@ -46,7 +46,9 @@ static size_t utf8_length(const uint8_t *p)
     return n;
 }
 
-size_t safe_name(const char *in, char *out, size_t size)
+/* safe_name and safe_text: `text` keeps line breaks and tabs, and
+ * leaves backslashes as they are (a message, not a name to retype). */
+static size_t make_safe(const char *in, char *out, size_t size, bool text)
 {
     size_t used = 0;
     const uint8_t *p = (const uint8_t *)in;
@@ -67,11 +69,14 @@ size_t safe_name(const char *in, char *out, size_t size)
                 piece[i] = (char)p[i];
             length = n;
             take = n;
+        } else if (text && (*p == '\n' || *p == '\r' || *p == '\t')) {
+            piece[0] = (char)*p;
+            length = 1;
         } else if (*p < 0x20 || *p == 0x7F || *p >= 0x80) {
             piece[0] = '\\'; piece[1] = 'x';
             piece[2] = hex[*p >> 4]; piece[3] = hex[*p & 15];
             length = 4;
-        } else if (*p == '\\') {
+        } else if (*p == '\\' && !text) {
             piece[0] = piece[1] = '\\';
             length = 2;
         } else {
@@ -86,6 +91,34 @@ size_t safe_name(const char *in, char *out, size_t size)
     }
     out[used] = '\0';
     return used;
+}
+
+size_t safe_name(const char *in, char *out, size_t size)
+{
+    return make_safe(in, out, size, false);
+}
+
+size_t safe_text(const char *in, char *out, size_t size)
+{
+    return make_safe(in, out, size, true);
+}
+
+bool safe_name_is_plain(const char *in)
+{
+    const uint8_t *p = (const uint8_t *)in;
+    while (*p != '\0') {
+        size_t n = utf8_length(p);
+        if (n == 2 && p[0] == 0xC2 && p[1] <= 0x9F)
+            return false;               /* a C1 control */
+        if (n > 0) {
+            p += n;
+            continue;
+        }
+        if (*p < 0x20 || *p == 0x7F || *p >= 0x80)
+            return false;
+        p++;
+    }
+    return true;
 }
 
 void safe_text_in_place(char *text)

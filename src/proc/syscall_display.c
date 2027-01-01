@@ -162,6 +162,16 @@ static void release(struct display_handle *handle)
         klog_info("Graphics: screen back to the console (from '%s')", handle->name);
 }
 
+/* Frames and pixels the secure screen has put on the screen (K1441): it
+ * draws only what changed, so a quiet one sends nothing; tests count. */
+static uint64_t cover_presents, cover_pixels;   /* atomic */
+
+void display_cover_presents(uint64_t *frames, uint64_t *pixels)
+{
+    *frames = __atomic_load_n(&cover_presents, __ATOMIC_RELAXED);
+    *pixels = __atomic_load_n(&cover_pixels, __ATOMIC_RELAXED);
+}
+
 int64_t display_cover_pid(void)
 {
     mutex_lock(&display_lock);
@@ -729,8 +739,13 @@ DISPLAY_SYSCALL(sys_display_present)
         session_frame_shown(process_pid(process_current()));
         /* A root request is on the display from the secure screen's first
          * frame: Ctrl+Alt+Del counts from then (K1400 review 2 N2). */
-        if (secure_screen)
+        if (secure_screen) {
             rootprompt_presented(process_pid(process_current()));
+            __atomic_add_fetch(&cover_presents, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&cover_pixels, count == 0 || area > screen_area ? screen_area
+                                                                               : area,
+                               __ATOMIC_RELAXED);
+        }
     }
     return result;
 }

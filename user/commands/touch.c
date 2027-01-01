@@ -76,6 +76,30 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(make, 2, out, sizeof out) == 0 &&
                             command_contains(out, "left as it is") &&
                             file_stat(path, &info) == 0 && info.size == 4, "never emptied");
+    /* A name with terminal codes (ESC, BEL, a C1 CSI): every line about
+     * it - the preview, the done line, the error - shows them as text,
+     * never as codes (K1445, audit 16 L3). */
+    snprintf(path, sizeof path, "%s/\x1b]0;kt\x07\xc2\x9b" "2Jx", dir);
+    const char *hostile[] = { "touch", path };
+    const char *hostile_preview[] = { "touch", "--preview", path };
+    COMMAND_CHECK(failures, command_run_capture(hostile_preview, 3, out, sizeof out) == 0 &&
+                            strchr(out, 0x1b) == NULL && strchr(out, 0x07) == NULL &&
+                            !command_contains(out, "\xc2\x9b") &&
+                            command_contains(out, "Would create") &&
+                            command_contains(out, "\\x1b]0;kt\\x07\\u009b2Jx"),
+                  "a preview's name shown as text");
+    COMMAND_CHECK(failures, command_run_capture(hostile, 2, out, sizeof out) == 0 &&
+                            strchr(out, 0x1b) == NULL && strchr(out, 0x07) == NULL &&
+                            !command_contains(out, "\xc2\x9b") &&
+                            command_contains(out, "Created") &&
+                            command_contains(out, "\\x1b]0;kt\\x07\\u009b2Jx"),
+                  "a done line's name shown as text");
+    file_delete(path);
+    snprintf(path, sizeof path, "%s/\x1b[2J/x", dir);
+    const char *hostile_missing[] = { "touch", path };
+    COMMAND_CHECK(failures, command_run_capture(hostile_missing, 2, out, sizeof out) == 1 &&
+                            strchr(out, 0x1b) == NULL && command_contains(out, "\\x1b[2J"),
+                  "an error line's name shown as text");
     snprintf(path, sizeof path, "%s/no/such", dir);
     const char *deep[] = { "touch", path };
     COMMAND_CHECK(failures, command_run_capture(deep, 2, out, sizeof out) == 1 &&

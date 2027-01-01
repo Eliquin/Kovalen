@@ -22,6 +22,7 @@
 #define LIB_SAFE_NAME_H
 
 #include <stddef.h>
+#include <stdbool.h>
 
 /* The most `out` needs for an input of `length` bytes, the '\0' included
  * (every byte may become a 4-byte \xHH; a C1 pair becomes 6 bytes). */
@@ -43,5 +44,19 @@ size_t safe_name(const char *in, char *out, size_t size);
  * Valid UTF-8 other than C1 is kept; the length never changes.
  */
 void safe_text_in_place(char *text);
+
+/*
+ * A MESSAGE made safe for the terminal (audit 16, L3; K1445): the same
+ * escapes as safe_name, except that line breaks, carriage returns and
+ * tabs stay (a message's own layout) and a backslash is kept single (a
+ * message is read, not typed back). The commands' output and error lines
+ * (user/lib/command.c) and kosh's messages go through it, so a hostile
+ * name inside any of them reaches the terminal as text.
+ */
+size_t safe_text(const char *in, char *out, size_t size);
+
+/* Would safe_name leave `in` as it is (no control byte, no C1 control,
+ * valid UTF-8)? Backslashes count as plain. */
+bool safe_name_is_plain(const char *in);
 
 #endif
