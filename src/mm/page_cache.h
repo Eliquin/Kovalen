@@ -169,9 +169,16 @@ void page_cache_unlock(struct page_cache *pc);
 void page_cache_wrote_locked(struct page_cache *pc, uint64_t offset, const void *data,
                              size_t size);
 void page_cache_truncated_locked(struct page_cache *pc, uint64_t size);
-/* Write back everything mappings changed: 0 or -EIO. */
+/* A file sync (vfs_file_sync): write back everything mappings changed.
+ * 0 or -EIO - also -EIO, once, when an earlier write-back that nobody
+ * could be told of (an unmap's, the background flush's) failed since the
+ * last file sync or MEMORY_SYNC of the file said so (abi/memory.h). */
 int  page_cache_sync(struct page_cache *pc);
-/* page_cache_sync for every cache (vfs_sync_all): 0 or -EIO. */
+/* The same write-back for a caller that answers to no program (a
+ * handle's close, the flush): its own result only; a failure still owed
+ * to the file's next sync stays owed (K1711). */
+int  page_cache_flush(struct page_cache *pc);
+/* page_cache_flush for every cache (vfs_sync_all): 0 or -EIO. */
 int  page_cache_sync_all(void);
 /* The same, passing by the caches of the filesystems `skip` says yes to
  * (NULL: none) - vfs_sync_background's, for disks that are away. */
