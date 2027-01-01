@@ -206,7 +206,9 @@ struct filesystem {
      * assume it - FAT's 8.3 aliases, NTFS's DOS names, exFAT's upcase
      * table from the disk - and vfs_private_alias_locked compares what a
      * name reaches (audit 17 review M-2, K1702). A driver that forgets
-     * pays for the check; it never skips it. */
+     * pays for the check; it never skips it. One name within a folder:
+     * a file's hard links in other folders (ext4, ramfs) are other
+     * entries - vfs_link refuses one out of a private folder (K1706). */
     bool                 one_name;
     /* Changes to the names on it made through the VFS (every driver call
      * that makes, removes or moves a name: vfs.c's touched()); with

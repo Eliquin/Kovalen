@@ -3050,6 +3050,18 @@ int vfs_link(const char *existing, const char *path)
             err = security_store_guard(fa, rel_a);
         if (err == 0)
             err = security_store_guard(fa, rel_b);
+        /* No second name for a file in an agents' private folder, for
+         * anyone (audit 17 review r2 I1, K1706): `ln ~/.search/index
+         * ~/Docs/idx` would put Search's index under a grant on Docs -
+         * the folder rule holds for the folder's files wherever they'd
+         * be named. Its own spelling or another name for it (FAT's
+         * alias); a check that can't tell refuses. */
+        if (err == 0 && agent_private_path(rel_a, true))
+            err = -EPERM;
+        if (err == 0) {
+            int alias = vfs_private_alias_locked(fa, rel_a);
+            err = alias < 0 ? alias : alias > 0 ? -EPERM : 0;
+        }
         if (err == 0)
             err = fa->ops->link(touched(fa), rel_a, rel_b);
         mutex_unlock(&fa->lock);
@@ -4246,8 +4258,17 @@ static int file_place(struct vfs_file *file, char *relative_out, uint64_t *seria
     } else {
         mutex_lock(&fs->lock);
         *serial_out = fs->serial;
-        if (alias_out != NULL)
-            *alias_out = vfs_private_alias_locked(fs, relative);
+        /* For the agents' verdicts the path must still name THIS file
+         * (audit 17 review r2 L1, K1705): file->path is where it was
+         * opened, and a rename since (into .search, or another file now
+         * at the old name) would have the verdict judge another place.
+         * A volume mounted read-only can't rename; elsewhere a path that
+         * names something else now, or nothing, is -ESTALE: refused. */
+        if (alias_out != NULL) {
+            int same = fs->read_only || *relative == '\0'
+                     ? 0 : same_file_locked(fs, relative, file);
+            *alias_out = same < 0 ? same : vfs_private_alias_locked(fs, relative);
+        }
         mutex_unlock(&fs->lock);
         strlcpy(relative_out, relative, FILE_PATH_MAX);
     }

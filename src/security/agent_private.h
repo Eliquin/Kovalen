@@ -20,10 +20,12 @@
  * itself (vfs_private_alias_locked, fs/vfs.c), on every file system.
  * Nor is a file in one that is handed to an agent: a handle received by
  * a port (PORT_RECEIVE), one left to an agent's program at its start, and
- * the revocation's closing (handles and mappings) are judged by the path
- * the file is at now with both rules (vfs_file_place_private; audit 17
- * review M1) - a program of the person's that opened "SEARCH~1/index"
- * can't hand it on.
+ * the revocation's closing are judged with both rules at the path the
+ * file was opened at, which must still name that file (moved since:
+ * refused; vfs_file_place_private; audit 17 reviews M1, r2 L1) - a
+ * program of the person's that opened "SEARCH~1/index" can't hand it on.
+ * (A mapping is judged at the path its cache was first opened at.) And
+ * no file in one gets a second name elsewhere (vfs_link refuses it).
  *
  * One list for both sides: the kernel's grant check (security/agents.c)
  * and the programs that keep such a folder (Search names its folder from

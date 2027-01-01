@@ -541,31 +541,47 @@ static int file_check_now(uint32_t id, struct vfs_file *f, bool write, const cha
     char relative[FILE_PATH_MAX];
     uint64_t serial;
     bool covered = false;
-    /* Where it is now, and in the same hold of its volume's lock whether
-     * that path reaches a private folder by another name (audit 17
-     * review M1, K1691): a handle the person's program opened at
+    /* The path it was opened at, checked (in one hold of its volume's
+     * lock) to still name this file (review r2 L1, K1705), and whether
+     * it reaches a private folder by another name (audit 17 review M1,
+     * K1691): a handle the person's program opened at
      * "IN/SEARCH~1/index" and handed over, or left to an agent's program
      * at its start, is judged as an agent's own open of that path would
      * be. No spinlock is held here (the driver is called). A place or an
      * answer that can't be told: refused. */
-    int alias = -EIO;
-    if (vfs_file_place_private(f, relative, &serial, &alias) == 0 && alias == 0) {
+    int alias = 0;
+    uint64_t now = 0;
+    if (vfs_file_place(f, relative, &serial) == 0) {
         uint64_t flags = spin_lock_irqsave(&agents_lock);
         struct agent *a = lookup_locked(id);
         bool timed = a != NULL && a->timed > 0;
         spin_unlock_irqrestore(&agents_lock, flags);
-        uint64_t now = timed ? timer_uptime_ms() : 0;
+        now = timed ? timer_uptime_ms() : 0;
         flags = spin_lock_irqsave(&agents_lock);
         a = lookup_locked(id);
         covered = a != NULL && file_covered_locked(a, f->fs, serial, relative, write, now);
         spin_unlock_irqrestore(&agents_lock, flags);
+    }
+    /* Only what a grant covers pays for the identity walk (review r2 N1);
+     * then the grants again on the place it gave. */
+    if (covered) {
+        alias = -EIO;
+        covered = vfs_file_place_private(f, relative, &serial, &alias) == 0 && alias == 0;
+        if (covered) {
+            uint64_t flags = spin_lock_irqsave(&agents_lock);
+            struct agent *a = lookup_locked(id);
+            covered = a != NULL && file_covered_locked(a, f->fs, serial, relative, write, now);
+            spin_unlock_irqrestore(&agents_lock, flags);
+        }
     }
     if (covered)
         return 0;
     ksnprintf(target, sizeof target, "file %s", f->path != NULL ? f->path : "?");
     record(id, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES,
            AGENT_RULE_HANDLE_NOT_COVERED, 0, c.uid, target,
-           alias > 0 ? "refused: a handle to the person's alone (another name for it)" : detail);
+           alias > 0 ? "refused: a handle to the person's alone (another name for it)"
+           : alias == -ESTALE ? "refused: the file was moved or replaced since it was opened"
+                              : detail);
     return -EACCES;
 }
 
