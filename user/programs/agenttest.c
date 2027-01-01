@@ -45,6 +45,11 @@
  *                                         address nothing maps, so the
  *                                         wait itself never faults): 0,
  *                                         or 1 after 20 s
+ *   agenttest refusecall                  AGENT_SERVICE_REFUSED (K1433):
+ *                                         exit code = its refusal, negated
+ *   agenttest servicecheck                as a service of initk's: every
+ *                                         malformed or unasked-for refusal
+ *                                         record refused (exit = failures)
  */
 #include "kovalen.h"
 #include "security.h"
@@ -442,8 +447,58 @@ static int port_who(uint32_t expect_uid)
     return 0;
 }
 
+/* "refusecall": AGENT_SERVICE_REFUSED from whatever this program is (K1433).
+ * The exit code is the refusal, negated (0: it was taken). */
+static int refusecall(void)
+{
+    int r = agent_service_refused(1, 1, -EACCES, "a request", "a rule");
+    return r < 0 ? -r : 0;
+}
+
+/* "servicecheck": run by initk as a service, so it may make the call -
+ * but only for an agent's message it took: every one of these is refused
+ * (K1433). Exit code = failures. */
+static int servicecheck(void)
+{
+    struct agent_service_refusal r;
+    memset(&r, 0, sizeof r);
+    r.version = AGENT_REFUSAL_VERSION;
+    r.agent = 1;
+    r.pid = 1;
+    r.result = -EACCES;
+    strlcpy(r.what, "a request", sizeof r.what);
+    strlcpy(r.rule, "a rule", sizeof r.rule);
+    /* The well-formed one: no such message taken. */
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -ENOENT);
+    r.version = 2;
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    r.version = AGENT_REFUSAL_VERSION;
+    r.reserved = 1;
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    r.reserved = 0;
+    r.result = 0;
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    r.result = -5000;
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    r.result = -EACCES;
+    strlcpy(r.what, "a\nforged line", sizeof r.what);
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    strlcpy(r.what, "a request", sizeof r.what);
+    memset(r.rule, 'x', sizeof r.rule);         /* no '\0' */
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    r.rule[0] = '\0';                           /* empty */
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, &r), -EINVAL);
+    EXPECT(syscall2(SYS_SECURITY, AGENT_SERVICE_REFUSED, 1), -EFAULT);
+    printf("agenttest servicecheck: %d failure(s)\n", failures);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "refusecall") == 0)
+        return refusecall();
+    if (argc == 2 && strcmp(argv[1], "servicecheck") == 0)
+        return servicecheck();
     if (argc == 3 && strcmp(argv[1], "port") == 0)
         return port_who((uint32_t)number(argv[2]));
     if (argc == 5 && strcmp(argv[1], "check") == 0)
@@ -468,6 +523,7 @@ int main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "accepthold") == 0)
         return accepthold((uint16_t)number(argv[2]));
     printf("Usage: agenttest check FOLDER OUTSIDE PID | child ID | hold FILE | map FILE | "
-           "park FILE | parkhold FILE | losthold FILE | accepthold PORT | port UID\n");
+           "park FILE | parkhold FILE | losthold FILE | accepthold PORT | port UID | refusecall | "
+           "servicecheck\n");
     return 2;
 }

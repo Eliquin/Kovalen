@@ -29,6 +29,9 @@
 #include "abi/init.h"
 #include "abi/hwinfo.h"
 #include "security/security.h"
+#include "security/agents.h"
+#include "proc/accounts.h"
+#include "abi/agent.h"
 #include "test/ktest.h"
 
 #define DIR       "/tmp/ktinitk"
@@ -1166,6 +1169,74 @@ KTEST(initk_lets_agents_only_look_and_says_already_when_nothing_changes)
     KCHECK(stopped);
     KCHECK_EQ(stop2, -EALREADY);
     KCHECK_EQ(unknown, -EPERM);
+    KCHECK_EQ(code, 0);
+}
+
+/*
+ * K1433: initk's refusal of an agent's request goes into that agent's own
+ * action record (AGENT_SERVICE_REFUSED), named by the kernel as initk's,
+ * with the rule; `agents records NAME` shows it. A service initk started
+ * (agenttest servicecheck) may make the call, but every malformed one and
+ * one for an agent whose message it never took is refused (its exit code
+ * 0 says each refusal was the right one).
+ */
+static bool initk_record_of(uint32_t id, struct agent_record *out)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return false;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    bool found = false;
+    for (long i = 0; i < n && !found; i++) {
+        if (r[i].kind == AGENT_RECORD_SERVICE) {
+            *out = r[i];
+            found = true;
+        }
+    }
+    kfree(r);
+    return found;
+}
+
+KTEST(initk_puts_its_refusal_of_an_agent_into_the_agents_record)
+{
+    uint32_t owner = 0, id = 0;
+    struct account_entry e;
+    if (account_by_name("ktinitkowner", &e))
+        owner = e.uid;
+    else
+        KCHECK_EQ(account_create("ktinitkowner", "initk agent test password 1", &owner), 0);
+    KCHECK_EQ(agent_create("ktinitkagent", owner, UID_ROOT, &id), 0);
+    fresh_dir();
+    service("ktsvc", "program = \"spin\"\narguments = [\"sleep\"]\n");
+    service("ktcheck", "program = \"agenttest\"\narguments = [\"servicecheck\"]\n"
+                       "restart = \"never\"\n");
+    struct process *init = start_initk();
+    KCHECK(init != NULL);
+    if (init == NULL)
+        return;
+    bool ready = wait_seen("initk: ktsvc: starting -> ready", 5000);
+    bool checked = wait_seen("ended (exit code 0): finished", 5000);
+    struct init_reply reply;
+    int stop = ask_op_as(INIT_MSG_STOP, "ktsvc", UID_ROOT, id, &reply);
+    struct agent_record r;
+    memset(&r, 0, sizeof r);
+    bool recorded = false;
+    for (int i = 0; i < 40 && !(recorded = initk_record_of(id, &r)); i++)
+        thread_sleep_ms(50);
+    int code = stop_initk(init, 20000);
+    remove_dir();
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+
+    KCHECK(ready);
+    KCHECK(checked);
+    KCHECK_EQ(stop, -EACCES);
+    KCHECK(recorded);
+    KCHECK_EQ(r.rule, AGENT_RULE_SERVICE);
+    KCHECK_EQ(r.result, -EACCES);
+    KCHECK_EQ(r.uid, owner);
+    KCHECK_EQ(r.pid, 0);                /* as the kernel stamped the message */
+    KCHECK(strcmp(r.target, "initk: stop of ktsvc") == 0);
+    KCHECK(strstr(r.detail, "only list, status") != NULL);
     KCHECK_EQ(code, 0);
 }
 

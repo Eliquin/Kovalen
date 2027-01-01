@@ -16,7 +16,8 @@
  * "killall" and "waitlong" (below); "dflrace", "execwrap" and "execchild"
  * for the audit 14 checks (an action changed while a signal is on its
  * way; execve's stand-in forwarding signals and closing close-on-exec
- * descriptors).
+ * descriptors); "spawnstate N" and "execsig" for posix_spawn's and
+ * execve's signal inheritance (K1242).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -1150,9 +1151,124 @@ static void check_execve_stand_in(void)
 	unlink(lock);
 }
 
+/* "spawnstate B": exit 0 if this program started with exactly the
+ * signals its parent said (K1242): B=1 SIGUSR2 blocked, SIGUSR1 and
+ * SIGPIPE ignored; B=2 SIGTERM blocked, SIGPIPE ignored; every other
+ * signal at its default (the parent's SIGINT handler isn't one). */
+static int spawnstate_main(const char *which)
+{
+	int b = atoi(which);
+	sigset_t now;
+	if (sigprocmask(SIG_BLOCK, NULL, &now) != 0)
+		return 10;
+	for (int sig = 1; sig < 65; sig++) {
+		if (sig == SIGKILL || sig == SIGSTOP || (sig >= 32 && sig <= 34))
+			continue;
+		int want_blocked = b == 1 ? sig == SIGUSR2 : sig == SIGTERM;
+		int want_ignored = sig == SIGPIPE || (b == 1 && sig == SIGUSR1);
+		if (sigismember(&now, sig) != want_blocked) {
+			fprintf(stderr, "muslsignals spawnstate %d: signal %d blocked %d\n", b, sig,
+			        sigismember(&now, sig));
+			return 11;
+		}
+		struct sigaction sa;
+		if (sigaction(sig, NULL, &sa) != 0)
+			return 12;
+		int is_ignored = sa.sa_handler == SIG_IGN;
+		if (is_ignored != want_ignored || (!is_ignored && sa.sa_handler != SIG_DFL)) {
+			fprintf(stderr, "muslsignals spawnstate %d: signal %d's action %p\n", b, sig,
+			        (void *)sa.sa_handler);
+			return 13;
+		}
+	}
+	return 0;
+}
+
+/* "execsig": execv spawnstate 1 (the stand-in's child keeps the mask and
+ * the ignored signals, as exec does). */
+static int execsig_main(void)
+{
+	char *argv[] = { (char *)self_path, "spawnstate", "1", 0 };
+	execv(self_path, argv);
+	return 90;
+}
+
+static int run_child(char *const *argv, const posix_spawnattr_t *attr)
+{
+	pid_t pid;
+	if (posix_spawn(&pid, self_path, NULL, attr, argv, environ) != 0)
+		return -1;
+	int status = 0;
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+		return -2;
+	return WEXITSTATUS(status);
+}
+
+static void on_int(int sig)
+{
+	(void)sig;
+}
+
+/* posix_spawn's signal attributes (K1242, PROCESS_SPAWN_SIGNALS): the
+ * caller's mask and ignored signals reach the child unless
+ * POSIX_SPAWN_SETSIGMASK / SETSIGDEF say otherwise; a caught signal
+ * starts at its default. */
+static void check_posix_spawn_signals(void)
+{
+	struct sigaction ign = { .sa_handler = SIG_IGN }, catch = { .sa_handler = on_int };
+	struct sigaction old_usr1, old_pipe, old_int;
+	sigemptyset(&ign.sa_mask);
+	sigemptyset(&catch.sa_mask);
+	CHECK(sigaction(SIGUSR1, &ign, &old_usr1) == 0);
+	CHECK(sigaction(SIGPIPE, &ign, &old_pipe) == 0);
+	CHECK(sigaction(SIGINT, &catch, &old_int) == 0);
+	sigset_t block, old_mask;
+	sigemptyset(&block);
+	sigaddset(&block, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &block, &old_mask) == 0);
+
+	char *one[] = { (char *)self_path, "spawnstate", "1", 0 };
+	int r = run_child(one, NULL);
+	CHECK(r == 0);
+	if (r != 0)
+		fprintf(stderr, "muslsignals: posix_spawn without attributes: %d\n", r);
+
+	posix_spawnattr_t attr;
+	posix_spawnattr_init(&attr);
+	sigset_t mask, def;
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGTERM);
+	sigemptyset(&def);
+	sigaddset(&def, SIGUSR1);
+	posix_spawnattr_setsigmask(&attr, &mask);
+	posix_spawnattr_setsigdefault(&attr, &def);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+	char *two[] = { (char *)self_path, "spawnstate", "2", 0 };
+	r = run_child(two, &attr);
+	CHECK(r == 0);
+	if (r != 0)
+		fprintf(stderr, "muslsignals: posix_spawn with SETSIGMASK/SETSIGDEF: %d\n", r);
+	posix_spawnattr_destroy(&attr);
+
+	char *ex[] = { (char *)self_path, "execsig", 0 };
+	r = run_child(ex, NULL);
+	CHECK(r == 0);
+	if (r != 0)
+		fprintf(stderr, "muslsignals: execv's child: %d\n", r);
+
+	sigprocmask(SIG_SETMASK, &old_mask, NULL);
+	sigaction(SIGUSR1, &old_usr1, NULL);
+	sigaction(SIGPIPE, &old_pipe, NULL);
+	sigaction(SIGINT, &old_int, NULL);
+}
+
 int main(int argc, char **argv)
 {
 	self_path = argv[0];
+	if (argc >= 3 && strcmp(argv[1], "spawnstate") == 0)
+		return spawnstate_main(argv[2]);
+	if (argc >= 2 && strcmp(argv[1], "execsig") == 0)
+		return execsig_main();
 	if (argc >= 3 && strcmp(argv[1], "target") == 0)
 		return target_main(argv[2]);
 	if (argc >= 2 && strcmp(argv[1], "exit7") == 0)
@@ -1186,6 +1302,7 @@ int main(int argc, char **argv)
 	check_action_change_during_delivery();
 	check_default_while_on_the_way();
 	check_execve_stand_in();
+	check_posix_spawn_signals();
 	if (failures == 0)
 		printf("muslsignals: all checks passed\n");
 	return failures == 0 ? 0 : 1;

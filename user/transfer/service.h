@@ -102,6 +102,12 @@ struct ts_os {
                           size_t *count);
     int  (*beneath)(void *ctx, const char *grant, const char *path);
     bool (*agents_may_ask)(void *ctx);
+    /* K1433 (may be NULL): an agent's request was refused by an agent
+     * rule (TX_RULE_AGENT, TX_RULE_GRANTS): into the agent's action
+     * record (AGENT_SERVICE_REFUSED), for the message's agent and pid as
+     * the kernel stamped them. */
+    void (*agent_refused)(void *ctx, uint32_t agent, int64_t pid, int status, const char *what,
+                          const char *rule);
 };
 
 struct ts_job;
@@ -118,6 +124,10 @@ struct ts_client {
 
 struct ts_service {
     const struct ts_os *os;
+    /* The message ts_message is handling (K1433: whose refusal to
+     * record); pid 0 and agent 0 between messages. */
+    struct ts_who asking;
+    uint16_t asking_type;
     uint32_t uid;                       /* the person: the only one served */
     struct ts_job *jobs[TX_JOBS_MAX];
     uint32_t job_count;

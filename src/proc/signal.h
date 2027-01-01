@@ -78,6 +78,10 @@ void signal_init(void);
  * (`creator`'s mask, or none for a program's first thread). */
 void signal_process_init(struct process *p);
 void signal_thread_init(struct thread *t, const struct thread *creator);
+/* K1242: a new program p (not yet known to anyone) and its first thread t
+ * start with `blocked` as t's mask (SIGKILL dropped) and the signals in
+ * `ignored` (never SIGKILL) at SIGNAL_IGNORE. */
+void signal_spawn_apply(struct process *p, struct thread *t, uint64_t blocked, uint64_t ignored);
 
 /*
  * Send `signal` to process `p` as the kernel (no permission checks):

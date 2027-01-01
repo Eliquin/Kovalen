@@ -760,10 +760,14 @@ and `process/posix_spawn{,p}.c`.
   closed makes a later `adddup2` from it EBADF, as in the child on Linux
   (fresh review of audit 14, N2); a joined path too long is
   ENAMETOOLONG; `posix_spawnp` tries only a `PATH` folder that has the
-  name, so the file actions run once. The child starts with nothing
-  blocked and every signal at its default: `POSIX_SPAWN_SETSIGDEF` always
-  holds, and a `POSIX_SPAWN_SETSIGMASK` mask, or a signal the parent
-  ignores, is not passed on (K1242). `fork` stays ENOSYS.
+  name, so the file actions run once. Signals (K1242,
+  `PROCESS_SPAWN_SIGNALS`): the child's mask is the caller's, or
+  `POSIX_SPAWN_SETSIGMASK`'s; a signal the caller ignores stays ignored
+  in the child unless `POSIX_SPAWN_SETSIGDEF` names it; every other
+  signal starts at its default; the kernel sets them before the child's
+  first instruction. `execve`'s child keeps the mask and the ignored
+  signals too. musl's own signals 32-34 are never passed on blocked or
+  ignored. `fork` stays ENOSYS.
 * **Limits**: `RLIMIT_NOFILE` can be lowered and is enforced by the fd
   table; `RLIMIT_STACK` is the main stack's real size (section 4.6);
   `RLIMIT_CORE` and `RLIMIT_RTPRIO` are 0 (no core files, no realtime

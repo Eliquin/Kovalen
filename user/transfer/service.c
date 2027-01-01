@@ -1281,10 +1281,37 @@ static int send_to(struct ts_service *s, struct ts_client *c, const void *msg, s
     return err < 0 ? err : 0;
 }
 
+/* A request's name, for an agent's action record (K1433). */
+static const char *request_name(uint16_t type)
+{
+    static const char *const names[] = {
+        [TX_HELLO] = "hello", [TX_JOB_NEW] = "a new job", [TX_LIST] = "the job list",
+        [TX_ITEMS] = "a job's waiting files", [TX_PATHS] = "a job's paths",
+        [TX_DECIDE] = "a file's decision", [TX_DECIDE_ALL] = "decisions for all files",
+        [TX_PAUSE] = "pause", [TX_RESUME] = "resume", [TX_CANCEL] = "cancel",
+        [TX_FORGET] = "forget a job", [TX_WATCH] = "watch", [TX_GOODBYE] = "goodbye",
+        [TX_FILES] = "a job's files", [TX_FILE_ACT] = "a file's action", [TX_UNDO] = "undo",
+        [TX_CANCEL_REMOVE] = "cancel and remove", [TX_SUMS] = "a job's checksums",
+        [TX_LEFT] = "what an undo left", [TX_ALLOW] = "allow a job", [TX_DENY] = "deny a job",
+    };
+    return type < sizeof names / sizeof names[0] && names[type] != NULL ? names[type]
+                                                                        : "a request";
+}
+
 static void reply(struct ts_service *s, struct ts_client *c, uint32_t request, int status,
                   uint32_t count, uint64_t job, uint32_t next, enum tx_rule rule,
                   const char *text, int attach)
 {
+    /* An agent's request refused by an agent rule: its action record
+     * says so too (K1433; the kernel takes one record per message). */
+    if (status < 0 && s->asking.agent != 0 && (rule == TX_RULE_AGENT || rule == TX_RULE_GRANTS) &&
+        s->os->agent_refused != NULL) {
+        char what[64];
+        snprintf(what, sizeof what, "transfers: %s", request_name(s->asking_type));
+        s->os->agent_refused(s->os->ctx, s->asking.agent, s->asking.pid, status, what,
+                             rule == TX_RULE_AGENT ? "only the person may do that"
+                                                   : "outside the agent's folder grants");
+    }
     struct tx_reply r = {
         .header = { .type = TX_EV_REPLY, .version = TX_VERSION, .request = request },
         .status = status, .count = count, .job = job, .next = next, .rule = rule,
@@ -2755,8 +2782,24 @@ static bool agent_place(struct ts_service *s, uint32_t agent)
     return false;
 }
 
+static void message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
+                    int attach);
+
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
                 int attach)
+{
+    s->asking = *who;
+    uint16_t type = 0;
+    if (size >= sizeof type)
+        memcpy(&type, msg, sizeof type);    /* type is the first field of every header */
+    s->asking_type = type;
+    message(s, msg, size, who, attach);
+    memset(&s->asking, 0, sizeof s->asking);
+    s->asking_type = 0;
+}
+
+static void message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
+                    int attach)
 {
     s->round++;                         /* grants read afresh (agent_sees) */
     struct tx_header h;

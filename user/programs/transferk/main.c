@@ -496,6 +496,15 @@ static bool os_agents_may_ask(void *ctx)
     return p.agent_requests != SYSTEM_AGENTS_NEVER;
 }
 
+/* K1433: an agent rule refused an agent's request: into its action record
+ * (the kernel checks it was this agent's message, one record each). */
+static void os_agent_refused(void *ctx, uint32_t agent, int64_t pid, int status,
+                             const char *what, const char *rule)
+{
+    (void)ctx;
+    agent_service_refused(agent, pid, status, what, rule);
+}
+
 static const struct ts_os the_os = {
     .send = os_send, .close = os_close, .share = os_share, .read_shared = os_read_shared,
     .journals = os_journals, .journal_read = os_journal_read,
@@ -504,7 +513,7 @@ static const struct ts_os the_os = {
     .thread_start = os_thread_start, .thread_join = os_thread_join,
     .lock = os_lock, .unlock = os_unlock, .now_ms = os_now,
     .agent_folders = os_agent_folders, .beneath = os_beneath,
-    .agents_may_ask = os_agents_may_ask,
+    .agents_may_ask = os_agents_may_ask, .agent_refused = os_agent_refused,
 };
 
 /* -------------------------------------------------------------- set up -- */

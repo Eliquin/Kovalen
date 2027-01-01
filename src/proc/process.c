@@ -413,6 +413,7 @@ static struct process *process_allocate(const char *name)
     rwsem_init(&p->memory_lock, "process memory");
     p->touch_lock = (struct spinlock)SPINLOCK_INIT("process touch promises");
     mutex_init(&p->agent_map_lock, "agent map");
+    p->agent_senders_lock = (struct spinlock)SPINLOCK_INIT("process agent senders");
     p->account_slot = -1;               /* K861: counted at the spawn */
     p->agent_slot = -1;
     list_init(&p->regions);
@@ -820,7 +821,8 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
                       struct process *parent, const char *cwd, unsigned flags_in,
                       const struct cred *cred_in, const struct spawn_std *std,
                       const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
-                      struct terminal *shell_of, struct process **out)
+                      struct terminal *shell_of, const struct spawn_signals *signals,
+                      struct process **out)
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     /*
@@ -1042,6 +1044,10 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
         return -ENOMEM;
     }
     signal_thread_init(t, NULL);        /* a new program: nothing blocked */
+    /* K1242: posix_spawn's mask and ignored signals, before the process
+     * is known to anyone (nothing can be sent to it yet). */
+    if (signals != NULL)
+        signal_spawn_apply(p, t, signals->blocked, signals->ignored);
     int account_slot = -1, agent_slot = -1;     /* K861 */
 
     uint64_t flags = spin_lock_irqsave(&process_lock);
@@ -1152,7 +1158,17 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
                         struct process **out)
 {
     return spawn_core(program, argv, argc, parent, cwd, flags_in, cred_in, std, env, group,
-                      agent_in, NULL, out);
+                      agent_in, NULL, NULL, out);
+}
+
+int process_spawn_signals(const char *program, const char *const *argv, size_t argc,
+                          struct process *parent, const char *cwd, unsigned flags_in,
+                          const struct cred *cred_in, const struct spawn_std *std,
+                          const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
+                          const struct spawn_signals *signals, struct process **out)
+{
+    return spawn_core(program, argv, argc, parent, cwd, flags_in, cred_in, std, env, group,
+                      agent_in, NULL, signals, out);
 }
 
 int process_spawn_terminal_shell(const char *program, struct process *parent,
@@ -1170,7 +1186,7 @@ int process_spawn_terminal_shell(const char *program, struct process *parent,
      * window's program waiting for any child, the shell ending at once)
      * could let the process go. */
     return spawn_core(program, argv, 1, parent, cwd, SPAWN_HOLD, cred, &none, NULL, NULL,
-                      AGENT_INHERIT, terminal, out);
+                      AGENT_INHERIT, terminal, NULL, out);
 }
 
 /* ------------------------------------------------------------- waiting -- */
@@ -3071,6 +3087,45 @@ bool process_unstoppable(const struct process *p)
 bool process_is_service(const struct process *p)
 {
     return p != NULL && p->service;
+}
+
+bool process_may_record_service_refusals(const struct process *p)
+{
+    if (p == NULL || p->cred.agent != 0)
+        return false;
+    if (p == init_process)
+        return true;
+    if (!p->system_program)
+        return false;
+    /* p->path is set once, before the process runs: no lock needed. */
+    return p->service || strcmp(p->path, "/bin/transferk") == 0;
+}
+
+void process_agent_message_taken(struct process *p, uint32_t agent, int64_t pid)
+{
+    if (agent == 0)
+        return;
+    uint64_t flags = spin_lock_irqsave(&p->agent_senders_lock);
+    uint32_t i = p->agent_senders_next++ % PROCESS_AGENT_SENDERS;
+    p->agent_senders[i].agent = agent;
+    p->agent_senders[i].pid = pid;
+    spin_unlock_irqrestore(&p->agent_senders_lock, flags);
+}
+
+bool process_agent_message_use(struct process *p, uint32_t agent, int64_t pid)
+{
+    if (agent == 0)
+        return false;
+    bool found = false;
+    uint64_t flags = spin_lock_irqsave(&p->agent_senders_lock);
+    for (uint32_t i = 0; i < PROCESS_AGENT_SENDERS && !found; i++) {
+        if (p->agent_senders[i].agent == agent && p->agent_senders[i].pid == pid) {
+            p->agent_senders[i].agent = 0;      /* one record per message */
+            found = true;
+        }
+    }
+    spin_unlock_irqrestore(&p->agent_senders_lock, flags);
+    return found;
 }
 
 void process_init_test_hook(void (*hook)(int exit_code))

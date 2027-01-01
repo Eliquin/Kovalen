@@ -2758,6 +2758,27 @@ static bool f_agents_may_ask(void *ctx)
     return agents_ask;
 }
 
+/* K1433: what the service put into agents' action records. */
+static struct {
+    unsigned count;
+    uint32_t agent;
+    int64_t  pid;
+    int      status;
+    char     what[96], rule[96];
+} refused_rec;
+
+static void f_agent_refused(void *ctx, uint32_t agent, int64_t pid, int status,
+                            const char *what, const char *rule)
+{
+    (void)ctx;
+    refused_rec.count++;
+    refused_rec.agent = agent;
+    refused_rec.pid = pid;
+    refused_rec.status = status;
+    snprintf(refused_rec.what, sizeof refused_rec.what, "%s", what);
+    snprintf(refused_rec.rule, sizeof refused_rec.rule, "%s", rule);
+}
+
 static void grants_are(const char *read, const char *write)
 {
     agent_table_n = 0;
@@ -2778,6 +2799,8 @@ static void test_agent_jobs(void)
     os.agent_folders = f_agent_folders;
     os.beneath = f_beneath;
     os.agents_may_ask = f_agents_may_ask;
+    os.agent_refused = f_agent_refused;
+    memset(&refused_rec, 0, sizeof refused_rec);
     agent_alive = true;
     agents_ask = true;
     grants_are("/a/src", NULL);
@@ -2793,6 +2816,11 @@ static void test_agent_jobs(void)
     /* Outside its grants: the destination isn't written by any. */
     CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -EACCES &&
           last.rule == TX_RULE_GRANTS && strstr(last.text, "write grants") != NULL);
+    /* ...and into the agent's action record (K1433): its agent and pid. */
+    CHECK(refused_rec.count == 1 && refused_rec.agent == 9 && refused_rec.pid == PID + 1 &&
+          refused_rec.status == -EACCES &&
+          strcmp(refused_rec.what, "transfers: a new job") == 0 &&
+          strstr(refused_rec.rule, "folder grants") != NULL);
     /* A move takes its source away: a read grant is not enough. */
     grants_are("/a/src", "/a/dst");
     CHECK(job_new(&a, TJ_MOVE, TJ_ASK, "/a/dst", "/a/src/one.txt", &job) == -EACCES &&
@@ -2848,7 +2876,14 @@ static void test_agent_jobs(void)
           strstr(r.text, "waits for your yes") != NULL);
     CHECK(!exists("/a/dst/src") && jfile(job, false) == NULL);   /* memory only */
     /* Only the person answers; nothing else moves it. */
+    unsigned before = refused_rec.count;
     CHECK(control(&a, TX_ALLOW, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(refused_rec.count == before + 1 && strcmp(refused_rec.what, "transfers: allow a job") == 0 &&
+          strstr(refused_rec.rule, "only the person") != NULL);
+    /* The person's own refusals are no agent's record. */
+    before = refused_rec.count;
+    CHECK(control(&p, TX_RESUME, job) == -EINVAL);
+    CHECK(refused_rec.count == before);
     /* (Agent 5 isn't running: it sees none of another's jobs, K1452.) */
     CHECK(control(&other, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_GRANTS);
     CHECK(control(&p, TX_RESUME, job) == -EINVAL && last.rule == TX_RULE_NOT_NOW);

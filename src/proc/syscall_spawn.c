@@ -21,23 +21,25 @@ int64_t spawn_from_user(uint64_t program, uint64_t argv, uint64_t argc,
                         const struct spawn_std *std)
 {
     return spawn_from_user_with(program, argv, argc, std, NULL, NULL, 0, NULL, NULL, NULL,
-                                NULL);
+                                NULL, NULL);
 }
 
 static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
                           const struct spawn_std *std, const char *cwd_in,
                           const struct cred *cred, unsigned flags,
                           const struct spawn_env *env, struct rgroup *group, uint32_t agent,
-                          const struct spawn_log *log, struct process **held);
+                          const struct spawn_log *log, const struct spawn_signals *signals,
+                          struct process **held);
 
 int64_t spawn_from_user_with(uint64_t program, uint64_t argv, uint64_t argc,
                              const struct spawn_std *std, const char *cwd_in,
                              const struct cred *cred, unsigned flags,
                              const struct spawn_env *env, struct rgroup *group,
-                             const struct spawn_log *log, struct process **held)
+                             const struct spawn_log *log, const struct spawn_signals *signals,
+                             struct process **held)
 {
     return spawn_core(program, argv, argc, std, cwd_in, cred, flags, env, group, AGENT_INHERIT,
-                      log, held);
+                      log, signals, held);
 }
 
 int64_t spawn_from_user_agent(uint64_t program, uint64_t argv, uint64_t argc, const char *cwd,
@@ -45,14 +47,15 @@ int64_t spawn_from_user_agent(uint64_t program, uint64_t argv, uint64_t argc, co
                               struct process **held)
 {
     return spawn_core(program, argv, argc, NULL, cwd, cred, flags, NULL, NULL, agent, NULL,
-                      held);
+                      NULL, held);
 }
 
 static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
                           const struct spawn_std *std, const char *cwd_in,
                           const struct cred *cred, unsigned flags,
                           const struct spawn_env *env, struct rgroup *group, uint32_t agent,
-                          const struct spawn_log *log, struct process **held)
+                          const struct spawn_log *log, const struct spawn_signals *signals,
+                          struct process **held)
 {
     if (argc > SPAWN_MAX_ARGS)
         return -E2BIG;
@@ -99,8 +102,8 @@ static int64_t spawn_core(uint64_t program, uint64_t argv, uint64_t argc,
             strlcpy(cwd, cwd_in, sizeof cwd);
         else
             process_get_cwd(me, cwd);
-        result = process_spawn_agent(name, pointers, argc, me, cwd, flags, cred, std, env,
-                                     group, agent, &child);
+        result = process_spawn_signals(name, pointers, argc, me, cwd, flags, cred, std, env,
+                                       group, agent, signals, &child);
         if (result == 0 && log != NULL) {
             /* The path it was started from and the kernel's copies of
              * its arguments: what runs, whatever the caller's memory

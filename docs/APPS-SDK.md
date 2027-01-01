@@ -69,8 +69,9 @@ them: `tools/app_interface.py freeze-additions` writes the next
 `v1.N.lock`, checked from then on like `v1.lock`, so what ships is
 always frozen. Changing or removing one fails
 the build and names the entry, because it would break the apps built for
-that version. One count may grow: `SYS_COUNT`, when system calls are
-added (an app never passes it). And one limit may be raised:
+that version. Counts may grow: `SYS_COUNT`, when system calls are
+added (an app never passes it), `PROCESS_SPAWN_ALL_FLAGS` with a new
+spawn flag, and `AGENT_LAST` with a new agent operation (K1433). And one limit may be raised:
 `WM_WINDOWS_PER_PROGRAM` (8 in version 1, 32 now: the owner's decision,
 25 December 2026). A program built for
 the lower number stays inside it - the window library it linked keeps a

@@ -219,8 +219,18 @@ hidden long __kv_getppid(void);
 /* src/thread/kovalen_robust.c (K234) */
 hidden long __kv_get_robust_list(long tid, void **head, size_t *length);
 hidden long __kv_execve(const char *path, char *const *argv, char *const *envp);
+/* K1242: the signals a new program starts with (PROCESS_SPAWN_SIGNALS). */
+struct kv_spawn_signals {
+	unsigned long long blocked;     /* its first thread's mask      */
+	unsigned long long ignored;     /* at SIGNAL_IGNORE             */
+};
+/* What a program exec'ed or spawned from this one inherits now: this
+ * thread's mask and the ignored signals (not SIGKILL; not musl's own
+ * 32-34, which the child's library sets up itself). */
+hidden void __kv_spawn_signals_now(struct kv_spawn_signals *out);
 hidden long __kv_spawn(const char *path, char *const *argv, char *const *envp,
-                       const int *std_fds, const char *cwd, int new_group);
+                       const int *std_fds, const char *cwd, int new_group,
+                       const struct kv_spawn_signals *signals);
 hidden long __kv_sched(long n, long a, long b, long c);
 hidden long __kv_getrusage(long who, void *out);
 hidden long __kv_times(void *out);
