@@ -84,6 +84,7 @@ static const struct {
     { "memory_test_agent_map_hook",          memory_test_agent_map_hook_disarm },
     { "process_test_std_hook",               process_test_std_hook_disarm },
     { "process_init_test_hook",              process_init_test_hook_disarm },
+    { "process_orphans_test_hook",           process_orphans_test_hook_disarm },
     { "display_test_present_fault_hook",     display_test_present_fault_hook_disarm },
     { "session_secure_test_stop_hook",       session_secure_test_stop_hook_disarm },
     { "session_test_delete_hook",            session_test_delete_hook_disarm },

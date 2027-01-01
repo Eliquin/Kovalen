@@ -1505,6 +1505,11 @@ void process_orphans_test_hook(void (*hook)(struct process *p))
     __atomic_store_n(&orphans_test_hook, hook, __ATOMIC_RELEASE);
 }
 
+bool process_orphans_test_hook_disarm(void)
+{
+    return __atomic_exchange_n(&orphans_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 void process_exit(int exit_code)
 {
     struct process *p = process_current();

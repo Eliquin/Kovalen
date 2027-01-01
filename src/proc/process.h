@@ -1055,15 +1055,17 @@ size_t process_group_signal(int64_t group, int signal, int64_t sender_pid);
 struct rgroup;
 size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64_t sender_pid);
 
+/* Tests (K1560): `hook` (NULL: none) is called by every ending process
+ * right after it handed its children on - to process 1, or let go of
+ * them - with no lock held, in the ending process's last thread. */
+void process_orphans_test_hook(void (*hook)(struct process *p));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool process_orphans_test_hook_disarm(void);
 /*
  * For the kernel tests only: with a hook set, the end of process 1 calls
  * hook(exit_code) instead of panicking, and process 1 is forgotten (the
  * next SPAWN_INIT may start another). NULL restores the panic.
  */
-/* Tests (K1560): `hook` (NULL: none) is called by every ending process
- * right after it handed its children on - to process 1, or let go of
- * them - with no lock held, in the ending process's last thread. */
-void process_orphans_test_hook(void (*hook)(struct process *p));
 void process_init_test_hook(void (*hook)(int exit_code));
 /* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
 bool process_init_test_hook_disarm(void);
