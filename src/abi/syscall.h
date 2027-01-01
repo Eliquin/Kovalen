@@ -68,7 +68,8 @@ enum syscall_number {
     SYS_FILE_FSTAT    = 26, /* (int handle, struct file_info *out)         -> 0 */
     SYS_DIR_READ      = 27, /* (int handle, struct file_entry *out)        -> 1, or 0 at the end */
     SYS_FILE_STAT     = 28, /* (const char *path, struct file_info *out)   -> 0 */
-    SYS_DIR_CREATE    = 29, /* (const char *path)                          -> 0 */
+    SYS_DIR_CREATE    = 29, /* (const char *path, flags: 0 or FILE_PRIVATE,
+                               made 0700 from the first moment; K1459) -> 0 */
     SYS_FILE_DELETE   = 30, /* (const char *path)                          -> 0 (files) */
     SYS_DIR_DELETE    = 31, /* (const char *path)                          -> 0 (empty directories) */
     SYS_RENAME        = 32, /* (const char *from, const char *to)          -> 0 (same filesystem) */

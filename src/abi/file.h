@@ -63,7 +63,8 @@
  * its place's rights. musl's open(O_CREAT) passes it, then sets the mode
  * asked for: a file starts private and only ever widens. An app interface
  * addition: FILE_OPEN_FLAGS (frozen) doesn't hold it, FILE_OPEN_FLAGS_ALL
- * does. */
+ * does. SYS_DIR_CREATE and FILE_BENEATH_MKDIR take it too (K1459, v1.8):
+ * the folder is 0700 before anyone can open it. */
 #define FILE_PRIVATE    (1u << 12)
 #define FILE_OPEN_FLAGS_ALL (FILE_OPEN_FLAGS | FILE_PRIVATE)
 
@@ -192,13 +193,20 @@ struct file_replace_expect {
  *            not with FILE_CREATE, FILE_TRUNCATE or FILE_EXCLUSIVE (-EINVAL)
  *                                                          -> a handle
  *   STAT     a = struct file_info *, b = 1 follow / 0 not  -> 0
- *   MKDIR    a = b = 0                                     -> 0
+ *   MKDIR    a = 0 or FILE_PRIVATE (the folder 0700 from the first
+ *            moment, as SYS_DIR_CREATE's flags; K1459, an app interface
+ *            addition for v1.8), b = 0                    -> 0
  *   UNLINK   a = 0, b = 0 or struct file_replace_expect * (a file or a
  *            link; the base: -EBUSY); with b, `path` must still be the
  *            file *b describes (size, modified to the nanosecond), judged
  *            under the volume's lock with the removal: else -ESTALE (also
  *            when gone), -ELOOP for a link, nothing changes (K820: an undo
- *            removes only the file it checked)                -> 0
+ *            removes only the file it checked). Or a = FILE_UNLINK_LINK
+ *            with b: `path` must still be a symbolic link whose target is
+ *            b's size bytes long (the times not compared), judged so -
+ *            else -ESTALE; what replacing a link at a copy's destination
+ *            removes, so a file swapped in after the look is never
+ *            removed (K1453, an app interface addition for v1.8)  -> 0
  *   RMDIR    a = b = 0 (an empty folder)                   -> 0
  *   RENAME   a = const char *to (below base too), b = 0 or struct
  *            file_replace_expect *: `path` must be that file, as UNLINK's
@@ -241,6 +249,8 @@ struct file_replace_expect {
 #define FILE_BENEATH_STAT     2u
 #define FILE_BENEATH_MKDIR    3u
 #define FILE_BENEATH_UNLINK   4u
+/* FILE_BENEATH_UNLINK's a: only a link, as b describes it (K1453, v1.8). */
+#define FILE_UNLINK_LINK      1u
 #define FILE_BENEATH_RMDIR    5u
 #define FILE_BENEATH_RENAME   6u
 #define FILE_BENEATH_REPLACE  7u

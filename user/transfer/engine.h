@@ -117,6 +117,10 @@ struct te_fs {
     int  (*set_mtime)(void *ctx, int handle, int64_t seconds, uint32_t ns);
     int  (*close)(void *ctx, int handle);
     int  (*mkdir)(void *ctx, int base, const char *rel);
+    /* The same, the folder 0700 from the create on (K1459: SYS_FILE_
+     * BENEATH's MKDIR with FILE_PRIVATE); a volume that keeps no modes
+     * makes it as mkdir does. What a job's copied folders are made with. */
+    int  (*mkdir_private)(void *ctx, int base, const char *rel);
     /* Never replaces: -EEXIST. */
     int  (*rename)(void *ctx, int base, const char *from, const char *to);
     /* Replaces `to` only if it is a file with expect's size and time
@@ -129,7 +133,10 @@ struct te_fs {
      * (the kernel's FILE_BENEATH_UNLINK/RENAME with an expectation):
      * -ESTALE when it changed or is gone, -ELOOP for a link. What an undo
      * and a move's source deletion use, so a file changed after it was
-     * checked is never acted on. */
+     * checked is never acted on. With expect->kind TJ_LINK, unlink_known
+     * removes `rel` only while it is still a link whose target has
+     * expect's size (the kernel's FILE_UNLINK_LINK; -ESTALE else): how a
+     * link at the destination is replaced (K1453). */
     int  (*unlink_known)(void *ctx, int base, const char *rel, const struct te_stat *expect);
     int  (*rename_known)(void *ctx, int base, const char *from, const char *to,
                          const struct te_stat *expect);

@@ -88,7 +88,8 @@ which is atomic. The file's times and permissions are copied (where
 the destination can keep them: FAT has no permissions, and NTFS stays
 read-only). The `.kpart` is private (0600, FILE_PRIVATE) from the step
 that creates it and gets the source's mode only after its data is
-written and synced; a folder the job makes is private (0700) while it
+written and synced; a folder the job makes is private (0700, from the
+call that creates it: FILE_BENEATH_MKDIR with FILE_PRIVATE, K1459) while it
 fills and gets its source folder's mode after its contents: a copy is
 never readable by more accounts than the original, at any moment
 (audit 16). Links are copied as links, never followed.
@@ -339,7 +340,7 @@ go to the owner first (section 11).
 | I2 | FAT keeps times in 2 s steps (1980-2107), so a copy's time never matches an odd-second source | Times are compared at the destination's precision (2 s on FAT, as robocopy /FFT does). A time that can't be set is a warning, not a failure. Ownership comes from C2, not from times |
 | I3 | A pulled stick would set thousands of files aside one by one, or retry each for 21 s | After any error, the job's source and destination roots are probed (stat, `fs_info`, and the volume's identity kept in the job record). A root gone, read-only, or another volume pauses the whole job. A breaker pauses it after 8 destination failures in a row. A job never resumes onto a different volume |
 | I4 | Writes a stick took just before a drop can be lost (K711) | After a drop on the destination, the files done in the minute before it are compared by checksum (their sources still exist) |
-| I5 | Replace follows a link at the destination, and lstat-then-replace races | A link at the destination is never replaced through: it is removed, then the new file is renamed into place. Each decision keeps the size and time it was made on, and they are checked again just before the replace. Kernel requests K2 (a no-follow replace) and K3 (a confined lookup for user space, like the kernel's `vfs_open_beneath`) |
+| I5 | Replace follows a link at the destination, and lstat-then-replace races | A link at the destination is never replaced through: it is removed - only while it is still that link, judged with the removal (FILE_UNLINK_LINK, K1453) - then the new file is renamed into place, never replacing. Each decision keeps the size and time it was made on, and they are checked again just before the replace. Kernel requests K2 (a no-follow replace) and K3 (a confined lookup for user space, like the kernel's `vfs_open_beneath`) |
 | I6 | "Replace all similar" would also replace newer files | A choice for many files is applied as a rule, judged file by file with a fresh lstat ("replace the older ones" replaces only older ones) |
 | I7 | A file that changes while it is copied would be moved anyway | Size and time before and after each file. If they changed, the file is tried again; a move never deletes such a source |
 | I8 | TR4 would put Files' moves on transferk before verify exists (TR5) | Verify moves into TR1/TR2. Until it is there, cross-volume moves keep today's behaviour |
@@ -1574,7 +1575,7 @@ all seven mediums were true (M7 needs the owner: K1452). Fixed with tests
   every copy fileops makes (Files, the desktop, `cp -r`, `mv` of a folder,
   the Trash across volumes), is created private (FILE_PRIVATE, 0600) and
   gets the source's permission bits only after its data is in; folders
-  are 0700 while they fill and get the source folder's mode after their
+  are 0700 from their create on (FILE_PRIVATE, K1459) while they fill and get the source folder's mode after their
   contents. `cp` and `mv` of one file give a new file the source's bits
   (an existing one keeps its own). Before, every copy was 0644 and every
   folder the default: a 0600 file moved to another disk became readable

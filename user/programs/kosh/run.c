@@ -59,12 +59,34 @@
 /* start_program's answer for a name that means two things (reported). */
 #define KOSH_AMBIGUOUS  (-((int64_t)1 << 40))
 
+/*
+ * The installed apps, kept (audit 16, L4; K1446). The list is up to
+ * APPS_MAX records (about 57 KB) copied out of the kernel; every bare
+ * command and every Tab at the start of a command used to ask for it
+ * again. The kernel gives no change counter for it (SECURITY_APP_LIST
+ * has no generation, and security_app.h is a locked interface), so the
+ * answer - a failed one too - is kept for KOSH_APPS_KEEP_MS: an app
+ * installed or removed meanwhile is seen at most that late. Nothing
+ * depends on the copy being fresh for safety: the kernel looks up a bare
+ * name in /bin and its own list at every start and checks the app's
+ * files (apps.c), so a stale copy only changes kosh's notes (an app
+ * hidden by /bin, a changed app) and Tab's offers, for at most 2 s.
+ */
+#define KOSH_APPS_KEEP_MS  2000u
+
 static struct security_app app_list[APPS_MAX];
+static size_t app_count;
+static uint64_t app_list_at;            /* uptime_ms of the fetch; 0 never */
 
 const struct security_app *installed_apps(size_t *count)
 {
-    long n = security_apps(app_list, APPS_MAX);
-    *count = n > 0 ? (size_t)(n < APPS_MAX ? n : APPS_MAX) : 0;
+    uint64_t now = uptime_ms();
+    if (app_list_at == 0 || now - app_list_at >= KOSH_APPS_KEEP_MS) {
+        long n = security_apps(app_list, APPS_MAX);
+        app_count = n > 0 ? (size_t)(n < APPS_MAX ? n : APPS_MAX) : 0;
+        app_list_at = now != 0 ? now : 1;
+    }
+    *count = app_count;
     return app_list;
 }
 

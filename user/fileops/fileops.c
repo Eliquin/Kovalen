@@ -361,8 +361,9 @@ static int copy_link(const char *from, const char *to, struct op_report *r, bool
  * call, so a move that gives up removes only what it made, never a
  * thing someone else put at that name.
  *
- * A folder is made private (0700) before anything goes into it, and gets
- * the source folder's mode after its contents (audit 16, r3 M2 and L3):
+ * A folder is made private (0700, in the call that creates it) before
+ * anything goes into it, and gets the source folder's mode after its
+ * contents (audit 16, r3 M2 and L3):
  * a 0700 folder stays 0700, and a read-only (0500) folder can still be
  * filled. Its mode is set beneath its parent, never through a link.
  */
@@ -386,19 +387,16 @@ static int copy_level(const char *from, const char *to, struct op_report *r,
     if (info.type != FILE_TYPE_DIR)
         return copy_file(from, to, r, ctx, flags, made);
 
-    err = dir_create(to);
+    /* Private while it fills: 0700 from the create on, in the same call
+     * (K1459; a chmod after it left a moment at the default mode, in
+     * which a program could open the folder and later list its names). */
+    err = dir_create_private(to);
     if (err < 0) {
         report_failure(r, "create the folder", to, err);
         return err;
     }
     if (made != NULL)
         *made = true;
-    /* Private while it fills (empty until now: nothing to see yet). */
-    err = settle_mode(to, -1, 0700u);
-    if (err < 0) {
-        report_failure(r, "set the permissions of", to, err);
-        return err;
-    }
     r->folders++;
     struct listing l;
     err = listing_load(&l, from);

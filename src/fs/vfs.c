@@ -1980,14 +1980,42 @@ int vfs_lstat(const char *path, struct file_info *out)
     return NAME_OP(path, NOFOLLOW, false, stat_locked(fs, relative, &cred, out));
 }
 
+/* Lock held, a folder just made at `relative`: the driver's mkdir, then
+ * for FILE_PRIVATE (K1459) mode 0700 before the lock is let go - nobody
+ * can open or list it before then, so it is never wider than asked for
+ * an instant (a chmod afterwards left it at the default, 0755, between
+ * the two calls: a program that opened it then could list the names put
+ * in it later). If the mode can't be set it goes again. A volume that
+ * keeps no modes (FAT, exFAT: -ENOSYS, or no chmod) makes it as always. */
+static int mkdir_locked(struct filesystem *fs, const char *relative, unsigned flags)
+{
+    int err = fs->ops->mkdir(fs, relative);
+    if (err < 0 || !(flags & FILE_PRIVATE) || fs->ops->chmod == NULL)
+        return err;
+    int m = fs->ops->chmod(fs, relative, 0700);
+    if (m < 0 && m != -ENOSYS) {
+        if (fs->ops->rmdir != NULL)
+            fs->ops->rmdir(fs, relative);
+        return m;
+    }
+    return 0;
+}
+
 int vfs_mkdir(const char *path)
 {
+    return vfs_mkdir_flags(path, 0);
+}
+
+int vfs_mkdir_flags(const char *path, unsigned flags)
+{
+    if (flags & ~FILE_PRIVATE)
+        return -EINVAL;
     struct cred cred = cred_current();
     int err;
     return NAME_OP(path, NOFOLLOW, true,
                    *relative == '\0'                                      ? -EEXIST
                    : (err = CALLER_MAY(check_create(fs, relative, &cred))) < 0 ? err
-                   : fs->ops->mkdir(fs, relative));
+                   : mkdir_locked(fs, relative, flags));
 }
 
 /*
@@ -2511,6 +2539,26 @@ static int still_expected_locked(struct filesystem *fs, const char *path,
     if (info.type != FILE_TYPE_FILE)
         return info.type == FILE_TYPE_DIR ? -EISDIR : -EINVAL;
     return expect_matches(fs, path, &info, expect);
+}
+
+/* Lock held: K1453 - is `path` still a symbolic link (never followed)
+ * whose target is `expect->size` bytes long? Replacing a link at a copy's
+ * destination removes it, then renames the new file into its place
+ * (never replacing: a name taken meanwhile is -EEXIST); with this check
+ * under the same lock as the removal, a file someone swapped in after the
+ * caller's look is never removed. Only the size is compared: a link's own
+ * times are not what a person decides on, and removing another link put
+ * there removes only a link. 0, or -ESTALE (anything else now, or gone). */
+static int still_a_link_locked(struct filesystem *fs, const char *path,
+                               const struct file_replace_expect *expect)
+{
+    struct file_info info;
+    int err = fs->ops->stat(fs, path, &info);
+    if (err == -ENOENT)
+        return -ESTALE;
+    if (err < 0)
+        return err;
+    return info.type == FILE_TYPE_LINK && info.size == expect->size ? 0 : -ESTALE;
 }
 
 /* An expectation a program passed: reserved 0, nanoseconds in range. */
@@ -3455,7 +3503,8 @@ int vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
  * itself is never removed here (-EBUSY: it is open).
  */
 static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir,
-                               const struct file_replace_expect *expect, bool *busy_retry)
+                               const struct file_replace_expect *expect, bool link,
+                               bool *busy_retry)
 {
     struct beneath *b = kmalloc(sizeof *b);
     char *global = kmalloc(FILE_PATH_MAX);
@@ -3484,9 +3533,11 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
                 err = -EBUSY;
             if (err == 0)
                 err = CALLER_MAY(check_remove(fs, relative, &cred));
-            /* K820: only the file the caller checked, under this lock. */
+            /* K820: only the file the caller checked, under this lock;
+             * K1453: or only a link, as checked. */
             if (err == 0 && expect != NULL)
-                err = still_expected_locked(fs, relative, expect);
+                err = link ? still_a_link_locked(fs, relative, expect)
+                           : still_expected_locked(fs, relative, expect);
             if (err == 0)
                 err = dir ? fs->ops->rmdir(fs, relative) : fs->ops->unlink(fs, relative);
             mutex_unlock(&fs->lock);
@@ -3503,35 +3554,43 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
 }
 
 static int remove_beneath(struct vfs_file *base, const char *path, bool dir,
-                          const struct file_replace_expect *expect)
+                          const struct file_replace_expect *expect, bool link)
 {
-    if (!expect_valid(expect))
+    if (!expect_valid(expect) || (link && expect == NULL))
         return -EINVAL;
     bool again = false;
-    int err = remove_beneath_once(base, path, dir, expect, &again);
+    int err = remove_beneath_once(base, path, dir, expect, link, &again);
     if (err == -EBUSY && again)
-        err = remove_beneath_once(base, path, dir, expect, NULL);
+        err = remove_beneath_once(base, path, dir, expect, link, NULL);
     return err;
 }
 
 int vfs_unlink_beneath(struct vfs_file *base, const char *path)
 {
-    return remove_beneath(base, path, false, NULL);
+    return remove_beneath(base, path, false, NULL, false);
 }
 
 int vfs_unlink_beneath_known(struct vfs_file *base, const char *path,
                              const struct file_replace_expect *expect)
 {
-    return remove_beneath(base, path, false, expect);
+    return remove_beneath(base, path, false, expect, false);
+}
+
+int vfs_unlink_beneath_link(struct vfs_file *base, const char *path,
+                            const struct file_replace_expect *expect)
+{
+    return remove_beneath(base, path, false, expect, true);
 }
 
 int vfs_rmdir_beneath(struct vfs_file *base, const char *path)
 {
-    return remove_beneath(base, path, true, NULL);
+    return remove_beneath(base, path, true, NULL, false);
 }
 
-int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
+int vfs_mkdir_beneath(struct vfs_file *base, const char *path, unsigned flags)
 {
+    if (flags & ~FILE_PRIVATE)
+        return -EINVAL;
     struct beneath *b = kmalloc(sizeof *b);
     char *global = kmalloc(FILE_PATH_MAX);
     int err = b == NULL || global == NULL ? -ENOMEM : beneath_walk(base, path, false, global, b);
@@ -3553,7 +3612,7 @@ int vfs_mkdir_beneath(struct vfs_file *base, const char *path)
             if (err == 0)
                 err = CALLER_MAY(check_create(fs, relative, &cred));
             if (err == 0)
-                err = fs->ops->mkdir(fs, relative);
+                err = mkdir_locked(fs, relative, flags);
             mutex_unlock(&fs->lock);
         }
         release(fs);

@@ -481,7 +481,9 @@ drop start it just as they start a system program, and so do the
 shells (K655): typed in the Terminal (`wordcraft-cli --version`, no
 `run` needed) or in kosh, with exactly `run`'s checks - the spawn's, so
 the hash rule, the file's permissions and the network line decide - and
-Tab completes the installed apps' names. An app's name must not be a
+Tab completes the installed apps' names (kosh keeps the list it
+fetched for 2 s, K1446: an app installed less than 2 s ago may not
+complete yet; it starts all the same, the kernel finds it). An app's name must not be a
 program in `/bin` nor one kosh keeps for itself (its built-ins `cd`,
 `exit`, `help`, `jobs`, `unset` and its words `install`, `uninstall`,
 `apps`, `search`, `hw`, `boot`: `src/security/shell_names.h`); the
