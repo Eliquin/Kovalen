@@ -202,7 +202,10 @@ static void test_malloc_release(void)
         memset(again, 1, PIECE);
         free(again);
     }
-    /* From a signal handler's side: only a flag; the next call releases. */
+    /* From a signal handler's side: only a flag; the next call releases.
+     * (The count since the last release starts again here, so freeing
+     * `more` stays below the automatic release's 256 KiB.) */
+    malloc_release();
     char *more = malloc(PIECE);
     CHECK(more != NULL);
     if (more != NULL)
@@ -217,6 +220,52 @@ static void test_malloc_release(void)
     CHECK(process_details(getpid(), &d) == 0);
     CHECK(d.private_bytes + PIECE - 2 * 4096 <= before);
     free(pieces[PIECES - 1]);
+    malloc_check();
+}
+
+/* K1231: the automatic release. Freeing 256 KiB or more into a free
+ * block that big, between live blocks, gives its pages back without
+ * malloc_release; a malloc+free loop doesn't (the hysteresis), and a
+ * block smaller than 256 KiB isn't given back by itself. */
+static void test_auto_release(void)
+{
+    enum { PIECE = 200 * 1024, PIECES = 4 };
+    struct process_details d;
+    malloc_release();                               /* the count starts at 0 */
+    char *pieces[PIECES];
+    for (int i = 0; i < PIECES; i++) {
+        pieces[i] = malloc(PIECE);
+        CHECK(pieces[i] != NULL);
+        if (pieces[i] != NULL)
+            memset(pieces[i], 0x55, PIECE);
+    }
+    /* One piece freed: 200 KiB, below both marks - it stays resident. */
+    CHECK(process_details(getpid(), &d) == 0);
+    uint64_t before = d.private_bytes;
+    free(pieces[1]);
+    CHECK(process_details(getpid(), &d) == 0);
+    CHECK(d.private_bytes + 8192 >= before);
+    /* A second beside it: a free block of 400 KiB, 400 KiB freed - its
+     * pages go back by themselves. */
+    free(pieces[2]);
+    CHECK(process_details(getpid(), &d) == 0);
+    CHECK(d.private_bytes + PIECE <= before);
+    CHECK(malloc_release() < (size_t)PIECE);        /* nothing big left to give */
+    /* A loop of small blocks gives nothing back at each call: the pages
+     * of a block cut and freed 100 times stay (no fault, no advice). */
+    CHECK(process_details(getpid(), &d) == 0);
+    before = d.private_bytes;
+    for (int i = 0; i < 100; i++) {
+        char *p = malloc(1024);
+        CHECK(p != NULL);
+        if (p != NULL)
+            p[0] = 1;
+        free(p);
+    }
+    CHECK(process_details(getpid(), &d) == 0);
+    CHECK(d.private_bytes + 4096 >= before);
+    free(pieces[0]);
+    free(pieces[3]);
     malloc_check();
 }
 
@@ -315,6 +364,7 @@ int main(int argc, char **argv)
     test_secrets();
     test_malloc_basics();
     test_malloc_release();
+    test_auto_release();
     test_malloc_stress();
     printf("malloctest: %s (%d failures)\n", failures ? "FAILED" : "passed", failures);
     return failures;
