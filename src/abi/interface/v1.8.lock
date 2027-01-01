@@ -1,0 +1,85 @@
+# Kovalen app interface v1, additions frozen as v1.8 (tools/app_interface.py freeze-additions; docs/APPS-SDK.md section 1).
+# Never edit: checked exactly like v1.lock.
+agent.h:AGENT_RECORD_SERVICE 16
+agent.h:AGENT_REFUSAL_RULE_MAX 60
+agent.h:AGENT_REFUSAL_VERSION 1
+agent.h:AGENT_REFUSAL_WHAT_MAX 84
+agent.h:AGENT_RULE_SERVICE 15
+agent.h:AGENT_SERVICE_REFUSED 80
+agent.h:alignof(struct agent_service_refusal) 8
+agent.h:offsetof(struct agent_service_refusal, agent) 4
+agent.h:offsetof(struct agent_service_refusal, pid) 8
+agent.h:offsetof(struct agent_service_refusal, reserved) 20
+agent.h:offsetof(struct agent_service_refusal, result) 16
+agent.h:offsetof(struct agent_service_refusal, rule) 108
+agent.h:offsetof(struct agent_service_refusal, version) 0
+agent.h:offsetof(struct agent_service_refusal, what) 24
+agent.h:sizeof(struct agent_service_refusal) 168
+agent.h:type(struct agent_service_refusal, agent) 4228560087959233995
+agent.h:type(struct agent_service_refusal, pid) 5613958682276620083
+agent.h:type(struct agent_service_refusal, reserved) 4228560087959233995
+agent.h:type(struct agent_service_refusal, result) 3143511548502526014
+agent.h:type(struct agent_service_refusal, rule) 7010297796106305099
+agent.h:type(struct agent_service_refusal, version) 4228560087959233995
+agent.h:type(struct agent_service_refusal, what) 1558683850603721625
+file.h:FILE_UNLINK_LINK 1
+process.h:PROCESS_RGROUP_END_ON_LIMIT 1
+process.h:PROCESS_RGROUP_MORE_LIMITS 15
+process.h:PROCESS_RGROUP_PASSED 16
+process.h:PROCESS_RGROUP_PASSED_HANDLES 4
+process.h:PROCESS_RGROUP_PASSED_MEMORY 1
+process.h:PROCESS_RGROUP_PASSED_PROCESSES 2
+process.h:PROCESS_SPAWN_SIGNALS 1024
+process.h:alignof(struct process_rgroup_more_limits) 4
+process.h:alignof(struct process_spawn_sig) 8
+process.h:offsetof(struct process_rgroup_more_limits, flags) 8
+process.h:offsetof(struct process_rgroup_more_limits, handles_max) 4
+process.h:offsetof(struct process_rgroup_more_limits, processes_max) 0
+process.h:offsetof(struct process_rgroup_more_limits, reserved) 12
+process.h:offsetof(struct process_spawn_sig, blocked) 72
+process.h:offsetof(struct process_spawn_sig, env) 0
+process.h:offsetof(struct process_spawn_sig, ignored) 80
+process.h:sizeof(struct process_rgroup_more_limits) 16
+process.h:sizeof(struct process_spawn_sig) 88
+process.h:type(struct process_rgroup_more_limits, flags) 4228560087959233995
+process.h:type(struct process_rgroup_more_limits, handles_max) 4228560087959233995
+process.h:type(struct process_rgroup_more_limits, processes_max) 4228560087959233995
+process.h:type(struct process_rgroup_more_limits, reserved) 4228560087959233995
+process.h:type(struct process_spawn_sig, blocked) 2930216532891176188
+process.h:type(struct process_spawn_sig, env) 7254004751676320769
+process.h:type(struct process_spawn_sig, ignored) 2930216532891176188
+program.h:AT_MINSIGSTKSZ 51
+signal.h:SIGNAL_FAULT_FETCH 16
+signal.h:SIGNAL_FAULT_PRESENT 1
+signal.h:SIGNAL_FAULT_PROTECTION 65536
+signal.h:SIGNAL_FAULT_WRITE 2
+signal.h:offsetof(struct signal_info, fault_flags) 16
+signal.h:type(struct signal_info, child_pid) 5613958682276620083
+signal.h:type(struct signal_info, fault_address) 2930216532891176188
+signal.h:type(struct signal_info, fault_flags) 4228560087959233995
+signal.h:type(struct signal_info, value) 2930216532891176188
+syscall.h:LOGIN_FLAG_DISK_ELSEWHERE 1024
+syscall.h:LOGIN_FLAG_DISK_OUTSIDE 2048
+syscall.h:LOGIN_FLAG_DISK_SWAPPED 256
+syscall.h:LOGIN_FLAG_DISK_TWINS 128
+syscall.h:LOGIN_FLAG_DISK_UNKNOWN 512
+volume.h:DISK_SVC_IDENTITY 68
+volume.h:DISK_SVC_IDENTITY_SERIAL_MAX 252
+volume.h:DISK_SVC_IDENTITY_USB 1
+volume.h:VOLUME_LIST_MAX 512
+volume.h:alignof(struct disk_svc_identity) 8
+volume.h:offsetof(struct disk_svc_identity, device) 0
+volume.h:offsetof(struct disk_svc_identity, flags) 24
+volume.h:offsetof(struct disk_svc_identity, plug) 16
+volume.h:offsetof(struct disk_svc_identity, serial) 36
+volume.h:offsetof(struct disk_svc_identity, serial_length) 32
+volume.h:offsetof(struct disk_svc_identity, usb_product) 30
+volume.h:offsetof(struct disk_svc_identity, usb_vendor) 28
+volume.h:sizeof(struct disk_svc_identity) 288
+volume.h:type(struct disk_svc_identity, device) 6361241788491730656
+volume.h:type(struct disk_svc_identity, flags) 4228560087959233995
+volume.h:type(struct disk_svc_identity, plug) 2930216532891176188
+volume.h:type(struct disk_svc_identity, serial) 1110185345599826485
+volume.h:type(struct disk_svc_identity, serial_length) 4228560087959233995
+volume.h:type(struct disk_svc_identity, usb_product) 2856468399610700180
+volume.h:type(struct disk_svc_identity, usb_vendor) 2856468399610700180

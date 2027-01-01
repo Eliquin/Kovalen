@@ -53,7 +53,7 @@ their structs and the WM_MEDIA_* constants and rules; K1310 step 3), the
 secure-screen root prompt (LOGIN_SECURE_ROOT_INFO/ANSWER, struct
 login_root_ask and struct login_secure_root; K1400, K1401) and the lock
 screen's look (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK, struct login_lock_look;
-K1420) (687 entries;
+K1420) (687 entries), and `v1.8.lock` audit 16's additions (Helium-855, 83 entries): SIGNAL_FAULT_* and `fault_flags` in signal_info (SEGV_ACCERR), AT_MINSIGSTKSZ, PROCESS_SPAWN_SIGNALS with `struct process_spawn_sig` (posix_spawn's mask and defaults), the resource groups' PROCESS_RGROUP_MORE_LIMITS and PROCESS_RGROUP_PASSED, DISK_SVC_IDENTITY with `struct block_identity`, AGENT_SERVICE_REFUSED with `struct agent_service_refusal` (services' refusals in an agent's record), the LOGIN_FLAG_DISK_* reasons, FILE_PRIVATE on SYS_DIR_CREATE and FILE_BENEATH_MKDIR, FILE_UNLINK_LINK, and the rest `check` lists (apps built for v1.8 are refused by older kernels, so none silently loses FILE_PRIVATE;
 kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
@@ -97,7 +97,7 @@ SECURITY_STATUS, PLACES, CHECK_EXEC, REPORT, APP_LIST, APP_CHECK and
 RANDOM_FOLD, with their structures; Settings, the file chooser and the
 installer use them) and the agent calls (`agent.h`: an agent's own
 identity, grants and action records, docs/AGENTS.md) are part of it too;
-they are additions the next lock (v1.7) freezes. Only the service
+they are frozen in v1.7. Only the service
 channels (`accountservice.h`, `netservice.h`, `init.h`, and `security.h`'s
 root and service operations: ALLOW, DISALLOW, EVENTS, the app install
 steps, SERVICE_WAIT, DONE, LOG_ANCHORS) are not part of it: those
