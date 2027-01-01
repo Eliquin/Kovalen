@@ -355,6 +355,7 @@ struct filesystem *bootfs_create(const char *folder)
     /* `folder` is one of the constant names in proc/programs.h: it lives
      * forever, so the filesystem can keep the pointer. */
     vfs_filesystem_init(fs, &bootfs_ops, "bootfs", (void *)folder);
+    fs->one_name = true;                /* one name per entry (vfs.h) */
     fs->read_only = true;
     return fs;
 }

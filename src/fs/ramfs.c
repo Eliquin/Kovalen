@@ -1267,6 +1267,7 @@ struct filesystem *ramfs_create(uint32_t uid, uint32_t gid, uint32_t mode)
     root->inode->mode = mode & FILE_MODE_BITS;
     r->root = root;
     vfs_filesystem_init(fs, &ramfs_ops, "ramfs", r);
+    fs->one_name = true;                /* one name per entry (vfs.h) */
     return fs;
 }
 

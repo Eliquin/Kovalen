@@ -2024,6 +2024,7 @@ int ext4_mount(struct block_device *dev, struct filesystem **out)
         return err;
     }
     vfs_filesystem_init(fs, &ext4_ops, "ext4", v);
+    fs->one_name = true;                /* a casefold folder folds ASCII only */
     fs->device = dev;
     memcpy(&fs->volume_serial, v->uuid, 4);
     fs->read_only = !v->writable;

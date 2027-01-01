@@ -199,6 +199,20 @@ struct filesystem {
                                            case ("README" is "readme"): FAT,
                                            exFAT, NTFS. The VFS's own name
                                            checks follow it (bind roots)   */
+    /* Every entry answers to its own name alone, up to ASCII case (which
+     * the agents' private-folder rule folds anyway): ext4 (a casefold
+     * folder folds ASCII only), ramfs, devfs, bootfs. Set by the driver
+     * after vfs_filesystem_init. False, the default, means the VFS can't
+     * assume it - FAT's 8.3 aliases, NTFS's DOS names, exFAT's upcase
+     * table from the disk - and vfs_private_alias_locked compares what a
+     * name reaches (audit 17 review M-2, K1702). A driver that forgets
+     * pays for the check; it never skips it. */
+    bool                 one_name;
+    /* Changes to the names on it made through the VFS (every driver call
+     * that makes, removes or moves a name: vfs.c's touched()); with
+     * `serial`, what the agents' private-name cache is valid for
+     * (vfs_private_alias_locked, K1702). fs->lock */
+    uint64_t             names;
     uint32_t             volume_serial; /* the boot sector's serial number
                                            (FAT, exFAT, NTFS); 0 = none.
                                            Tells volumes on the same slot
@@ -333,11 +347,19 @@ int  vfs_details_beneath(struct vfs_file *base, const char *path, bool follow,
 int  vfs_place(const char *path, char *real_out, struct filesystem **fs_out,
                uint64_t *serial_out, char *relative_out, bool *ignore_case_out);
 int  vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out);
+/* vfs_file_place, and in the same hold of the volume's lock whether that
+ * path reaches a private folder by another name (vfs_private_alias_locked
+ * into *alias_out): for the agents' handle checks (security/agents.c,
+ * file_check_now and the revocation's closing; audit 17 review M1,
+ * K1691). It calls the driver: no spinlock may be held. */
+int  vfs_file_place_private(struct vfs_file *file, char *relative_out, uint64_t *serial_out,
+                            int *alias_out);
 /* Lock of fs held (security/agents.c, agent_file_check). Does `relative`
  * pass through one of the agents' private folders (security/
  * agent_private.h) by ANOTHER name than its own - FAT's 8.3 alias
  * "SEARCH~1" of ".search", an NTFS DOS name, whatever a driver answers
- * to? 1 yes, 0 no, or an error (it couldn't tell: refuse). */
+ * to? 1 yes, 0 no, or an error (it couldn't tell: refuse). 0 at once on
+ * a file system whose names are one per entry (fs->one_name). */
 int  vfs_private_alias_locked(struct filesystem *fs, const char *relative);
 
 /* A file or link (vfs_unlink_beneath) or an empty folder

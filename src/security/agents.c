@@ -354,27 +354,8 @@ int agent_file_check(const struct cred *c, struct filesystem *fs, const char *re
 {
     if (!write && system_image(fs))
         return 0;
-    /* The private folders by what a path reaches, not only how it is
-     * spelled (audit 17 review M-1, K1691): "SEARCH~1" on FAT is
-     * ".search". Asked first, with no spinlock held (it calls the
-     * driver); an answer it can't give refuses. */
-    int alias = vfs_private_alias_locked(fs, relative);
     uint64_t serial = fs->serial;       /* the caller holds fs->lock */
-    uint64_t flags;
-    if (alias != 0) {
-        char where[sizeof ((struct agent_record *)0)->target];
-        ksnprintf(where, sizeof where, "%s:/%s", fs->type != NULL ? fs->type : "?", relative);
-        flags = spin_lock_irqsave(&agents_lock);
-        bool gone = lookup_locked(c->agent) == NULL;
-        spin_unlock_irqrestore(&agents_lock, flags);
-        record(c->agent, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ,
-               -EACCES, gone ? AGENT_RULE_REMOVED : AGENT_RULE_FOLDER_OUTSIDE, 0, c->uid, where,
-               gone ? "refused: no such agent (removed)"
-               : alias > 0 ? "refused: the person's alone (another name for it), no grant covers it"
-                           : "refused: couldn't tell whether it is the person's alone");
-        return -EACCES;
-    }
-    flags = spin_lock_irqsave(&agents_lock);
+    uint64_t flags = spin_lock_irqsave(&agents_lock);
     struct agent *a = lookup_locked(c->agent);
     bool timed = a != NULL && a->timed > 0;
     spin_unlock_irqrestore(&agents_lock, flags);
@@ -385,14 +366,30 @@ int agent_file_check(const struct cred *c, struct filesystem *fs, const char *re
     bool read_only = false;
     int found = a != NULL ? folder_grant_locked(a, fs, serial, relative, write, now, &read_only)
                           : -1;
-    if (found >= 0) {
-        a->grants[found].g.uses++;
-        if (now != 0)
-            a->grants[found].g.last_used_ms = now;
-    }
     spin_unlock_irqrestore(&agents_lock, flags);
-    if (found >= 0)
-        return 0;
+    int alias = 0;
+    if (found >= 0) {
+        /* The private folders by what a path reaches, not only how it
+         * is spelled (audit 17 review M-1, K1691): "SEARCH~1" on FAT is
+         * ".search". Asked only once a grant would allow (review M-2,
+         * K1702: a refused operation pays nothing for it), with no
+         * spinlock held (it calls the driver); an answer it can't give
+         * refuses. Then the grants again, and the use counted: one may
+         * have been taken back meanwhile. */
+        alias = vfs_private_alias_locked(fs, relative);
+        flags = spin_lock_irqsave(&agents_lock);
+        a = lookup_locked(c->agent);
+        found = a != NULL && alias == 0
+              ? folder_grant_locked(a, fs, serial, relative, write, now, &read_only) : -1;
+        if (found >= 0) {
+            a->grants[found].g.uses++;
+            if (now != 0)
+                a->grants[found].g.last_used_ms = now;
+        }
+        spin_unlock_irqrestore(&agents_lock, flags);
+        if (found >= 0)
+            return 0;
+    }
     /* Refused: the record says where and by which rule. The place is
      * named as the VFS saw it: the volume and the path inside it. */
     char target[sizeof ((struct agent_record *)0)->target];
@@ -400,9 +397,12 @@ int agent_file_check(const struct cred *c, struct filesystem *fs, const char *re
     bool private_place = agent_private_path(relative, true);
     record(c->agent, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES,
            a == NULL ? AGENT_RULE_REMOVED
+           : alias != 0 ? AGENT_RULE_FOLDER_OUTSIDE
            : read_only ? AGENT_RULE_FOLDER_READ_ONLY : AGENT_RULE_FOLDER_OUTSIDE,
            0, c->uid, target,
            a == NULL ? "refused: no such agent (removed)"
+           : alias > 0 ? "refused: the person's alone (another name for it), no grant covers it"
+           : alias < 0 ? "refused: couldn't tell whether it is the person's alone"
            : private_place ? "refused: the person's alone, no grant covers it"
            : read_only ? "refused: its grant here is read-only"
                        : "refused: outside its folder grants");
@@ -541,7 +541,15 @@ static int file_check_now(uint32_t id, struct vfs_file *f, bool write, const cha
     char relative[FILE_PATH_MAX];
     uint64_t serial;
     bool covered = false;
-    if (vfs_file_place(f, relative, &serial) == 0) {  /* place unknown: refused */
+    /* Where it is now, and in the same hold of its volume's lock whether
+     * that path reaches a private folder by another name (audit 17
+     * review M1, K1691): a handle the person's program opened at
+     * "IN/SEARCH~1/index" and handed over, or left to an agent's program
+     * at its start, is judged as an agent's own open of that path would
+     * be. No spinlock is held here (the driver is called). A place or an
+     * answer that can't be told: refused. */
+    int alias = -EIO;
+    if (vfs_file_place_private(f, relative, &serial, &alias) == 0 && alias == 0) {
         uint64_t flags = spin_lock_irqsave(&agents_lock);
         struct agent *a = lookup_locked(id);
         bool timed = a != NULL && a->timed > 0;
@@ -556,7 +564,8 @@ static int file_check_now(uint32_t id, struct vfs_file *f, bool write, const cha
         return 0;
     ksnprintf(target, sizeof target, "file %s", f->path != NULL ? f->path : "?");
     record(id, AGENT_RECORD_FILE, write ? AGENT_RIGHT_WRITE : AGENT_RIGHT_READ, -EACCES,
-           AGENT_RULE_HANDLE_NOT_COVERED, 0, c.uid, target, detail);
+           AGENT_RULE_HANDLE_NOT_COVERED, 0, c.uid, target,
+           alias > 0 ? "refused: a handle to the person's alone (another name for it)" : detail);
     return -EACCES;
 }
 
@@ -1064,9 +1073,14 @@ static void close_mappings(struct process *p, struct close_pass *pass, uint64_t 
             if (!keep) {
                 mutex_lock(&fs->lock);
                 uint64_t serial = fs->serial;
-                mutex_unlock(&fs->lock);
                 keep = !taken_volume(pass, fs, serial);
-                if (!keep && relative != NULL) {
+                /* The private folders' identity rule too (audit 17
+                 * review M1, K1691), in the same hold: a mapping whose
+                 * cache was first opened at "IN/SEARCH~1/index" ends. */
+                int alias = !keep && relative != NULL ? vfs_private_alias_locked(fs, relative)
+                                                      : 0;
+                mutex_unlock(&fs->lock);
+                if (!keep && relative != NULL && alias == 0) {
                     uint64_t flags = spin_lock_irqsave(&agents_lock);
                     struct agent *a = lookup_locked(pass->id);
                     keep = a != NULL && file_covered_locked(a, fs, serial, relative,
@@ -1131,10 +1145,19 @@ static void close_in(struct process *p, void *arg)
             if (vfs_file_place(f, relative, &serial) < 0) {
                 keep = false;
             } else if (taken_file(pass, f->fs, serial, relative)) {
-                flags = spin_lock_irqsave(&agents_lock);
-                a = lookup_locked(pass->id);
-                keep = a != NULL && file_covered_locked(a, f->fs, serial, relative, write, now);
-                spin_unlock_irqrestore(&agents_lock, flags);
+                /* Judged again with the private folders' identity rule
+                 * (audit 17 review M1, K1691), as file_check_now judges
+                 * it: only the files a taken grant covered pay for it. */
+                int alias = -EIO;
+                keep = vfs_file_place_private(f, relative, &serial, &alias) == 0 &&
+                       alias == 0;
+                if (keep) {
+                    flags = spin_lock_irqsave(&agents_lock);
+                    a = lookup_locked(pass->id);
+                    keep = a != NULL &&
+                           file_covered_locked(a, f->fs, serial, relative, write, now);
+                    spin_unlock_irqrestore(&agents_lock, flags);
+                }
             }
             ksnprintf(what, sizeof what, "file %s", f->path != NULL ? f->path : "?");
         } else if (object->type == KOBJECT_SOCKET) {

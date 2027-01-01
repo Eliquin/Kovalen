@@ -315,5 +315,6 @@ struct filesystem *devfs_create(void)
     if (fs == NULL)
         return NULL;
     vfs_filesystem_init(fs, &devfs_ops, "devfs", NULL);
+    fs->one_name = true;                /* one name per entry (vfs.h) */
     return fs;
 }
