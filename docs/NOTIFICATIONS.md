@@ -299,6 +299,11 @@ message's).
 - **Text.** The desktop's own islands' words (a file's name, an event's
   title) are made clean UTF-8 before they are sent: a broken byte becomes
   "?", a control a space, a letter cut short at the end is dropped.
+  Every island's and notification's title, body, buttons, the sender's
+  name and an agent's name are then shown as window titles are
+  (gates_clean_text, K1350): an invisible or direction-changing
+  character (a right-to-left override U+202E, a zero-width space U+200B)
+  shows as U+FFFD, so no text can make itself read as another program's.
 - **Over.** A program's islands go when it clears them, disconnects or
   dies; the bell's list keeps their last state.
 - **The stack's order.** First the privacy island, then the desktop's
@@ -308,8 +313,12 @@ message's).
   or stops being urgent moves to its place - after the redraw limit, as
   any change.
 - **Urgent** islands stay until closed. They do **not** pass Do Not
-  Disturb or "show pop-ups" off: the person's quiet wins (a per-app "may
-  break through" choice is K1320; owner, 31 December 2026: keep).
+  Disturb or "show pop-ups" off: the person's quiet wins - unless the
+  person lets that app through Do Not Disturb (K1320: Settings >
+  Notifications > Apps, "Urgent ones from NAME during Do Not Disturb",
+  off by default, the person's alone; `[urgent]` in notifications.conf).
+  Only urgent live islands pass, never past "show pop-ups" off, and never
+  an agent's program's.
 - **Ongoing** islands stay until they are over; opening the bell and
   Clear all leave them (a copy still running, a reminder waiting for an
   answer). Pop-ups off or Do Not Disturb keep them hidden, in the bell's
@@ -367,7 +376,9 @@ with "...", inside its pill).
   moved (date, start, repeat) or its reminder changed or turned off; at
   most 8 wait (one more replaces the soonest), and at most 4 reminders are
   islands at once (one more ends the oldest; its row stays in the bell). Snoozes are
-  kept in the desktop's memory and end with the session (K1321).
+  kept in desktop.conf (`[reminder_snoozes]`, K1321), so a desktop restart
+  or the next session brings them back; one more than 10 minutes late by
+  then, or a damaged line, is dropped.
 - **`notify --live`** (user/programs/notify.c): a script's or an agent's
   island for as long as the command runs - progress, a reminder, buttons,
   ongoing, urgent, an id - printing what the person does (`button N
@@ -379,7 +390,19 @@ with "...", inside its pill).
   The KTEST `desktop_names_a_notify_that_ends_at_once_and_keeps_its_switch`
   runs it (a live progress island, named and counted, ended by its pop-up
   time; a bad `--progress` refused).
-- `fetch` keeps printing its own progress; a download island is K1322.
+- **`fetch`** (K1322, 1 January 2027; user/musl/programs/fetch_island.c):
+  the person's own download, once it has run a second, is a live progress
+  island - the one Transfers uses: "Downloading NAME", the ring (or a
+  turning one with no known size), "2.0 MB of 10.0 MB · 1.0 MB/s", the
+  time left and Stop. Stop ends the download as a failure would (the
+  `.part` file deleted, an existing file kept; exit code 7); X only hides
+  it; it goes when the download ends. An agent's fetch shows none (the
+  kernel's AGENT_SELF says whether the caller is one): the person follows
+  an agent through its records and the agents page, not through pop-ups
+  it makes by downloading. `-q` shows none either, nor does a run without
+  a desktop. Its words, the rules of who and when, and that every island
+  passes `wm_island_check` (random names and sizes included) are the host
+  check `make fetch-island-host-test`.
 - The Lua and C# bindings have no WM_NOTIFY today and no live islands
   either (K1323).
 
@@ -478,7 +501,13 @@ wm/protocol.h "MEDIA SESSIONS"; the library's `wm_media_*` in wm.h).
   the big cover, title, artist and album, the progress line with its times
   (a press and drag on it seeks, sent on release, only when the session
   offers seek and knows its length), previous, play/pause and next (each
-  only if offered). It shrinks back 400 ms after the pointer leaves.
+  only if offered), and the program's own volume slider (K1371): the
+  value of its row in the sound flyout's Apps list
+  (`AUDIO_PROGRAM_VOLUME`; a press and a drag set it as the flyout's do,
+  a move unmutes), greyed without a knob while the kernel lists no sound
+  stream of the program; only the person's pointer moves it, an agent
+  reads `volume=` (and `muted=yes`) and sees "Volume" among the opened
+  island's actions. It shrinks back 400 ms after the pointer leaves.
 - Which session: a person's program's before any agent's, then the one
   that last started playing (else the newest).
 - When it shows: while the session plays; for 2 minutes after it paused
@@ -546,7 +575,8 @@ KUI_WHAT_MEDIA, `m->raw` the `struct wm_media_event`). The Video Player
   island and notifications); every refusal with its rule, the session limit, the
   rate, the clock, opening and shrinking (and with reduce motion), each
   control from the island (only the offered ones), a press dragged off a
-  button, the seek, X and its return, the paused grace, stopped, the
+  button, the seek, the volume slider (press, drag past the end, let go,
+  muted, no stream; K1371), X and its return, the paused grace, stopped, the
   keys (held, Stop as a pause, none without a session), two sessions, the
   program gone, the switch, Do Not Disturb, the double-click; review 3
   (K1377): the rate across a CLEAR, a CLEAR/SET loop neither taking the

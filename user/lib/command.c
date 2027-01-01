@@ -16,6 +16,7 @@
 #include "lib/errno.h"
 #include "lib/time.h"
 #include "abi/disk.h"
+#include "lib/safe_name.h"
 
 /* ------------------------------------------------------------ output -- */
 
@@ -24,10 +25,18 @@ void command_flush(struct command *c)
     size_t done = 0;
     while (done < c->used && !c->out_failed) {
         long n = console_write(c->out + done, c->used - done);
-        if (n <= 0)
-            c->out_failed = true;       /* the reader went away: stop */
-        else
+        if (n <= 0) {
+            c->out_failed = true;       /* stop writing, either way */
+            /* The reader went away (-EPIPE, or nothing taken): quiet, as
+             * a pipe into `head` should be. Anything else - standard
+             * output is a file on a full disk (-ENOSPC), a failing one
+             * (-EIO) - is a failure the exit code must tell (audit 16,
+             * M1): command_end says it and gives 1. */
+            if (n < 0 && n != -EPIPE && c->out_error == 0)
+                c->out_error = (int)n;
+        } else {
             done += (size_t)n;
+        }
     }
     c->used = 0;
 }
@@ -48,16 +57,91 @@ void command_write(struct command *c, const void *data, size_t size)
     }
 }
 
-void command_print(struct command *c, const char *format, ...)
+/*
+ * THE TERMINAL SEES TEXT, NEVER COMMANDS (audit 16, L3; K1445). A name
+ * from a disk or a program may hold terminal control bytes (ESC, BEL, the
+ * C1 controls): printed raw inside a message - "Deleted NAME", "can't
+ * open NAME", a disk's label - it would clear the screen, draw a fake
+ * prompt or set the Terminal's title. So every line the commands print
+ * with command_print and command_would, every error line, and every
+ * question they ask go through safe_text (lib/safe_name.h): line breaks,
+ * carriage returns and tabs stay, anything else a terminal could act on
+ * is written as \xHH or \u00HH. And (review of K1430, L1) those lines
+ * are formatted with safe_vformat: the format's own line breaks stay, but
+ * a carriage return, line break or tab inside a %s or %c - a name - is
+ * written as \x0d, \x0a, \x09, so a file named "x\rDeleted 0 files"
+ * can't overwrite its line or forge another. A command's own multi-line
+ * text (its help, a report the kernel wrote) goes through
+ * command_print_text, which keeps its layout. What a command hands on as
+ * data - cat's bytes, echo's words, `clip > FILE` - goes through
+ * command_write, raw; the JSON escapes its own strings.
+ */
+static size_t safe_line(const char *text, char *out, size_t size)
 {
-    char text[1024];
+    return safe_text(text, out, size);
+}
+
+/* A line of at most 1024 bytes before escaping (a longer one is cut). */
+#define LINE_MAX_SAFE SAFE_NAME_SIZE(1024)
+
+void command_would(struct command *c, const char *format, ...)
+{
     va_list args;
+    if (!c->json) {
+        char safe[LINE_MAX_SAFE];
+        va_start(args, format);
+        size_t n = safe_vformat(safe, sizeof safe, format, args);
+        va_end(args);
+        command_write(c, safe, n);
+        command_write(c, "\n", 1);
+        return;
+    }
+    char text[1024];
     va_start(args, format);
     size_t n = vsnprintf(text, sizeof text, format, args);
     va_end(args);
     if (n >= sizeof text)
-        n = sizeof text - 1;            /* a line this long is cut */
-    command_write(c, text, n);
+        n = sizeof text - 1;
+    text[n] = '\0';
+    /* Inside the JSON (audit 16, M4: the plain line used to land in the
+     * middle of it): an element of the array being written, or the
+     * object's "would". */
+    if (c->depth > 0 && c->closer[c->depth - 1] == ']') {
+        json_object(c, NULL);
+        json_string(c, "would", text);
+        json_end_object(c);
+    } else {
+        json_string(c, "would", text);
+    }
+}
+
+void command_print(struct command *c, const char *format, ...)
+{
+    char safe[LINE_MAX_SAFE];
+    va_list args;
+    va_start(args, format);
+    size_t n = safe_vformat(safe, sizeof safe, format, args);     /* cut if longer */
+    va_end(args);
+    command_write(c, safe, n);
+}
+
+void command_print_text(struct command *c, const char *text)
+{
+    char safe[LINE_MAX_SAFE];
+    size_t length = strlen(text);
+    /* A piece at a time, never inside a UTF-8 character (a continuation
+     * byte 10xxxxxx doesn't start one). */
+    while (length > 0) {
+        size_t take = length < 1024 ? length : 1024;
+        while (take < length && take > 1 && ((unsigned char)text[take] & 0xC0) == 0x80)
+            take--;
+        char piece[1025];
+        memcpy(piece, text, take);
+        piece[take] = '\0';
+        command_write(c, safe, safe_line(piece, safe, sizeof safe));
+        text += take;
+        length -= take;
+    }
 }
 
 int command_print_secret(struct command *c, const char *text)
@@ -82,8 +166,14 @@ int command_print_secret(struct command *c, const char *text)
 static void write_error_text(struct command *c, const char *text, size_t n)
 {
     command_flush(c);
-    if (file_write(2, text, n) < 0)
-        console_write(text, n);
+    char raw[2048], safe[SAFE_NAME_SIZE(sizeof raw)];     /* a longer line is cut */
+    if (n >= sizeof raw)
+        n = sizeof raw - 1;
+    memcpy(raw, text, n);
+    raw[n] = '\0';
+    n = safe_line(raw, safe, sizeof safe);
+    if (file_write(2, safe, n) < 0)
+        console_write(safe, n);
 }
 
 static uint32_t console_flags(void)
@@ -289,7 +379,9 @@ static int read_typed_line(const char *prompt, char *out, size_t size, bool echo
     err = console_mode(CONSOLE_MODE_SET, &hidden);
     if (err < 0)
         return err;
-    console_write(prompt, strlen(prompt));
+    char cut[1024], safe[SAFE_NAME_SIZE(sizeof cut)];
+    strlcpy(cut, prompt, sizeof cut);
+    console_write(safe, safe_line(cut, safe, sizeof safe));
     /* Line mode hands over one whole line (or what fits; the rest comes
      * with the next reads, up to its '\n'). */
     size_t length = 0;
@@ -448,9 +540,14 @@ void json_end_array(struct command *c)
 
 static void show_help(struct command *c)
 {
-    command_print(c, "Usage: %s\n", c->usage);
-    if (c->about != NULL)
-        command_print(c, "\n%s\n", c->about);
+    command_print(c, "Usage: ");
+    command_print_text(c, c->usage);          /* its own layout (L1) */
+    command_print(c, "\n");
+    if (c->about != NULL) {
+        command_print(c, "\n");
+        command_print_text(c, c->about);
+        command_print(c, "\n");
+    }
     command_print(c, "\n  --help       this text\n");
     if (c->options & COMMAND_JSON)
         command_print(c, "  --json       the result as JSON (version 1), for programs\n");
@@ -465,6 +562,7 @@ int command_begin(struct command *c, int *argc, char **argv)
     c->status = 0;
     c->used = 0;
     c->out_failed = false;
+    c->out_error = 0;
     c->depth = 0;
     c->error_count = 0;
     c->errors = NULL;
@@ -546,19 +644,28 @@ int command_end(struct command *c)
         c->errors = NULL;
     }
     command_flush(c);
+    if (c->out_error != 0) {
+        /* The output is cut: never a success (M1). Said on standard error
+         * (standard output is what failed). */
+        char line[160];
+        size_t n = snprintf(line, sizeof line, "%s: can't write standard output: %s (the "
+                            "output is cut)\n", c->name, error_name(c->out_error));
+        if (n >= sizeof line)
+            n = sizeof line - 1;
+        (void)file_write(2, line, n);   /* failing too: the exit code still tells */
+        c->status = 1;
+    }
     return c->status;
 }
 
 int command_usage(struct command *c, const char *format, ...)
 {
-    char text[512];
+    char text[SAFE_NAME_SIZE(512)];
     va_list args;
     va_start(args, format);
-    size_t n = vsnprintf(text, sizeof text, format, args);
+    size_t n = safe_vformat(text, sizeof text, format, args);  /* names escaped (L1) */
     va_end(args);
-    if (n >= sizeof text)
-        n = sizeof text - 1;
-    char line[1024];
+    char line[SAFE_NAME_SIZE(512) + 1024];
     size_t m = snprintf(line, sizeof line, "%s: %.*s\nUsage: %s\n", c->name, (int)n, text,
                         c->usage);
     if (m >= sizeof line)
@@ -830,7 +937,20 @@ int command_path(struct command *c, const char *typed, char *out)
     return err;
 }
 
-int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
+/* Does the volume `path` is on keep a mode per file? (Can't tell: yes.) */
+static bool command_keeps_modes(const char *path)
+{
+    struct fs_info fs;
+    if (fs_info(path, &fs) < 0)
+        return true;
+    char type[sizeof fs.type + 1];
+    snprintf(type, sizeof type, "%.*s", (int)sizeof fs.type, fs.type);
+    return strncmp(type, "fat", 3) != 0 && strcmp(type, "exfat") != 0 &&
+           strcmp(type, "ntfs") != 0;
+}
+
+int command_copy_file_staged(const char *from, const char *to, struct file_save *staged,
+                             uint64_t *copied, bool *reading)
 {
     enum { CHUNK = 64 * 1024 };
     *copied = 0;
@@ -839,12 +959,30 @@ int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *
     if (in < 0)
         return in;
     *reading = false;
+    struct file_info source;
+    int err = file_fstat(in, &source);
+    if (err < 0) {
+        *reading = true;
+        handle_close(in);
+        return err;
+    }
     struct file_save save;
-    int err = file_save_begin(&save, to);
+    err = file_save_begin(&save, to);
     if (err < 0) {
         handle_close(in);
         return err;
     }
+    /* A NEW file gets the source's permission bits, not file_save's 0644
+     * for a file that wasn't there (audit 16, r4 M2: cp or mv of a 0600
+     * file to another volume made it readable by every account). The
+     * temporary is private (0600) until the save sets this, after the
+     * data. A file that was there keeps its own mode, as file_save does.
+     * (Mode 0 means "keep the temporary's" to file_save: a 0000 source
+     * gives a 0600 copy, still the owner's alone.) From a volume that
+     * keeps no modes (FAT, exFAT, NTFS: every file there says 0755 or
+     * 0444, from where it is) the copy keeps file_save's ordinary 0644. */
+    if (!save.replacing && command_keeps_modes(from))
+        save.mode = source.mode & 0777u;
     char *buffer = malloc(CHUNK);
     if (buffer == NULL)
         err = -ENOMEM;
@@ -865,7 +1003,22 @@ int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *
         file_save_abort(&save);
         return err;
     }
-    return file_save_commit(&save);
+    err = file_save_seal(&save);        /* an error: the new file is gone */
+    if (err == 0)
+        *staged = save;
+    return err;
+}
+
+int command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading)
+{
+    struct file_save save;
+    int err = command_copy_file_staged(from, to, &save, copied, reading);
+    if (err < 0)
+        return err;
+    err = file_save_put_in_place(&save);
+    if (err < 0)
+        file_save_abort(&save);         /* `to` as it was, the copy gone */
+    return err;
 }
 
 int command_destination(struct command *c, const char *from, const char *typed_to,
@@ -1139,10 +1292,11 @@ void command_fail(struct command *c, const char *action, const char *path, int e
     bool whole;
     explain(path, err, why, sizeof why, true, &whole);
     size_t n;
+    /* The path (a name) with its line controls escaped (L1). */
     if (whole)
-        n = snprintf(line, sizeof line, "%s: %s", c->name, why);
+        n = safe_format(line, sizeof line, "%s: %s", c->name, why);
     else
-        n = snprintf(line, sizeof line, "%s: can't %s %s: %s", c->name, action, path, why);
+        n = safe_format(line, sizeof line, "%s: can't %s %s: %s", c->name, action, path, why);
     if (n > sizeof line - 40)
         n = sizeof line - 40;
     struct account_entry me;
@@ -1162,14 +1316,19 @@ void command_fail(struct command *c, const char *action, const char *path, int e
 
 void command_error(struct command *c, int err, const char *format, ...)
 {
-    char text[600], line[700];
+    char text[600], safe[SAFE_NAME_SIZE(600)], line[SAFE_NAME_SIZE(600) + 100];
     va_list args;
     va_start(args, format);
     size_t n = vsnprintf(text, sizeof text, format, args);
     va_end(args);
     if (n >= sizeof text)
         n = sizeof text - 1;
-    size_t m = snprintf(line, sizeof line, "%s: %s\n", c->name, text);
+    /* For the screen, its names' line controls escaped (L1); the JSON
+     * gets the text as it is (json_string escapes it). */
+    va_start(args, format);
+    safe_vformat(safe, sizeof safe, format, args);
+    va_end(args);
+    size_t m = snprintf(line, sizeof line, "%s: %s\n", c->name, safe);
     if (m >= sizeof line)
         m = sizeof line - 1;
     write_error_text(c, line, m);
@@ -1241,4 +1400,120 @@ void command_scratch_remove(const char *path)
 bool command_contains(const char *haystack, const char *needle)
 {
     return strstr(haystack, needle) != NULL;
+}
+
+/* A strict reader for command_json_whole: each returns where the value it
+ * read ends, or NULL (not JSON). `depth` bounds the nesting. */
+static const char *json_skip_space(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+        p++;
+    return p;
+}
+
+static const char *json_read_value(const char *p, int depth);
+
+static const char *json_read_string(const char *p)
+{
+    if (*p++ != '"')
+        return NULL;
+    while (*p != '"') {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20)
+            return NULL;                /* a raw control character, or the end */
+        if (ch == '\\') {
+            p++;
+            if (*p == 'u') {
+                for (int i = 1; i <= 4; i++) {
+                    char h = p[i];
+                    if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                          (h >= 'A' && h <= 'F')))
+                        return NULL;
+                }
+                p += 4;
+            } else if (*p == '\0' || strchr("\"\\/bfnrt", *p) == NULL) {
+                return NULL;
+            }
+        }
+        p++;
+    }
+    return p + 1;
+}
+
+static const char *json_read_number(const char *p)
+{
+    if (*p == '-')
+        p++;
+    if (*p == '0')
+        p++;
+    else if (*p >= '1' && *p <= '9')
+        while (*p >= '0' && *p <= '9')
+            p++;
+    else
+        return NULL;
+    if (*p == '.') {
+        p++;
+        if (!(*p >= '0' && *p <= '9'))
+            return NULL;
+        while (*p >= '0' && *p <= '9')
+            p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-')
+            p++;
+        if (!(*p >= '0' && *p <= '9'))
+            return NULL;
+        while (*p >= '0' && *p <= '9')
+            p++;
+    }
+    return p;
+}
+
+static const char *json_read_list(const char *p, int depth, char close, bool keys)
+{
+    p = json_skip_space(p + 1);
+    if (*p == close)
+        return p + 1;
+    for (;;) {
+        if (keys) {
+            p = json_read_string(p);
+            if (p == NULL)
+                return NULL;
+            p = json_skip_space(p);
+            if (*p++ != ':')
+                return NULL;
+        }
+        p = json_read_value(p, depth + 1);
+        if (p == NULL)
+            return NULL;
+        p = json_skip_space(p);
+        if (*p == close)
+            return p + 1;
+        if (*p++ != ',')
+            return NULL;
+        p = json_skip_space(p);
+    }
+}
+
+static const char *json_read_value(const char *p, int depth)
+{
+    if (depth > 64)
+        return NULL;
+    p = json_skip_space(p);
+    switch (*p) {
+    case '{': return json_read_list(p, depth, '}', true);
+    case '[': return json_read_list(p, depth, ']', false);
+    case '"': return json_read_string(p);
+    case 't': return strncmp(p, "true", 4) == 0 ? p + 4 : NULL;
+    case 'f': return strncmp(p, "false", 5) == 0 ? p + 5 : NULL;
+    case 'n': return strncmp(p, "null", 4) == 0 ? p + 4 : NULL;
+    default:  return json_read_number(p);
+    }
+}
+
+bool command_json_whole(const char *text)
+{
+    const char *end = json_read_value(text, 0);
+    return end != NULL && *json_skip_space(end) == '\0';
 }

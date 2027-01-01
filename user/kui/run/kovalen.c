@@ -1258,6 +1258,25 @@ int kui_run_app(const struct kui_app_def *def)
             wm_window_close(r.extra[i].window);
     if (r.window != NULL)
         wm_window_close(r.window);
+    /* K1341: a task whose work never returns (blocked in I/O, never asking
+     * kui_task_cancelled) must not keep the process alive with no window.
+     * Waited for at most KUI__TASK_END_MS; then the process ends here, as
+     * the program asked, with the stuck task named in the log. Not a
+     * return: its worker may still use the program's data (and the app's),
+     * so nothing is freed under it and no exit handler runs beside it. */
+    uint64_t until = uptime_ms() + KUI__TASK_END_MS;
+    uint32_t stuck_msg = 0;
+    int stuck;
+    while ((stuck = kui__app_task_stuck(r.app, &stuck_msg)) != 0 && uptime_ms() < until)
+        sleep_ms(10);
+    if (stuck != 0) {
+        (void)program_log(LOG_PROBLEM, "kui: task %d (message %u) did not stop within %u ms "
+                          "of the app's end; the program ends without it",
+                          stuck, stuck_msg, KUI__TASK_END_MS);
+        syscall1(SYS_EXIT, code);       /* the whole process, at once */
+        for (;;)
+            __asm__ volatile ("ud2");   /* SYS_EXIT never returns */
+    }
     kui__app_end_tasks(r.app);          /* no worker wakes a closed pipe */
     kui_app_set_wake(r.app, NULL, NULL);
     running = NULL;

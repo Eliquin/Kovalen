@@ -22,6 +22,8 @@
 #include "proc/programs.h"
 #include "fs/vfs.h"
 #include "test/ktest.h"
+#include "drivers/timer.h"
+#include "sched/thread.h"
 
 static int run(const char *program, const char *const *argv, size_t argc)
 {
@@ -106,6 +108,27 @@ KTEST(a_terminals_shell_is_kosh_a_child_of_the_window)
 KTEST(a_killed_terminal_shell_hangs_up_and_its_jobs_end)
 {
     KCHECK_EQ(RUN("termtest", "orphans"), 0);
+}
+
+/* K1560: a program that ends with terminals open. Its exit closes them,
+ * so each shell hangs up and ends - and collects itself - while the
+ * parent is still ending, at the moment it hands its children on. That
+ * used to let the parent release a shell the shell had released itself
+ * (freed by then: "process descriptor ... is corrupted"), found by the
+ * system-call fuzzer. Many runs, so both orders come up; nothing stays. */
+KTEST(a_program_ending_with_terminals_open_leaves_the_kernel_standing)
+{
+    struct process_info info[8];
+    size_t staying = process_snapshot(info, 8);
+    for (int run_no = 0; run_no < 40; run_no++) {
+        KCHECK_EQ(RUN("termtest", "open-exit", "4"), 0);
+        /* Its shells end on their own; the next run's four terminals
+         * must fit in the account's share again. */
+        uint64_t end = timer_uptime_ms() + 10000;
+        while (process_snapshot(info, 8) != staying && timer_uptime_ms() < end)
+            thread_sleep_ms(2);
+        KCHECK_EQ(process_snapshot(info, 8), staying);
+    }
 }
 
 /* Audit 13, finding 1: a program under the root dialog's mark could open

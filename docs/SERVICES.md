@@ -154,6 +154,11 @@ not used. Example:
     stop_timeout   = 5                  # seconds between SIGTERM and SIGKILL
     protected      = true               # PROCESS_SPAWN_PROTECTED
     role           = ""                 # "" | "session" (section 7)
+    watchdog       = 0                  # 0: none; N: say INIT_MSG_ALIVE every N s
+    memory_max_mib = 0                  # 0: none; its group's memory limit (K1430)
+    processes_max  = 0                  # 0: none; processes at once
+    files_max      = 0                  # 0: none; handles per process (3-128)
+    cpu_max_permille = 0                # 0: none; a CPU cap (holds it back only)
 
 Rules, all checked when `initk` reads the files (a file that breaks one
 is refused with its name and line, and the service is not started):
@@ -162,6 +167,38 @@ match the file name; `program` must exist in `/bin`; every name in
 `needs` and `after` must be a service; the `needs`/`after` graph must
 have no cycle (a cycle is reported with its members and none of them
 starts); limits: 64 services, 16 needs per service, timeouts 1-600 s.
+
+**A service's limits (K1430, owner's decision).** A service with any of
+`memory_max_mib` (1 to 1048576), `processes_max` (1 to 4096), `files_max`
+(the handles each of its processes may hold - open files, pipes, ports -
+3 to 128, the kernel's table) or `cpu_max_permille` (1 to 1000 of the
+whole machine) runs in a resource group of its own (sched/rgroup.h):
+`initk` makes it (`PROCESS_RGROUP_CREATE`, named after the service),
+sets the limits (`PROCESS_RGROUP_MORE_LIMITS` with
+`PROCESS_RGROUP_END_ON_LIMIT`, root's alone) and starts the service in
+it (`PROCESS_RGROUP_SPAWN`); children stay in it. When the memory,
+process or files limit refuses any of its processes, the kernel ends the
+whole group (every process killed on its way back to user mode, nothing
+new started in it), and `initk`, seeing the service end, asks the group
+which limit it was (`PROCESS_RGROUP_PASSED`) and says so instead of the
+kill: `netk: ready -> waiting to restart (ended (passed its memory limit
+(64 MiB)); ...)`. It is a failure whatever the exit code: the restart
+rules decide, counted in the window. The CPU cap only holds the service
+back (it is never ended for it). Only refusals the service's own
+processes cause count: a handle another program attaches to a message
+the service receives, refused at its files limit, is dropped (the
+message arrives with `NO_HANDLE`) and never ends it (review of K1430,
+M1). The kernel never kills `securityk` or `accountk`, so their group
+can't take END ON LIMIT (`-EBUSY`; review of K1430, L4): their limits
+are plain refusals, the error only. A holder of the group's write right
+can loosen it (turn END ON LIMIT off, raise or lift a limit), as with the
+memory and CPU limits; today only `initk` holds service groups (L3). A
+service whose group can't be made is
+not started without its limits (a failed start). No shipped service has
+limits yet: each needs a measured figure on the Legion first. KTESTs
+`rgroup_limits_of_processes_and_handles_and_ending_on_a_limit` and
+`initk_restarts_a_service_that_passes_its_limits`; `initk --selftest`
+`test_limits`.
 `protected` is only honoured for `securityk` (the kernel checks too).
 Boot option `service.<name>=off` leaves a service out for this boot,
 logged; a service that `needs` it is left out too, logged.
@@ -210,9 +247,13 @@ does, and that decides when it is read:
 
 `initk` looks once a second whether the list came into reach (the volume
 of root's home changed, or the file appeared; its own writes don't
-count). Then it reads the list again, with the same rules and warnings,
-and stops each service it turns off now - and whatever needs one -
-logging `initk: NAME: stopped: disabled at boot in services.conf`. A
+count), until the list is where it stays for the boot - on a disk, or
+on the opened encrypted homes: then it stops looking, and an idle initk
+sleeps until something happens (K1431). Then it reads the list again, with the same rules and warnings,
+and stops each service it turns off now - and whatever needs one,
+dependants first: a service is stopped only once every service that
+needs it has ended (K1432) - logging `initk: NAME: stopped: disabled at
+boot in services.conf`. A
 service the system needs, or anything one needs, is never stopped this
 way, and nothing is started again. STATUS's `boot_list`
 (`INIT_BOOT_LIST_DISK`, `ENCRYPTED`, `MEMORY`, or `LOCKED` when root's
@@ -231,7 +272,14 @@ once the encrypted homes open.
 - **starting**: spawned; for `ready = started` it is ready at once, for
   `ready = notify` when it sends `INIT_MSG_READY` (section 6) within
   `start_timeout`; otherwise it is stopped and counted as a failed start.
-- **ready**: running. Services that `need` it may start now.
+- **ready**: running. Services that `need` it may start now. With
+  `watchdog = N` (1-600; audit 16) it must send `INIT_MSG_ALIVE` (any
+  process of its group) at least every N s; silent past that it is
+  stopped (SIGTERM, then SIGKILL after `stop_timeout`) with the reason
+  "did not say it is alive within N s (watchdog)", and its restart
+  policy decides as after a crash, counted in the window. No shipped
+  service uses it yet (K1430). KTEST
+  `initk_restarts_a_service_that_goes_silent_past_its_watchdog`.
 - **failed**: over its restart limit, or it can't be started at all
   (program missing). A failed critical service sends the system to the
   rescue console (`INIT_RESCUE`); a failed optional one is logged and the
@@ -258,11 +306,24 @@ once the encrypted homes open.
 Messages are at most 256 bytes (`PORT_MESSAGE_MAX`), a `struct
 init_request` with an operation and a service name; a request that wants
 an answer attaches a port to reply on (`struct init_reply`). `initk`
-knows who asks from the kernel (`sender_pid`), never from the message.
+knows who asks from the kernel (`SYS_PORT_RECEIVE_WHO`: the sender's
+pid, and its account and agent as the kernel stamped them when it sent),
+never from the message, and never takes the account from the pid (a pid
+can be reused once its program has ended). It reads every message into a
+`PORT_MESSAGE_MAX` buffer: one of any other size than a request is
+answered `-EINVAL` and dropped, so no message can block the queue (audit
+16: one oversized message used to stay at the queue's front for good,
+with process 1 spinning on it). **An agent's program** (`sender_agent`
+not 0, even one working for root) may only `LIST` and `STATUS`;
+everything else is `-EACCES` and a log line naming the rule ("services
+are the person's; no agent grant covers them"), at most one a second.
+`START` of a starting or running service and `STOP` of a stopped or
+failed one change nothing and answer `-EALREADY`.
 
 | Operation | Who may | What |
 |---|---|---|
 | `INIT_MSG_READY` | a process of the service's group | "I am ready" |
+| `INIT_MSG_ALIVE` | a process of the service's group | "I am still alive", for its `watchdog` (section 5) |
 | `INIT_MSG_LIST` | anyone | names and states, a page at a time, and whether each starts at boot |
 | `INIT_MSG_STATUS` | anyone | one service: state, pid, restarts, since when, last exit, the account it runs as, whether it starts at boot (`INIT_BOOT_ENABLED`, `DISABLED` or `REQUIRED`: it can't be disabled) |
 | `INIT_MSG_START`, `STOP`, `RESTART` | root | change one service |
@@ -331,8 +392,11 @@ noticing: the new one asks `SESSION_INFO` and picks up the login screen,
 the desktop or the console where they are.
 
 Policy is `sessionk`'s (`policy.c`, pure functions, checked by `sessionk
---selftest`): the desktop is restarted after a crash or a kill from a task
-manager, at most 3 times in 60 s, then the session goes on at the console
+--selftest`): the desktop is restarted after a crash, a kill from a task
+manager or an end by the kernel for lack of memory (`EXIT_OUT_OF_MEMORY`,
+which the kernel's out-of-memory path now gives the program it ends,
+never `EXIT_KILLED`: audit 16, it used to read as the person leaving and
+log them out), at most 3 times in 60 s, then the session goes on at the console
 with the reason on the screen; a desktop that has not said ready within
 its start deadline (30 s) is stopped and counted as a failed start; the
 login screen is restarted the same way, and if it keeps failing the login
@@ -342,6 +406,9 @@ deadline for its first frame (the kernel sees it and reports
 anything is ended and counted as broken, so a blank screen can't last.
 Once shown it may wait for a person as long as it takes. Each decision is one log line
 (`sessionk: the desktop (process N) crashed: ...; restarting it`).
+While the desktop or a shown login screen runs, `sessionk` waits on its
+handle with no time-out: no wake-ups at all (KTEST
+`sessionk_sleeps_while_the_desktop_runs`).
 
 **Startup apps.** `SYS_LOGIN LOGIN_READY` answers `LOGIN_READY_FIRST`
 to the first desktop of a login that says ready (0 to a desktop
@@ -813,7 +880,8 @@ never from the caller (K1401). Every
 refusal, wrong password and start is a "root dialog" event in the
 security log.
 `LOGIN_PASSWORD` (10) changes the caller's own password: the old one,
-then the new one (at least 4 characters, not the built-in one),
+then the new one (the rule for new passwords, K1435: at least 8
+characters, not a most common one; not the built-in one),
 `account_change_password`'s checks and waits; agents can't.
 
 **Identity.** The kernel gives an identity only for a `CHECK` it sent
@@ -885,8 +953,9 @@ longest wait (30 s).
 
 **Boot options that weaken security.** A release kernel ignores
 `reset-root-password`, `test-keep-default-password`,
-`execpolicy=off`, `securityk=off` (`securityd=off`,
-`service.securityk=off`), `iommu=off`, `iommu=lax` and `intremap=off`
+`execpolicy=off`, `service.securityk=off` (and the old names
+`securityk=off`, `securityd=off`, which initk no longer takes since
+K1432: still left out, so an old boot entry stays harmless), `iommu=off`, `iommu=lax` and `intremap=off`
 (`boot_weakening_option`, the list `boot_policy_weakening`; said in the
 log, once each): typed at the boot menu by whoever holds the laptop,
 each would be root, a way around the execution control, or a protection
@@ -904,6 +973,35 @@ accountk the login screen still comes up and says the service is not
 running). `initk` takes a `user` it doesn't find when it reads the
 files as a warning when no account service is configured to publish
 it, and checks again at the start.
+
+**The hashes.** PBKDF2-HMAC-SHA256 with a 16-byte random salt and the
+round count stored on each line. New hashes get `ACCOUNTK_ITERATIONS`,
+200 000 since audit 16 (30 000 before): about 0.18 s per check on a
+2.1 GHz x86-64 core, under 0.5 s on the Legion even at the slowest rate
+its vault's 600 000 rounds showed. An older hash still opens its account
+and is made again with today's rounds, a fresh salt and the same
+password at the account's next right `CHECK`; if that can't be saved,
+the old hash stays and the login goes on. Root set back to `toor` with
+`SET` is stored as the built-in password (`default`), so it must be
+changed again. A change the store refuses because the system disk went
+away (`-ENODEV`) is refused, never kept in memory only; memory-only
+accounts are for boots that never had a system disk.
+
+**The rule for new passwords** (K1435, decided 31 December 2026): every
+new password - `CHANGE`, `CREATE`, `SET` and `RECOVER` alike, in the
+kernel (`account_new_password_acceptable`) and in accountk
+(`accounts_new_password_acceptable`), one header for both
+(src/lib/password_rule.h) - has at least `PASSWORD_MIN_CHARACTERS` (8)
+characters (the app interface's `LOGIN_NEW_PASSWORD_MIN` is frozen at 4
+by v1.lock, so the rule has its own number), counted as characters (UTF-8), not bytes, and is not one of
+a short list of the most common passwords (password, 12345678,
+123456789, qwertyuiop, 11111111, 00000000, iloveyou, kovalen1 and a few
+more of that kind), compared with a-z case ignored; nor root's built-in
+`toor`. A refusal is -EINVAL, and the shells' and Settings' messages
+name the rule. Passwords already in the file stay valid until their next
+change. The one exception: root given `toor` back with `SET` (a test, a
+person) is stored as the built-in password and must be changed at the
+next login.
 
 **Tests.** `accountk --selftest`: the file parser against damaged files,
 FAIL CLOSED (damaged, unreadable, an error that passes, kept aside or
@@ -1056,7 +1154,8 @@ sees, and a screen only the kernel can call up.**
   clear message, the second field emptied) and answers with a `struct
   login_root_new_password` in `LOGIN_SECURE_ROOT_ANSWER`; the kernel
   checks it again before root's password (-EINVAL ended and the same,
-  -ERANGE fewer than 4 characters, a control byte or root's built-in
+  -ERANGE fewer than 8 characters or a most common one (K1435), a
+  control byte or root's built-in
   password - accountk's own rule, so the job never fails on it - neither
   counted against root), refuses a create
   answer without it and any other answer with it (-EINVAL), keeps it
@@ -1279,6 +1378,7 @@ too):
 | `DISK_SVC_WAIT` | 1 as soon as a volume appeared, changed or went since the service last asked, 0 if nothing did within the timeout. There is no queue to overflow: `diskk` then reads the whole list (`VOLUME_LIST`, which gives every volume's kind, label, serial number, read-only and ejected marks, where it is mounted, and its *plug* - a number new at every plug-in, so a stick pulled and put back is a new volume) and looks once at every plug it hasn't seen |
 | `DISK_SVC_MOUNT` | mounts a volume (by device name and plug) at the next free `/diskN` or at the folder `diskk` names, read-only if asked. Refused: a plug that is not the device's now (`-ESTALE`: the stick was swapped), a volume already mounted (`-EBUSY`), ejected (`-EACCES`), or being changed by the Disks app; a folder that is not one new name directly under `/` (letters, digits, `-`, `_`; at most 32), that already exists (`-EEXIST`), that is `/disk` or `/diskN`, or that is one of the system's (`/bin`, `/boot`, `/config`, `/dev`, `/home`, `/res`, `/tmp`, ..., in any case; `-EINVAL`). `diskk` then mounts it at the next `/diskN` instead and logs why. The kernel makes the folder as root and removes it when the volume is unmounted. Read-only is a mark on the device: it holds for mounts by hand too, until the stick is plugged in again |
 | `DISK_SVC_RULES` | the bytes of root's `/home/root/Settings/disks.conf` (at most 8 KiB; `-ENOENT` if there is none). `diskk` can't read root's home itself, and shouldn't be able to |
+| `DISK_SVC_IDENTITY` | the identity of a volume's disk (K1436), for the device name and plug `diskk` saw (`-ESTALE` otherwise): the USB vendor and product ids and the disk's USB serial number exactly as sent; none (flags 0 or no serial) for a disk that isn't on USB or has no serial number |
 
 A volume mounted by a person after it was ejected goes back to the
 folder it last had, if that is free (the kernel remembers it for the
@@ -1302,19 +1402,54 @@ access = "read-only"        # or "normal"
 mount = "auto"              # or "never"
 ```
 
-A volume's rule replaces the `[all]` one whole: what it leaves out is
-`mount = "auto"`, `access = "normal"`, `place = ""`. A rule in root's
-file replaces the same volume's rule in the defaults.
+A volume's rule by its serial alone only chooses a place or takes rights away (audit 16): it
+mounts nothing `[all]` says waits (`mount = "never"`), and a volume
+`[all]` makes read-only stays read-only whatever its rule says. What a
+rule leaves out is `mount = "auto"`, `access = "normal"`, `place = ""`,
+each then narrowed by `[all]`. A rule in root's file replaces the same
+volume's rule in the defaults.
+
+**Rules bound to a disk (K1436, owner's decision).** A rule may also name
+its USB disk's whole identity: `usb_vendor` and `usb_product` (four hex
+digits each) and `usb_serial`, all three or the section is left out.
+`diskk` asks the kernel for a volume's identity (`DISK_SVC_IDENTITY`: the
+USB ids and the iSerialNumber string's code units exactly as the device
+sent them, for the device name and plug `VOLUME_LIST` gave; `-ESTALE`
+when the stick changed) and logs it for every USB volume it looks at, in
+the rule's words (`usb0p1: its disk, for a rule: usb_vendor = "0781",
+usb_product = "5567", usb_serial = "..."`), to copy into `disks.conf`. The
+serial's text is its characters when each is printable ASCII other than
+`"` and `\` (and it doesn't itself start `hex:`), otherwise `hex:` and
+the bytes in lower-case hex, so no two serials share a text. A bound rule is its disk's alone: on its
+disk it decides alone (it may mount a volume `[all]` leaves waiting, or
+make one writable that `[all]` makes read-only - the person named the
+very disk), but only by saying so: what it leaves out, `access` or
+`mount`, is `[all]`'s, so a rule written only to choose a `place` widens
+nothing (review of K1430, L2; `diskk --selftest`); on any other disk - one that copied the volume's serial, or
+one without a USB serial - it is not applied, the log says so, and the
+volume is one without a rule. The old form (the 32-bit serial only) is
+read as before. The kernel's own gates (`usbdisk=rw`, a write-protected
+stick) hold whatever a rule says. A device built to copy another's ids
+and serial still passes: the identity is a much stronger name than a
+volume serial anyone can write into a boot sector, not proof.
 
 A rule only applies when a volume appears (at boot or plugged in): a
 mounted volume isn't moved. `diskk` reads the rules again for every
 volume that appears, so a change counts from the next stick. A rule
 with a mistake (an unknown key or value, a folder the kernel would
 refuse) is logged and left out - that volume is treated like one
-without a rule - never half applied. A serial number is not proof of
-which stick it is (two copies of one image share it), so a rule can
-choose a place or take rights away (read-only, never), but never give
-any.
+without a rule - never half applied. A mount refused for a passing
+reason (no memory now, the device busy for a moment, an interrupted
+call) is tried again every second, at most 5 times in all, then left
+for a person with a line in the log; a lasting refusal is not tried
+again until the next plug-in. `VOLUME_LIST` fills at most
+`VOLUME_LIST_MAX` (512) entries a call and always returns the whole
+count; `diskk` sizes its list from that count (K1434; it was 32), and
+past 512 it says so in its log and the others are mounted by hand (the
+kernel's mount table holds 32 mounts anyway). A serial number is not
+proof of which stick it is (two copies of one image share it), so a
+rule by the serial alone can choose a place or take rights away
+(read-only, never), but never give any.
 
 **As whom.** `diskk` runs as `diskk` (uid 103): the channel comes from
 the spawn flag, the rules from `DISK_SVC_RULES`, so it needs nothing of
@@ -1329,7 +1464,12 @@ disk service may attach (a hand-started one `-EPERM`, a second `-EBUSY`);
 every folder the kernel must refuse; an ejected volume is refused;
 read-only holds for a later mount by hand; a RAM disk "plugged in"
 reaches `diskk` and is mounted by its rule; `diskk` killed: mounted
-volumes stay, a new stick waits, the restarted `diskk` mounts it.
+volumes stay, a new stick waits, the restarted `diskk` mounts it;
+a rule bound to a disk's identity mounts that disk past `[all]`'s never
+and read-only while two sticks with the same volume serial (another USB
+serial, none) wait (`diskk_admits_only_the_disk_a_rule_names_by_identity`);
+70 volumes, past the old caps of 32 listed and 64 walked, and the last
+is mounted by its rule (`diskk_looks_at_volumes_past_the_old_list_caps`).
 `servicetest`: an ordinary program gets `-EPERM` from every
 `DISK_SVC_*` operation and from the spawn flag.
 `tests/hw-fault-test.sh` still pulls a stick mounted by `diskk`.

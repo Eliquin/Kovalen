@@ -102,6 +102,12 @@ struct ts_os {
                           size_t *count);
     int  (*beneath)(void *ctx, const char *grant, const char *path);
     bool (*agents_may_ask)(void *ctx);
+    /* K1433 (may be NULL): an agent's request was refused by an agent
+     * rule (TX_RULE_AGENT, TX_RULE_GRANTS): into the agent's action
+     * record (AGENT_SERVICE_REFUSED), for the message's agent and pid as
+     * the kernel stamped them. */
+    void (*agent_refused)(void *ctx, uint32_t agent, int64_t pid, int status, const char *what,
+                          const char *rule);
 };
 
 struct ts_job;
@@ -112,16 +118,24 @@ struct ts_client {
     uint32_t conn;                      /* its connection (tx_header.conn) */
     int      port;                      /* SEND to the program's port      */
     uint8_t  watching;                  /* enum tx_watch_mode               */
+    uint32_t agent;                     /* the agent it runs for (0: none)  */
+    uint64_t since;                     /* when it said hello (an order)    */
 };
 
 struct ts_service {
     const struct ts_os *os;
+    /* The message ts_message is handling (K1433: whose refusal to
+     * record); pid 0 and agent 0 between messages. */
+    struct ts_who asking;
+    uint16_t asking_type;
     uint32_t uid;                       /* the person: the only one served */
     struct ts_job *jobs[TX_JOBS_MAX];
     uint32_t job_count;
     uint64_t next_id;
     struct ts_client clients[TX_CLIENTS_MAX];
     uint64_t last_tick_ms;
+    uint64_t last_resume_ms;            /* resume_when_back last looked   */
+    uint64_t hellos;                    /* hellos so far (ts_client.since) */
     /* Counters, for the self-test and `transfer status`. */
     uint64_t refused, served;
     /* The person's Trash: its files folder and the folder above (TR4). */
@@ -130,6 +144,15 @@ struct ts_service {
      * (TR5): the last one read, by number (0: none). */
     uint64_t sums_job;
     struct tj_job sums;
+    /* K1452: what an agent may see. `round` counts messages and ticks;
+     * the grants of agent `sight_agent` read in round `sight_round`
+     * (`sight_ok` false: it isn't running), with their fingerprint. */
+    uint64_t round, sight_round;
+    uint32_t sight_agent;
+    bool     sight_ok;
+    size_t   sight_count;
+    uint64_t sight_print;
+    struct ts_grant sight[TS_GRANTS_MAX];
 };
 
 /* Ready the service for account `uid`, whose Trash keeps its items in

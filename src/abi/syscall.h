@@ -68,7 +68,8 @@ enum syscall_number {
     SYS_FILE_FSTAT    = 26, /* (int handle, struct file_info *out)         -> 0 */
     SYS_DIR_READ      = 27, /* (int handle, struct file_entry *out)        -> 1, or 0 at the end */
     SYS_FILE_STAT     = 28, /* (const char *path, struct file_info *out)   -> 0 */
-    SYS_DIR_CREATE    = 29, /* (const char *path)                          -> 0 */
+    SYS_DIR_CREATE    = 29, /* (const char *path, flags: 0 or FILE_PRIVATE,
+                               made 0700 from the first moment; K1459) -> 0 */
     SYS_FILE_DELETE   = 30, /* (const char *path)                          -> 0 (files) */
     SYS_DIR_DELETE    = 31, /* (const char *path)                          -> 0 (empty directories) */
     SYS_RENAME        = 32, /* (const char *from, const char *to)          -> 0 (same filesystem) */
@@ -170,7 +171,8 @@ enum syscall_number {
      * during the wait gets -EAGAIN at once (LOGIN_WAIT says how long).
      * LOGIN_TRY answers LOGIN_CHANGE_REQUIRED (1) for root with its
      * built-in password: no login until LOGIN_CHANGE(name, old, new) has
-     * set a new one (at least 4 characters, not the built-in one);
+     * set a new one (the rule of src/lib/password_rule.h: at least 8
+     * characters, not a most common one; not the built-in one; K1435);
      * LOGIN_CHANGE logs in like a right LOGIN_TRY. LOGIN_WAIT(name):
      * milliseconds left to wait for that name (login screen and desktop
      * only). */
@@ -380,9 +382,10 @@ enum syscall_number {
                                          * password, logged in, not an
                                          * agent. -EACCES wrong old one,
                                          * -EAGAIN wait, -EINVAL the new one
-                                         * is not acceptable (shorter than
-                                         * LOGIN_NEW_PASSWORD_MIN, or the
-                                         * built-in one)                  */
+                                         * is not acceptable (fewer than 8
+                                         * characters, a most common one,
+                                         * or the built-in one; K1435:
+                                         * lib/password_rule.h)           */
 #define LOGIN_ROOT_DIALOG 11u           /* (NULL, NULL, pid) the session's
                                          * desktop only (K488): the
                                          * /bin/portalk it just started for
@@ -424,9 +427,9 @@ enum syscall_number {
                                          * December 2026, K1401). Checked
                                          * before root's password: -EINVAL
                                          * missing or not the same twice,
-                                         * -ERANGE shorter than
-                                         * LOGIN_NEW_PASSWORD_MIN
-                                         * characters, a control byte or
+                                         * -ERANGE fewer than 8 characters
+                                         * or a most common one (K1435),
+                                         * a control byte or
                                          * root's built-in one (nothing
                                          * counted against root). Kept by
                                          * the kernel and handed to the job
@@ -468,7 +471,14 @@ enum syscall_number {
                                          * who asks, for what, root's password */
 #define LOGIN_READY_FIRST 1
 #define LOGIN_CHANGE_REQUIRED 1         /* LOGIN_TRY: right, but choose a new one first */
-#define LOGIN_NEW_PASSWORD_MIN 4        /* characters, for LOGIN_CHANGE           */
+#define LOGIN_NEW_PASSWORD_MIN 4        /* FROZEN at 4 (v1.lock: the app interface
+                                         * may not change a value). The rule for
+                                         * new passwords is stricter since K1435:
+                                         * PASSWORD_MIN_CHARACTERS (8) and not a
+                                         * most common one (src/lib/
+                                         * password_rule.h); a shorter one is
+                                         * refused with -EINVAL. Don't use this
+                                         * to judge a new password.          */
 #define LOGIN_FLAG_DEFAULT_ROOT 1u      /* root's password is still "toor" (told
                                            only to root, the login screen and
                                            the person logged in, K889) */
@@ -490,6 +500,22 @@ enum syscall_number {
                                          * or at the rescue console (G8)    */
 #define LOGIN_FLAG_ACCOUNTS_UNREADABLE 64u /* the accounts file can't be read:
                                          * the same, until it can be       */
+/* With LOGIN_FLAG_IN_MEMORY only: why no disk was taken for the system
+ * (K1412; the kernel's system disk rule, fs/storage.c). Several may be
+ * set; the login screen says the first in this order. None: no writable
+ * FAT32 volume was offered at all. */
+#define LOGIN_FLAG_DISK_TWINS   128u    /* two disks carry the id of the one
+                                         * Kovalen started from: neither   */
+#define LOGIN_FLAG_DISK_SWAPPED 256u    /* a disk put in for the one this
+                                         * boot took (or it can't be read) */
+#define LOGIN_FLAG_DISK_UNKNOWN 512u    /* Kovalen can't tell which disk it
+                                         * started from (the network, or the
+                                         * boot loader didn't say)         */
+#define LOGIN_FLAG_DISK_ELSEWHERE 1024u /* the FAT32 volumes seen are not on
+                                         * the disk Kovalen started from   */
+#define LOGIN_FLAG_DISK_OUTSIDE 2048u   /* started from a CD/DVD: the volumes
+                                         * seen are not on a disk inside the
+                                         * computer                        */
 struct login_info {
     uint32_t flags;
     uint32_t accounts;                  /* how many there are                  */

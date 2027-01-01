@@ -319,6 +319,19 @@ struct process {
      * before it closed, its mapping added after the look). Only agents'
      * programs take it; before memory_lock. */
     struct mutex       agent_map_lock;
+    /* K1433: the last messages from agents' programs this process took
+     * off a port (the agent and the sender's pid as the kernel stamped
+     * them; agent 0 = an empty slot), each good for ONE "refused by a
+     * service" record (AGENT_SERVICE_REFUSED): a service can only record
+     * a refusal for an agent that really asked it something. Under
+     * agent_senders_lock. */
+#define PROCESS_AGENT_SENDERS 16
+    struct spinlock    agent_senders_lock;
+    struct {
+        uint32_t agent;
+        int64_t  pid;
+    }                  agent_senders[PROCESS_AGENT_SENDERS];
+    uint32_t           agent_senders_next;
     struct port_charge *port_charge;    /* its queued port messages (port.c) */
     struct list_node   regions;
     struct region_tree region_tree; /* the same regions, by address      */
@@ -657,6 +670,12 @@ int  process_spawn_grouped(const char *program, const char *const *argv, size_t 
                            const struct cred *cred, const struct spawn_std *std,
                            const struct spawn_env *env, struct rgroup *group,
                            struct process **out);
+/* K1242: what a new program's signals start as (PROCESS_SPAWN_SIGNALS):
+ * its first thread's mask and the signals at SIGNAL_IGNORE. */
+struct spawn_signals {
+    uint64_t blocked;
+    uint64_t ignored;           /* never SIGKILL: the caller checked */
+};
 /*
  * The same, AS AN AGENT (security/agents.h, docs/AGENTS.md): the new
  * program's cred carries `agent` - or with AGENT_INHERIT, as every other
@@ -677,6 +696,13 @@ int  process_spawn_agent(const char *program, const char *const *argv, size_t ar
                          const struct cred *cred, const struct spawn_std *std,
                          const struct spawn_env *env, struct rgroup *group, uint32_t agent,
                          struct process **out);
+/* The same, the child's signals set as `signals` says (NULL: nothing
+ * blocked, nothing ignored, as every other spawn). */
+int  process_spawn_signals(const char *program, const char *const *argv, size_t argc,
+                           struct process *parent, const char *cwd, unsigned flags,
+                           const struct cred *cred, const struct spawn_std *std,
+                           const struct spawn_env *env, struct rgroup *group, uint32_t agent,
+                           const struct spawn_signals *signals, struct process **out);
 /*
  * The shell of a terminal window (proc/terminal.c, SYS_TERMINAL_OPEN;
  * audit 13): `program` started as every program a process starts -
@@ -989,6 +1015,18 @@ void process_spawns_close(bool closed);
 bool process_spawns_closed(void);
 /* Is `p` a service (struct process: service)? */
 bool process_is_service(const struct process *p);
+/* K1433, AGENT_SERVICE_REFUSED. May p record a refusal in an agent's
+ * action record? Never an agent's program; process 1; a boot image
+ * program started as a service (process_is_service); and the person's
+ * transfer service, the boot image's /bin/transferk (docs/TRANSFERS.md:
+ * the desktop starts it as the person). */
+bool process_may_record_service_refusals(const struct process *p);
+/* p took a message off a port that agent `agent`'s program `pid` sent
+ * (proc/syscall.c): remembered for one refusal record (the oldest of
+ * PROCESS_AGENT_SENDERS forgotten first). */
+void process_agent_message_taken(struct process *p, uint32_t agent, int64_t pid);
+/* Is such a message remembered? It is used up (true) or there is none. */
+bool process_agent_message_use(struct process *p, uint32_t agent, int64_t pid);
 
 /* SYS_WAIT with pid -1 (abi/syscall.h): wait for any child of `me` to
  * end. 0 with a NEW reference to it in *child (still a zombie - the
@@ -1017,6 +1055,12 @@ size_t process_group_signal(int64_t group, int signal, int64_t sender_pid);
 struct rgroup;
 size_t process_rgroup_kill(const struct rgroup *g, const struct cred *who, int64_t sender_pid);
 
+/* Tests (K1560): `hook` (NULL: none) is called by every ending process
+ * right after it handed its children on - to process 1, or let go of
+ * them - with no lock held, in the ending process's last thread. */
+void process_orphans_test_hook(void (*hook)(struct process *p));
+/* Off again, for the test runner (src/test/ktest_knobs.c); true if it was on. */
+bool process_orphans_test_hook_disarm(void);
 /*
  * For the kernel tests only: with a hook set, the end of process 1 calls
  * hook(exit_code) instead of panicking, and process 1 is forgotten (the
@@ -1093,6 +1137,10 @@ int  process_memory_free_range_locked(struct process *p, size_t pages, uintptr_t
  * RAM: the program is ended), -EIO (the file could not be read).
  */
 int  process_handle_fault(struct process *p, uintptr_t address, bool write, bool exec);
+/* K1243: is `address` in a region whose protection refuses this access
+ * (a signal's SIGNAL_FAULT_PROTECTION)? False with no region there. */
+bool process_fault_refused_by_protection(struct process *p, uintptr_t address, bool write,
+                                         bool exec);
 
 /* What a futex at user `address` is keyed by (sync/futex.c): the shared
  * memory object or page cache and the byte offset in it if the word is in

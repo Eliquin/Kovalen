@@ -57,7 +57,7 @@ static int report(const char *word, uint32_t which)
         json_string(&c, "report", text);
         json_bool(&c, "cut", n == -ERANGE);
     } else {
-        command_print(&c, "%s", text);
+        command_print_text(&c, text);     /* the kernel's lines, as laid out */
         if (n == -ERANGE)
             command_print(&c, "(cut: the report is longer than %u bytes)\n", STATS_REPORT_MAX);
     }

@@ -57,7 +57,7 @@ job, and the job goes on:
 | A name already taken at the destination (a conflict) | Set aside, unless the job was started with a rule for conflicts: "keep both" (today's "x (2)"), "replace if older", "replace", or "skip". The default is "ask at the end". |
 | A passing error: the disk dropped and came back, a time-out | Tried again 3 times, after 1, 4 and 16 s. If it still fails, it is set aside. |
 | A lasting error: no permission, a file that can't be read, a name the destination's file system can't hold | Set aside at once, with the reason. |
-| A problem with the **whole job**: the destination is full, or the disk is gone | The job **pauses**, because every file after this one would fail too. It says what is needed ("Free 1.2 GB on usb0"). It goes on by itself when the same disk comes back (diskk already recognises a returning disk), or when the person presses Resume. |
+| A problem with the **whole job**: the destination is full, or the disk is gone | The job **pauses**, because every file after this one would fail too. It says what is needed ("Free 1.2 GB on usb0"). It goes on by itself when the same disk comes back, or when the destination has more room than when it paused (transferk looks every 3 s, with opens and volume questions only, so a job that stays paused doesn't flicker; a job the person paused never goes on by itself), or when the person presses Resume. The same disk is the same volume: type, label, size and serial number, whatever device name it comes back under (audit 16). |
 
 When everything else is done, the job is "waiting for you (N)". The window
 lists the N files, each with its reason and the choices that fit it:
@@ -86,7 +86,13 @@ so a name taken in the meantime becomes a conflict, never an overwrite.
 "Replace" is the one place that replaces: it uses `SYS_FILE_REPLACE`,
 which is atomic. The file's times and permissions are copied (where
 the destination can keep them: FAT has no permissions, and NTFS stays
-read-only). Links are copied as links, never followed.
+read-only). The `.kpart` is private (0600, FILE_PRIVATE) from the step
+that creates it and gets the source's mode only after its data is
+written and synced; a folder the job makes is private (0700, from the
+call that creates it: FILE_BENEATH_MKDIR with FILE_PRIVATE, K1459) while it
+fills and gets its source folder's mode after its contents: a copy is
+never readable by more accounts than the original, at any moment
+(audit 16). Links are copied as links, never followed.
 
 **Fast.**
 - A reader thread and a writer thread share a pipeline of 4 buffers of
@@ -165,8 +171,10 @@ followed by a resume. Rules that the tests settled:
   only Keep both or Skip are offered, and its source is never deleted.
 - Replace with the Trash: the old file is first renamed, confined, to
   the job's hidden name `.kt-JOB-ITEM.old` in the same folder, checked
-  against what the person decided on, and only that name is given to
-  the Trash. A Trash on another volume is not used (the old file is
+  against what the person decided on; then the new file takes the name,
+  and only then is the hidden name given to the Trash (K1451: a failed
+  rename puts the old file back and leaves nothing in the Trash without
+  the job's record of it; a Trash that refuses puts both back). A Trash on another volume is not used (the old file is
   removed once the new one is in place), so a Replace on a USB stick
   never fills the home disk. A file changed at the last instant is put
   back and asked about again. A link is placed the same way.
@@ -332,7 +340,7 @@ go to the owner first (section 11).
 | I2 | FAT keeps times in 2 s steps (1980-2107), so a copy's time never matches an odd-second source | Times are compared at the destination's precision (2 s on FAT, as robocopy /FFT does). A time that can't be set is a warning, not a failure. Ownership comes from C2, not from times |
 | I3 | A pulled stick would set thousands of files aside one by one, or retry each for 21 s | After any error, the job's source and destination roots are probed (stat, `fs_info`, and the volume's identity kept in the job record). A root gone, read-only, or another volume pauses the whole job. A breaker pauses it after 8 destination failures in a row. A job never resumes onto a different volume |
 | I4 | Writes a stick took just before a drop can be lost (K711) | After a drop on the destination, the files done in the minute before it are compared by checksum (their sources still exist) |
-| I5 | Replace follows a link at the destination, and lstat-then-replace races | A link at the destination is never replaced through: it is removed, then the new file is renamed into place. Each decision keeps the size and time it was made on, and they are checked again just before the replace. Kernel requests K2 (a no-follow replace) and K3 (a confined lookup for user space, like the kernel's `vfs_open_beneath`) |
+| I5 | Replace follows a link at the destination, and lstat-then-replace races | A link at the destination is never replaced through: it is removed - only while it is still that link, judged with the removal (FILE_UNLINK_LINK, K1453) - then the new file is renamed into place, never replacing. Each decision keeps the size and time it was made on, and they are checked again just before the replace. Kernel requests K2 (a no-follow replace) and K3 (a confined lookup for user space, like the kernel's `vfs_open_beneath`) |
 | I6 | "Replace all similar" would also replace newer files | A choice for many files is applied as a rule, judged file by file with a fresh lstat ("replace the older ones" replaces only older ones) |
 | I7 | A file that changes while it is copied would be moved anyway | Size and time before and after each file. If they changed, the file is tried again; a move never deletes such a source |
 | I8 | TR4 would put Files' moves on transferk before verify exists (TR5) | Verify moves into TR1/TR2. Until it is there, cross-volume moves keep today's behaviour |
@@ -507,9 +515,9 @@ folder) keeps the folder lock `.lock`, and a second one there stops
    programs): a program that ended without a word gives its place back.
 2. Only the person's own account is served. Another account's hello is
    answered with `TX_RULE_NOT_YOURS` and its port dropped.
-3. An agent of the person may look (hello, list, items, paths, watch),
-   not start or change anything (`TX_RULE_AGENT_LATER`) until TR6
-   brings grants and the person's yes.
+3. An agent of the person may look (hello, list, items, paths, watch)
+   at its own jobs and those inside its folder grants (K1452), ask for a
+   job and control its own (TR6, section 16).
 4. Every message has its exact size and the version; anything else is
    `TX_RULE_BAD_MESSAGE`.
 
@@ -526,7 +534,12 @@ a crash of transferk or a power cut.
 of each source, partitions of one disk counted as one) run one at a time,
 in the order they came. Jobs on different disks run side by side. A job
 is QUEUED, RUNNING, PAUSED, WAITING (only files that wait for the person
-are left), or ended: FINISHED, CANCELLED, FAILED. Ended jobs stay listed
+are left), or ended: FINISHED, CANCELLED, FAILED. A failed job's end is in
+its journal too (`end 3 ERRNO`, K1455), so a restart lists it as failed
+and never runs it again. Memory running short is not a failure: the job
+pauses ("Out of memory", ENOMEM) and the person resumes it; a record lost
+to it in memory is made good on resume by writing the journal whole
+(safe saving), so the journal never has a hole. Ended jobs stay listed
 (their summary only) until forgotten; past 32, the oldest go, with their
 journals.
 
@@ -582,7 +595,11 @@ Before writing to a journal with such a tail, transferk cuts the tail
 away (a safe replace). transferk keeps each job's last seal line as it
 read or wrote it (its mark): a sealed append goes on only from that very
 file - one put back to an older sealed copy while transferk runs is
-refused, as is a file at a new job's number or a journal gone. The
+refused, as is a file at a new job's number or a journal gone. A write
+that reports an error may still have reached the disk whole (a USB or
+ext4 error after the bytes): its seal line is kept as the mark's pending
+one, and a file that ends with it is taken as transferk's own at the
+next append; a reseal whose save reports an error is read back (K1457). The
 program key can change during a session (the encrypted homes opened
 under a session bring a store with a master of its own); transferk asks
 for it again at most once a second while a job writes, and on a change
@@ -961,7 +978,11 @@ fix has a test that fails without it.
    has at most 8 connections (`TX_CONNS_PER_PROGRAM`), an agent's at
    most 2 (`TX_CONNS_PER_AGENT`); at the limit transferk first probes
    that program's places (`TX_EV_ALIVE`) and frees the dead, then
-   refuses with `TX_RULE_TOO_MANY`. Test: service host test.
+   refuses with `TX_RULE_TOO_MANY`. Test: service host test. (Audit 16
+   added: one agent's programs together at most `TX_CONNS_AGENT_ALL`
+   (4), every agent's together `TX_CONNS_AGENTS` (8), and a program of
+   the person's that finds the table full takes the oldest agent's
+   place.)
 3. **Two writers in the Trash.** The desktop's Delete and Photos' Delete
    used fileops' `trash_put`, beside transferk's Trash jobs; both could
    pick one free name, and `trash_put`'s rename replaces, so an item in
@@ -1092,8 +1113,12 @@ job from the ended job's journal, and the original is marked undone.
   is put back from the Trash after its replacement is deleted. Folders
   it made are removed once empty.
 - A move: every item goes back to where it came from, under its old
-  name, if it is unchanged and the old name is free; folders made again.
-  A file a move across disks copied but whose source it never deleted
+  name, if it is unchanged and the old name is free; folders made again,
+  the folder it came from too if it was deleted since (K1456: only the
+  person asks for an undo; the folders are made through the job's own
+  confined file access, and only on the volume the items came from - on
+  another, or with that disk gone, the undo waits, "a folder or disk of
+  this job isn't there"). A file a move across disks copied but whose source it never deleted
   (stopped or cancelled in between, or the source couldn't go) is still
   in the undo (K819): if its old place holds a file byte for byte what
   was copied (the job's sum), the copy is removed - checked as a copy's
@@ -1330,6 +1355,25 @@ day an agent is granted the transfer tool. It fails closed until then.
   has run out (a timed one the kernel hasn't removed yet) counts for
   nothing.
 
+**What an agent sees** (K1452, the owner's rule, 31 December 2026). A
+job's title, paths and file names are the person's. An agent sees the
+jobs it asked for itself (not one read back after a restart: agent
+numbers come again after a boot) and, of the others, only those whose
+every path - each source and the destination (a check's list; a delete
+has none) - is inside its read grants, each looked up from the grant
+as the kernel judges a grant (no link, no other disk on the way). Every
+other job is left out of its list (`TX_LIST`) and its watch
+(`TX_WATCH`: its events, and the counts its answer gives), and asking
+about one by number (`TX_ITEMS`, `TX_PATHS`, `TX_FILES`, `TX_SUMS`,
+`TX_LEFT`, pause, resume, cancel) is refused with `TX_RULE_GRANTS`:
+"That job is outside the agent's folder grants...". An agent that isn't
+running sees only its own. The grants are read afresh for each request
+and each tick (a grant taken back counts from the next one); a job keeps
+its verdict for the grant set it was judged under (its paths never
+change), so the lookups run once per job and grant set. The person's
+programs see every job, as before. Host test
+`test_agent_sees_only_its_share`; transferk --selftest.
+
 **The person's yes.** An accepted request becomes a job in the new
 state `TX_ASKING`: nothing is done, no journal is written, the panel
 counts it and the Transfers window shows "An agent asks to copy ..."
@@ -1518,3 +1562,49 @@ good). Nothing changes for a person who doesn't choose them.
   (nothing). Settings' self-test: the choices written and read back,
   hand-edited values read as off, out-of-range ones refused, both rows
   refusing an agent, and the page's picture (golden "trash").
+
+## 18. Audit 16 (31 December 2026)
+
+A fresh review of transferk, user/transfer and user/fileops (seven medium
+and fourteen low findings, none critical or high) and the shell review's
+cp/mv permissions point. Every point was checked against the code first;
+all seven mediums were true (M7 needs the owner: K1452). Fixed with tests
+(PLAN.md K1450):
+
+- **Permissions, and private while written.** The engine's `.kpart`, and
+  every copy fileops makes (Files, the desktop, `cp -r`, `mv` of a folder,
+  the Trash across volumes), is created private (FILE_PRIVATE, 0600) and
+  gets the source's permission bits only after its data is in; folders
+  are 0700 from their create on (FILE_PRIVATE, K1459) while they fill and get the source folder's mode after their
+  contents. `cp` and `mv` of one file give a new file the source's bits
+  (an existing one keeps its own). Before, every copy was 0644 and every
+  folder the default: a 0600 file moved to another disk became readable
+  by every account. From FAT, exFAT or NTFS, which keep no modes (every
+  file there says 0755 or 0444, from where it is), copies get the
+  ordinary 0644 and 0755. FAT12 and FAT16 follow FAT32's rules in the
+  engine (they had been taken for a volume with links and modes).
+- **Jobs that go on by themselves.** A job paused because its disk went
+  away goes on once the same volume is back; one paused for a full disk
+  once there is more room (section 3). Its engine is closed at such a
+  pause, so the next run opens its folders afresh.
+- **The same stick under another name.** With a serial number, the
+  volume id leaves the device name out ("*"); ids recorded before still
+  match (te_volume_match).
+- **A delete job's busy folder** is tried again on time (it used to end
+  "waiting for you (0)").
+- **Agents' connections** are capped per agent and for all agents; the
+  person's programs always get in.
+- **A job that can never run** (a move onto its own folder, from a
+  journal) ends FAILED with that reason.
+- Smaller: a part-copy of an incomplete move is removed (only what the
+  move made); a cross-volume move syncs each file before the original is
+  deleted; copies open their source without following a link; the
+  Trash's size walk opens folders beneath their parent; long names get a
+  shortened " - Copy" name; volume_same no longer compares free space.
+
+Left as debt rows: K1451 (a Replace's failed rename after the Trash),
+K1452 (what agents may list; since done: section 16, "What an agent
+sees"), K1453 (a link replaced
+by a plain unlink: needs a kernel call), K1454, K1455, K1456, K1457,
+K1458 (a program under a picture's name), K1459 (a private folder made
+in one step; folder times).

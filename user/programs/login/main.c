@@ -440,7 +440,7 @@ static void draw_hint(struct gfx_surface *s)
         static const char *const hints[] = {
             "Type your user name, then Enter",
             "Esc: another user",
-            "At least 4 characters, and not the built-in password",
+            LOGIN_PASSWORD_RULE_SHORT,
             "Type the new password again (Esc: start over)",
         };
         text = hints[step];
@@ -480,11 +480,18 @@ static void draw(void)
     draw_field(s, !busy && field()[0] != '\0' && (step != STEP_PASSWORD || waiting_ms() == 0));
     draw_hint(s);
 
-    if (info.flags & LOGIN_FLAG_IN_MEMORY)
-        gfx_draw_text_in(s, fonts.small, gfx_rect_make(16, s->height - 16 - BUTTON_H,
-                                                       s->width / 2, BUTTON_H),
-                         "No FAT32 disk: accounts and files are kept in memory until shutdown.",
-                         GFX_ALIGN_LEFT, pal.text);
+    /* Accounts in memory: said with the kernel's reason (K1412), wrapped
+     * to half the width, ending where the power buttons end (two lines at
+     * 100 % text, at most four at 150 %: tests/host/login_test.c). */
+    const char *memory = login_memory_line(info.flags);
+    if (memory != NULL) {
+        int32_t h = gfx_text_wrapped_height(fonts.small, memory, s->width / 2);
+        if (h > 4 * fonts.small->line_height)
+            h = 4 * fonts.small->line_height;
+        gfx_draw_text_wrapped(s, fonts.small, gfx_rect_make(16, s->height - 16 - h,
+                                                            s->width / 2, h),
+                              memory, GFX_ALIGN_LEFT, pal.text);
+    }
 
     /* Which build this is, above the power buttons (version.c). */
     login_draw_version(s, s->width - 16, power_rect(0).y - 12);
@@ -624,8 +631,8 @@ static void try_change(void)
     wipe(again);
     if (err == -EINVAL) {
         step = STEP_NEW;
-        say("Choose another one: at least 4 characters, no control characters, and not the "
-            "built-in password.", true);
+        say("Choose another one: " PASSWORD_RULE_TEXT ", no control characters, and not "
+            "the built-in one.", true);
         return;
     }
     if (err == -ENOTREADY) {
@@ -702,9 +709,12 @@ static void go(void)
         try_login();
         return;
     case STEP_NEW:
-        if (strlen(password) < LOGIN_NEW_PASSWORD_MIN || strcmp(password, "toor") == 0) {
+        /* K1481: the rule the kernel and accountk apply (characters, not
+         * bytes; not a common password), refused here before anything is
+         * sent, naming it. */
+        if (!login_new_password_ok(password)) {
             wipe(password);
-            say("Choose another one: at least 4 characters, and not the built-in password.",
+            say("Choose another one: " PASSWORD_RULE_TEXT ", and not the built-in one.",
                 true);
             return;
         }
@@ -1079,17 +1089,23 @@ static void key(const struct input_event *e)
     case KEY_BACKSPACE:
         erase_last(field());
         break;
-    default:
-        if (e->codepoint < 0x20 || e->codepoint == 0x7F || (e->modifiers & (MOD_CTRL | MOD_ALT)))
+    default: {
+        /* kui's rules, AltGr characters included (keys.c, R2-1). */
+        uint32_t text[LOGIN_KEY_TEXT_MAX];
+        size_t n = login_key_text(e, text);
+        if (n == 0)
             return;
-        /* Names are lower case: type "Alice", get "alice". */
-        uint32_t c = e->codepoint;
-        if (step == STEP_NAME && c >= 'A' && c <= 'Z')
-            c += 32;
-        type_into(field(), c);
+        for (size_t i = 0; i < n; i++) {
+            /* Names are lower case: type "Alice", get "alice". */
+            uint32_t c = text[i];
+            if (step == STEP_NAME && c >= 'A' && c <= 'Z')
+                c += 32;
+            type_into(field(), c);
+        }
         if (step != STEP_PASSWORD || waiting_ms() == 0)
             say("", false);
         break;
+    }
     }
     draw();
 }

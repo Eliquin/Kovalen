@@ -46,8 +46,10 @@
  * (a save waits at most LIST_LOCK_WAIT_MS for another's lock: -EBUSY).
  * With encrypted homes root's home is not there at boot; every
  * LIST_LOOK_MS the loop looks whether it came into reach (watch_list)
- * and then reads the list again and stops what it turns off
- * (reread_list) - never a service the system needs.
+ * and then reads the list again and stops what it turns off, dependants
+ * first (reread_list) - never a service the system needs. Once the list
+ * is where it stays (a disk, the opened encrypted homes) the looks stop
+ * (list_settled, K1431): an idle initk then sleeps until an event.
  *
  * SHUTDOWN
  * INIT_MSG_POWER (from root, the foreground program or the kernel's own
@@ -65,6 +67,7 @@
 #include "initk.h"
 #include "abi/init.h"
 #include "settings.h"
+#include "security.h"       /* agent_service_refused (K1433) */
 
 #define OUTPUT_BURST        50          /* log lines per service...       */
 #define OUTPUT_WINDOW_MS    10000       /* ...in this long                */
@@ -80,6 +83,8 @@ struct live {
     int      handle;                    /* process handle, -1 none        */
     int      output;                    /* pipe read end, -1 none         */
     int64_t  group;                     /* 0 none                         */
+    int      rgroup;                    /* its resource group's handle, -1
+                                           none (K1430: only with limits) */
     bool     first_ended;               /* its first process ended        */
     int      first_code;
     uint64_t drain_kill_ms;             /* SIGKILL the leftovers then; 0 sent */
@@ -108,6 +113,7 @@ struct list_place {
 };
 static struct list_place list_place;
 static uint64_t list_looked_ms;
+static bool list_final;                 /* where it stays: no more looks (K1431) */
 static int port = -1;
 static bool shutting_down;
 static bool shutdown_urgent;
@@ -270,9 +276,45 @@ static void forget_live(size_t i)
         handle_close(l->handle);
     if (l->output >= 0)
         handle_close(l->output);
+    if (l->rgroup >= 0)
+        handle_close(l->rgroup);
     memset(l, 0, sizeof *l);
     l->handle = -1;
     l->output = -1;
+    l->rgroup = -1;
+}
+
+/*
+ * A service with limits (K1430) runs in a resource group of its own: the
+ * memory, process and files limits with END ON LIMIT, so the kernel ends
+ * the whole service when one refuses it (check_drained then asks which),
+ * and the CPU cap, which only holds it back. The handle, or the error:
+ * a service whose limits can't be set is not started without them.
+ */
+/* `end`: the group ends when a limit refuses (END ON LIMIT). Not for a
+ * service the kernel never kills (securityk, accountk): the kernel refuses
+ * END ON LIMIT for their group (review of K1430, L4), so their limits are
+ * plain refusals, the error only. */
+static int make_limits_group(const struct initk_service *s, bool end)
+{
+    struct process_rgroup_limits limits = {
+        .memory_bytes = (uint64_t)s->memory_max_mib << 20,
+        .cpu_permille = s->cpu_max_permille,
+    };
+    strlcpy(limits.name, s->name, sizeof limits.name);
+    int group = rgroup_create(&limits);
+    if (group < 0)
+        return group;
+    struct process_rgroup_more_limits more = {
+        .processes_max = s->processes_max, .handles_max = s->files_max,
+        .flags = end ? PROCESS_RGROUP_END_ON_LIMIT : 0,
+    };
+    int err = rgroup_set_more_limits(group, &more);
+    if (err < 0) {
+        handle_close(group);
+        return err;
+    }
+    return group;
 }
 
 static void start_service(size_t i, uint64_t now)
@@ -294,6 +336,18 @@ static void start_service(size_t i, uint64_t now)
     /* Its output and errors: a pipe whose read end the loop watches. */
     int ends[2] = { -1, -1 };
     int err = pipe_create(ends, 0);
+    /* Process 1 must never block on a read (audit 16 L9): a read end that
+     * can't be made non-blocking is not used - the service writes to the
+     * console instead, as without a pipe. Set before the spawn, so the
+     * child never holds a write end nobody reads. */
+    if (err == 0) {
+        err = pipe_set_flags(ends[0], PIPE_NONBLOCK);
+        if (err < 0) {
+            handle_close(ends[0]);
+            handle_close(ends[1]);
+            ends[0] = ends[1] = -1;
+        }
+    }
     if (err < 0)
         log_about(i, INIT_LOG_WARN, "initk: %s: no pipe for its output (%s); it writes to the "
                  "console", s->name, error_name(-err));
@@ -319,10 +373,27 @@ static void start_service(size_t i, uint64_t now)
         .flags = flags, .uid = uid, .gid = gid,
     };
     struct process_spawned spawned;
-    int64_t pid = process_spawn(&request, &spawned);
+    int64_t pid;
+    int group = -1;
+    if (initk_has_limits(s)) {
+        group = make_limits_group(s, !(flags & (PROCESS_SPAWN_PROTECTED |
+                                                PROCESS_SPAWN_ACCOUNT_SERVICE)));
+        if (group < 0) {
+            pid = group;
+            log_about(i, INIT_LOG_FAIL, "initk: %s: its limits can't be set (%s): not started "
+                     "without them", s->name, error_name(-group));
+        } else {
+            struct process_spawn_env in_group = { .spawn = request };
+            pid = rgroup_spawn(&in_group, group, &spawned);
+        }
+    } else {
+        pid = process_spawn(&request, &spawned);
+    }
     if (ends[1] >= 0)
         handle_close(ends[1]);          /* the child has its own now */
     if (pid < 0) {
+        if (group >= 0)
+            handle_close(group);
         if (ends[0] >= 0)
             handle_close(ends[0]);
         if (initk_on_spawn_failed(s, (int)pid, now, &step))
@@ -332,10 +403,9 @@ static void start_service(size_t i, uint64_t now)
     struct live *l = &live[i];
     l->handle = spawned.handle;
     l->group = spawned.group;
+    l->rgroup = group;
     last_group[i] = spawned.group;
-    l->output = ends[0];
-    if (l->output >= 0)
-        pipe_set_flags(l->output, PIPE_NONBLOCK);
+    l->output = ends[0];                /* (non-blocking already) */
     if (initk_on_started(s, pid, now, &step))
         apply(i, &step);
 }
@@ -446,9 +516,16 @@ static bool check_drained(size_t i, uint64_t now)
     if (l->output >= 0)
         read_output(i, now, true);      /* its last words */
     int code = l->first_code;
+    /* Ended by the kernel at one of its limits (K1430)? Then that is
+     * why, not the kill it took. */
+    char cause[INITK_REASON_SIZE / 2];
+    long passed = l->rgroup >= 0 ? rgroup_passed(l->rgroup) : 0;
+    if (passed > 0)
+        initk_limit_text(&registry.services[i], (uint32_t)passed, cause, sizeof cause);
     forget_live(i);
     struct initk_step step;
-    if (initk_on_exit(&registry.services[i], code, now, &step))
+    if (initk_on_exit_because(&registry.services[i], code, passed > 0 ? cause : NULL, now,
+                              &step))
         apply(i, &step);
     return true;
 }
@@ -464,12 +541,15 @@ static void reap(void)
 
 /* ---------------------------------------------------------- requests -- */
 
-/* Who asks: its account and its group, from the kernel. pid 0 is the
- * kernel itself (its console's shutdown). */
-static bool asker(int64_t pid, uint32_t *uid, int64_t *group)
+/* The asker's group, from the kernel (INIT_MSG_READY: is it one of a
+ * starting service's processes?), while it still runs. pid 0 is the
+ * kernel itself (its console's shutdown). Its ACCOUNT is never taken from
+ * the pid: the kernel stamps every message with the sender's uid and
+ * agent as it sent it (SYS_PORT_RECEIVE_WHO), and a pid can be reused by
+ * another account's program once the sender has ended (audit 16). */
+static bool asker_group(int64_t pid, int64_t *group)
 {
     if (pid == 0) {
-        *uid = 0;
         *group = 0;
         return true;
     }
@@ -479,10 +559,8 @@ static bool asker(int64_t pid, uint32_t *uid, int64_t *group)
     struct process_status st;
     bool ok = process_status(h, &st) == 0 && st.state == PROCESS_STATUS_RUNNING;
     handle_close(h);
-    if (ok) {
-        *uid = st.uid;
+    if (ok)
         *group = st.group;
-    }
     return ok;
 }
 
@@ -652,15 +730,44 @@ static void hurry_shutdown(uint64_t now)
              "more", INIT_URGENT_LIMIT_MS / 1000);
 }
 
+static void watch_list(uint64_t now, bool now_please);
+
+/* What an agent may ask of initk (audit 16, AI.md 3.1: narrow, explicit
+ * permissions): only to look. Starting, stopping, restarting, the boot
+ * list, a service's log lines (root's) and the power are the person's -
+ * no agent grant covers them, whoever the agent works for. */
+static bool agent_may(uint32_t op)
+{
+    return op == INIT_MSG_LIST || op == INIT_MSG_STATUS;
+}
+
+static const char *op_name(uint32_t op)
+{
+    switch (op) {
+    case INIT_MSG_READY:   return "ready";
+    case INIT_MSG_ALIVE:   return "alive";
+    case INIT_MSG_START:   return "start";
+    case INIT_MSG_STOP:    return "stop";
+    case INIT_MSG_RESTART: return "restart";
+    case INIT_MSG_ENABLE:  return "enable";
+    case INIT_MSG_DISABLE: return "disable";
+    case INIT_MSG_LOG:     return "log";
+    case INIT_MSG_POWER:   return "power";
+    default:               return "an unknown request";
+    }
+}
+
 static void handle_request(const struct init_request *rq, size_t size,
-                           const struct port_message_info *info, uint64_t now)
+                           const struct port_message_who *info, uint64_t now)
 {
     struct init_reply reply;
     memset(&reply, 0, sizeof reply);
     reply.op = size >= sizeof(uint32_t) ? rq->op : 0;
-    uint32_t uid = UINT32_MAX;
+    /* The account as the kernel stamped it when the message was sent;
+     * PORT_UID_UNKNOWN (UINT32_MAX) is nobody's. */
+    uint32_t uid = info->sender_uid;
     int64_t group = 0;
-    bool known = asker(info->sender_pid, &uid, &group);
+    bool known = asker_group(info->sender_pid, &group);
     int result = 0;
     int i = -1;
     char name[INIT_SERVICE_NAME_SIZE];
@@ -669,19 +776,60 @@ static void handle_request(const struct init_request *rq, size_t size,
         result = -EINVAL;
         goto answer;
     }
+    if (info->sender_agent != 0 && !agent_may(rq->op)) {
+        /* Said with the rule that decided: the record a person (or a log
+         * reader) can see - at most one line a second, so an agent that
+         * keeps asking can't flood the log (the rest are counted). */
+        result = -EACCES;
+        /* Into the agent's own action record too (K1433): `agents
+         * records NAME` shows it beside the kernel's refusals. The
+         * kernel holds it to one record per message the agent sent, so
+         * this is never a way to write into an agent's record unasked. */
+        {
+            char what[AGENT_REFUSAL_WHAT_MAX];
+            char shown_name[INIT_SERVICE_NAME_SIZE];
+            memcpy(shown_name, rq->name, sizeof shown_name);
+            shown_name[sizeof shown_name - 1] = '\0';
+            snprintf(what, sizeof what, "%s%s%s", op_name(rq->op),
+                     shown_name[0] != '\0' ? " of " : "", shown_name);
+            agent_service_refused(info->sender_agent, info->sender_pid, -EACCES, what,
+                                  "services are the person's: only list, status");
+        }
+        static uint64_t said_ms;
+        static unsigned quiet;
+        if (said_ms != 0 && now - said_ms < 1000) {
+            quiet++;
+            goto answer;
+        }
+        said_ms = now != 0 ? now : 1;
+        char shown[INIT_SERVICE_NAME_SIZE];
+        memcpy(shown, rq->name, sizeof shown);
+        shown[sizeof shown - 1] = '\0';
+        for (char *c = shown; *c != '\0'; c++)
+            if ((unsigned char)*c < 0x20 || *c == 0x7f)
+                *c = '?';
+        log_line(INIT_LOG_WARN, "initk: refused %s%s%s from process %ld, agent %u: services "
+                 "are the person's; no agent grant covers them (only list and status)%s",
+                 op_name(rq->op), shown[0] != '\0' ? " of " : "", shown,
+                 (long)info->sender_pid, info->sender_agent,
+                 quiet > 0 ? " (and more refused meanwhile)" : "");
+        quiet = 0;
+        goto answer;
+    }
     memcpy(name, rq->name, sizeof name);
     if (name[sizeof name - 1] != '\0') {
         result = -EINVAL;
         goto answer;
     }
-    if (rq->op != INIT_MSG_LIST && rq->op != INIT_MSG_POWER && rq->op != INIT_MSG_READY) {
+    if (rq->op != INIT_MSG_LIST && rq->op != INIT_MSG_POWER && rq->op != INIT_MSG_READY &&
+        rq->op != INIT_MSG_ALIVE) {
         i = initk_find(&registry, name);
         if (i < 0) {
             result = -ENOENT;
             goto answer;
         }
     }
-    bool root = known && uid == 0;
+    bool root = uid == 0;
     struct initk_step step;
     char why[96];
     switch (rq->op) {
@@ -693,6 +841,19 @@ static void handle_request(const struct init_request *rq, size_t size,
                 result = 0;
                 if (initk_on_ready(&registry.services[k], now, &step))
                     apply(k, &step);
+                break;
+            }
+        }
+        break;
+    }
+    case INIT_MSG_ALIVE: {
+        /* The watchdog's ping (audit 16 M5): from a process of a service's
+         * group, like READY. */
+        result = -EPERM;
+        for (size_t k = 0; known && group > 0 && k < registry.count; k++) {
+            if (live[k].group == group) {
+                result = 0;
+                initk_on_alive(&registry.services[k], now);
                 break;
             }
         }
@@ -739,6 +900,11 @@ static void handle_request(const struct init_request *rq, size_t size,
             result = -EPERM;
             break;
         }
+        /* A change of the list's place since the last look (the homes
+         * opened a moment ago) is taken first: after our own write below
+         * it could not be told from it any more, and the list that came
+         * into reach would not be read this boot (audit 16 L8). */
+        watch_list(now, true);
         result = write_boot_choice(s->name, on);
         char who[48];
         asker_text(info->sender_pid, "the kernel", who, sizeof who);
@@ -773,7 +939,7 @@ static void handle_request(const struct init_request *rq, size_t size,
         }
         if (s->protect && rq->op != INIT_MSG_START) {
             /* S4: nobody stops the protected security service, root
-             * included; only a shutdown does (or securityk=off at boot). */
+             * included; only a shutdown does (or service.securityk=off at boot). */
             result = -EPERM;
             break;
         }
@@ -849,15 +1015,34 @@ answer:
     }
 }
 
+/*
+ * Up to PORT_PASS_MESSAGES requests. The buffer takes the largest message
+ * any port carries (audit 16 H1): a message bigger than the buffer would
+ * be answered -EMSGSIZE and put back at the FRONT of the queue, so one
+ * oversized message from anyone (the port is public) would block every
+ * request behind it and keep the port readable - process 1 spinning for
+ * the rest of the boot. Every size arrives here; handle_request answers
+ * any but a request's own with -EINVAL (and closes what came with it).
+ */
 static void drain_port(uint64_t now)
 {
-    for (unsigned k = 0; k < PORT_PASS_MESSAGES; k++) {
+    static union {
         struct init_request rq;
-        struct port_message_info info;
-        long n = port_receive(port, &rq, sizeof rq, &info, 0);
-        if (n < 0)
-            return;                     /* nothing more now */
-        handle_request(&rq, (size_t)n, &info, now);
+        uint8_t bytes[PORT_MESSAGE_MAX];
+    } in;
+    _Static_assert(sizeof(struct init_request) <= PORT_MESSAGE_MAX, "a request fits a port");
+    for (unsigned k = 0; k < PORT_PASS_MESSAGES; k++) {
+        struct port_message_who info;
+        long n = port_receive_who(port, in.bytes, sizeof in.bytes, &info, 0);
+        if (n < 0) {
+            /* Empty now (-ETIMEDOUT/-EAGAIN), or a failure: never the
+             * same message again and again (it can't be too big). */
+            if (n != -ETIMEDOUT && n != -EAGAIN && n != -EINTR)
+                log_line(INIT_LOG_WARN, "initk: reading a request failed (%s)",
+                         error_name((int)-n));
+            return;
+        }
+        handle_request(&in.rq, (size_t)n, &info, now);
     }
 }
 
@@ -891,8 +1076,10 @@ static void log_problems(void)
     }
 }
 
-/* The boot options, with the old names of service switches turned into
- * the new one (accepted for one version, with a warning). */
+/* The boot options. The old names of the security service's switch
+ * (securityk=off, securityd=off) were accepted for one version and are
+ * gone (K1432): only service.securityk=off turns it off now; the old
+ * words are ordinary unknown options. */
 static void boot_options(char *out, size_t size)
 {
     long n = init_boot_options(out, size);
@@ -900,19 +1087,50 @@ static void boot_options(char *out, size_t size)
         log_line(INIT_LOG_WARN, "initk: can't read the boot options (%s); using none",
                  error_name((int)-n));
         out[0] = '\0';
-        return;
     }
-    static const char *const old[] = { "securityk=off", "securityd=off" };
-    for (size_t k = 0; k < sizeof old / sizeof old[0]; k++) {
-        const char *at = strstr(out, old[k]);
-        bool word = at != NULL && (at == out || at[-1] == ' ') &&
-                    (at[strlen(old[k])] == ' ' || at[strlen(old[k])] == '\0');
-        if (!word)
-            continue;
-        log_line(INIT_LOG_WARN, "initk: the boot option '%s' is now 'service.securityk=off'; "
-                 "the old name will stop working in the next version", old[k]);
-        size_t length = strlen(out);
-        snprintf(out + length, size - length, " service.securityk=off");
+}
+
+/*
+ * Services a re-read list left out while they ran (K1432), stopped
+ * dependants first: one is stopped only once every service that needs it
+ * has ended (initk_may_stop_leaving), so a service and one that needs it
+ * never get SIGTERM in the same pass. Looked at after the re-read and
+ * each turn of the loop (a dependant's end wakes it); a shutdown takes
+ * over from here.
+ */
+static bool leaving[INITK_SERVICES_MAX];
+static char leaving_why[INITK_SERVICES_MAX][INITK_REASON_SIZE];
+
+static void stop_leaving(uint64_t now)
+{
+    if (shutting_down)
+        return;
+    /* A stop can let the next one go in the same turn (a dependant that
+     * was only waiting to restart is stopped at once): round again, at
+     * most once per service. */
+    bool stopped = true;
+    for (size_t round = 0; stopped && round <= registry.count; round++) {
+        stopped = false;
+        for (size_t i = 0; i < registry.count; i++) {
+            if (!leaving[i])
+                continue;
+            struct initk_service *s = &registry.services[i];
+            enum initk_state state = s->run.state;
+            if (state == INITK_STOPPED || state == INITK_FAILED) {
+                leaving[i] = false;     /* ended */
+                continue;
+            }
+            /* Ending already (nothing to wait for: it ends as stopped), or
+             * nothing that needs it runs any more: stopped now. */
+            if (state != INITK_STOPPING && !initk_may_stop_leaving(&registry, i))
+                continue;               /* what needs it still runs */
+            struct initk_step step;
+            if (initk_on_stop_request(s, leaving_why[i], now, &step))
+                apply(i, &step);
+            log_about(i, INIT_LOG_INFO, "initk: %s: stopped: %s", s->name, leaving_why[i]);
+            leaving[i] = false;         /* asked once; its end needs nothing more */
+            stopped = true;
+        }
     }
 }
 
@@ -920,9 +1138,9 @@ static void boot_options(char *out, size_t size)
  * Root's list came into reach after the boot (K148): the encrypted homes
  * opened at the first login, or a disk with the homes came. Read it
  * again and stop what it turns off now - and what needs that - as if
- * root had stopped them; never a service the system needs (initk_reread_
- * overrides marks none). Looked at every LIST_LOOK_MS; our own writes
- * don't count (look_at_list after them).
+ * root had stopped them, dependants first (stop_leaving); never a service
+ * the system needs (initk_reread_overrides marks none). Looked at every
+ * LIST_LOOK_MS; our own writes don't count (look_at_list after them).
  */
 static void reread_list(uint64_t now)
 {
@@ -943,25 +1161,36 @@ static void reread_list(uint64_t now)
             s->exclusion = before[i];
             continue;
         }
-        char why[INITK_REASON_SIZE];
         if (s->exclusion == INITK_DISABLED)
-            snprintf(why, sizeof why, "disabled at boot in %s.conf", INITK_OVERRIDES_DOMAIN);
+            snprintf(leaving_why[i], sizeof leaving_why[i], "disabled at boot in %s.conf",
+                     INITK_OVERRIDES_DOMAIN);
         else
-            strlcpy(why, s->excluded_why, sizeof why);
-        enum initk_state state = s->run.state;
-        struct initk_step step;
-        bool runs = state == INITK_STARTING || state == INITK_READY ||
-                    state == INITK_STOPPING || state == INITK_WAITING;
-        if (initk_on_stop_request(s, why, now, &step))
-            apply(i, &step);
-        if (runs)
-            log_about(i, INIT_LOG_INFO, "initk: %s: stopped: %s", s->name, why);
+            strlcpy(leaving_why[i], s->excluded_why, sizeof leaving_why[i]);
+        s->run.wanted = false;          /* no restart meanwhile */
+        leaving[i] = true;
     }
+    stop_leaving(now);
 }
 
-static void watch_list(uint64_t now)
+/*
+ * Is the list where it stays for this boot (K1431)? On a disk, or on the
+ * opened encrypted homes, it can't come into reach any more - it is in
+ * reach, and only our own writes change it - so the loop stops waking
+ * every LIST_LOOK_MS to look. Homes in memory (a disk with them may still
+ * come) or still locked: looked at on. In a test run the test's folder
+ * stands for the locked homes until the list appears in it.
+ */
+static bool list_settled(const struct list_place *p)
 {
-    if (shutting_down || now - list_looked_ms < LIST_LOOK_MS)
+    if (test_mode)
+        return p->file;
+    uint8_t kind = initk_boot_list_kind(p->known, p->device, false);
+    return kind == INIT_BOOT_LIST_DISK || kind == INIT_BOOT_LIST_ENCRYPTED;
+}
+
+static void watch_list(uint64_t now, bool now_please)
+{
+    if (shutting_down || (!now_please && (list_final || now - list_looked_ms < LIST_LOOK_MS)))
         return;
     list_looked_ms = now;
     struct list_place p;
@@ -971,6 +1200,8 @@ static void watch_list(uint64_t now)
     list_place = p;
     if (changed && p.file)
         reread_list(now);
+    if (list_settled(&p))
+        list_final = true;
 }
 
 /* --------------------------------------------------------- the loop -- */
@@ -983,6 +1214,7 @@ int initk_process_one(const char *dir, bool test)
     for (size_t k = 0; k < INITK_SERVICES_MAX; k++) {
         live[k].handle = -1;
         live[k].output = -1;
+        live[k].rgroup = -1;
     }
     log_line(INIT_LOG_INFO, "initk: process %ld, the service manager, is running",
              (long)getpid());
@@ -1002,6 +1234,7 @@ int initk_process_one(const char *dir, bool test)
              INITK_OVERRIDES_DOMAIN);
     look_at_list(&list_place);          /* a change later: it came into reach */
     list_looked_ms = uptime_ms();
+    list_final = list_settled(&list_place);
     initk_load_overrides(&registry, overrides_path);
     initk_prepare(&registry, options);
     log_problems();
@@ -1042,10 +1275,12 @@ int initk_process_one(const char *dir, bool test)
     static int item_service[1 + 2 * INITK_SERVICES_MAX];
     static bool item_is_output[1 + 2 * INITK_SERVICES_MAX];
     bool powered = false;
+    unsigned power_tries = 0;           /* INIT_POWER asked, and refused */
     for (;;) {
         uint64_t now = uptime_ms();
         collect_service_lines();
-        watch_list(now);
+        watch_list(now, false);
+        stop_leaving(now);
 
         /* Start what may start; fail what never can. A start can make
          * another service startable in the same turn (a service that is
@@ -1081,22 +1316,45 @@ int initk_process_one(const char *dir, bool test)
                     apply(i, &step);
             }
             bool all = initk_all_stopped(&registry);
-            if (all || now >= shutdown_deadline_ms) {
-                if (!all)
+            /* After a refused switch-off, the deadline is the next try. */
+            if (power_tries > 0 ? now >= shutdown_deadline_ms
+                                : all || now >= shutdown_deadline_ms) {
+                if (power_tries == 0 && !all)
                     log_line(INIT_LOG_WARN, "initk: the services did not all stop within %d s; "
                              "switching off all the same",
                              (shutdown_urgent ? INIT_URGENT_LIMIT_MS : SHUTDOWN_LIMIT_MS) / 1000);
-                else
+                else if (power_tries == 0)
                     log_line(INIT_LOG_OK, "initk: every service stopped");
                 if (test) {
                     log_line(INIT_LOG_INFO, "initk: test run over (--test): not switching off");
                     exit(0);
                 }
                 err = init_power(shutdown_action);
-                if (err < 0)
-                    log_line(INIT_LOG_FAIL, "initk: the kernel refused to switch off: %s",
+                power_tries++;
+                switch (initk_power_after(err, power_tries)) {
+                case INITK_POWER_DONE:
+                    if (err < 0)
+                        log_line(INIT_LOG_INFO, "initk: the kernel is switching off already "
+                                 "(%s)", error_name(-err));
+                    powered = true;
+                    break;
+                case INITK_POWER_AGAIN:
+                    log_line(INIT_LOG_WARN, "initk: the kernel refused to switch off (%s); "
+                             "trying again in %d s (try %u of %d)", error_name(-err),
+                             INITK_POWER_RETRY_MS / 1000, power_tries, INITK_POWER_TRIES);
+                    shutdown_deadline_ms = now + INITK_POWER_RETRY_MS;
+                    break;
+                case INITK_POWER_RESCUE: {
+                    char reason[INIT_LOG_LINE_MAX];
+                    snprintf(reason, sizeof reason, "the services are stopped, but the kernel "
+                             "refused to switch off %d times (%s)", INITK_POWER_TRIES,
                              error_name(-err));
-                powered = true;
+                    log_line(INIT_LOG_FAIL, "initk: %s; opening the rescue console", reason);
+                    init_rescue(reason);
+                    powered = true;
+                    break;
+                }
+                }
             }
         }
 
@@ -1134,7 +1392,8 @@ int initk_process_one(const char *dir, bool test)
                          : deadline <= now ? 0 : deadline - now;
         if (draining && (timeout == TIMEOUT_FOREVER || timeout > REAP_FALLBACK_MS / 10))
             timeout = REAP_FALLBACK_MS / 10;    /* a group's count has no event */
-        if (!shutting_down && (timeout == TIMEOUT_FOREVER || timeout > LIST_LOOK_MS))
+        if (!shutting_down && !list_final &&
+            (timeout == TIMEOUT_FOREVER || timeout > LIST_LOOK_MS))
             timeout = LIST_LOOK_MS;             /* root's list: no event either */
         if (count == 0) {
             sleep_ms(timeout == TIMEOUT_FOREVER ? 1000 : timeout);

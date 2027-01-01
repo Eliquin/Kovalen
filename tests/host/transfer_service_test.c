@@ -548,6 +548,8 @@ static void svc_world(void)
 
 /* ============================================================== tests */
 
+static void wait_gate(void);
+
 static void test_who_may_ask(void)
 {
     svc_world();
@@ -619,7 +621,9 @@ static void test_who_may_ask(void)
         many[i] = program(&s, ME, 0, 1000 + i);
         ok += hello(&many[i]) == 0;
     }
-    CHECK(ok == TX_CLIENTS_MAX - 2);    /* p and agent hold two places */
+    /* p holds a place; the agent's made way for the person's program
+     * (audit 16, r3 M6). */
+    CHECK(ok == TX_CLIENTS_MAX - 1);
     CHECK(last.status == -EBUSY && last.rule == TX_RULE_TOO_MANY);
 
     /* A program that went (its port hangs up) is dropped at the next send. */
@@ -850,6 +854,19 @@ static void test_pause_resume_cancel(void)
     if (paused == 0) {
         CHECK(state_of(&p, second, NULL) == TX_PAUSED || state_of(&p, second, NULL) == TX_RUNNING);
         CHECK(reaches(&p, first, TX_FINISHED));
+        /* Paused while running (the first was done already), the pause
+         * is taken when its thread next looks: wait for it to be paused,
+         * or finished first (K1528: looked at once, a pause still on its
+         * way was missed, and the job then waited paused for ever). */
+        for (int i = 0; i < 5000; i++) {
+            uint8_t st = state_of(&p, second, NULL);
+            if (st == TX_PAUSED || st == TX_FINISHED)
+                break;
+            now += 50;
+            ts_tick(&s);
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, NULL);
+        }
         if (state_of(&p, second, NULL) == TX_PAUSED) {
             CHECK(marked_paused(second));
             CHECK(control(&p, TX_PAUSE, second) == -EINVAL);    /* already */
@@ -863,9 +880,16 @@ static void test_pause_resume_cancel(void)
     /* Cancel a queued job: it ends CANCELLED, its journal says so. */
     put_dir("/b/src");
     put_file("/b/src/x.txt", "x", 1);
+    /* Its thread held before it runs (K1521): a one-file job can finish
+     * between the answer to JOB_NEW (which starts it at once on a free
+     * disk) and the cancel, which the test must not bet on. */
     uint64_t third;
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
     CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/b/src", &third) == 0);
+    wait_gate();
     CHECK(control(&p, TX_CANCEL, third) == 0);
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
     CHECK(reaches(&p, third, TX_CANCELLED));
     CHECK(control(&p, TX_CANCEL, third) == -EINVAL);
     ts_stop(&s);
@@ -893,9 +917,15 @@ static void test_restart_resumes(void)
     put_dir("/b/src");
     put_file("/b/src/y.txt", "y", 1);
     /* Jobs made, then transferk stops before they start (no tick). */
+    /* Its thread held before it runs (K1521): started at once on a free
+     * disk, a small job could finish before the pause came. */
     uint64_t a, b;
+    __atomic_store_n(&gate_hit, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&thread_hold, 1, __ATOMIC_RELEASE);
     CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &a) == 0);
-    CHECK(control(&p, TX_PAUSE, a) == 0);    /* running or queued: either pauses */
+    wait_gate();
+    CHECK(control(&p, TX_PAUSE, a) == 0);    /* running: the pause is taken when it starts */
+    __atomic_store_n(&thread_hold, 0, __ATOMIC_RELEASE);
     ts_stop(&s);
     /* b: written by hand as another account's job, in our folder. */
     struct tj_job other;
@@ -1429,7 +1459,10 @@ static void test_per_file_buttons(void)
             other[others++] = f->item;
     }
     CHECK(folder != TJ_NONE && first != TJ_NONE && others == 2);
-    CHECK(files(&agent, job, 0, TX_FILTER_LEFT) == 0);         /* agents may look */
+    /* K1452: an agent sees only its own jobs and those inside its folder
+     * grants (this service has none for it): the person's job is not
+     * its to look at, by number either. */
+    CHECK(files(&agent, job, 0, TX_FILTER_LEFT) == -EPERM && last.rule == TX_RULE_GRANTS);
     /* Refusals, each with its rule. */
     CHECK(file_act(&agent, job, first, TX_FILE_STOP) == -EPERM && last.rule == TX_RULE_AGENT);
     CHECK(file_act(&p, job, folder, TX_FILE_SKIP) == -EINVAL && last.rule == TX_RULE_NOT_ALLOWED);
@@ -2419,7 +2452,8 @@ static void test_undo_in_service(void)
     struct prog agent = program(&s, ME, 7, PID + 1);
     CHECK(hello(&agent) == 0);
     CHECK(job_ref(&agent, TX_UNDO, copy, 0) == -EPERM && last.rule == TX_RULE_AGENT);
-    CHECK(job_ref(&agent, TX_SUMS, copy, 0) == 0);              /* (reading is fine) */
+    /* K1452: reading the person's job outside its grants: refused. */
+    CHECK(job_ref(&agent, TX_SUMS, copy, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
     ts_stop(&s);
 
     /* A restart keeps the marks: undone, and what each undo undoes. */
@@ -2483,7 +2517,8 @@ static void test_undo_in_service(void)
     }
     struct prog looker = program(&s, ME, 7, PID + 2);
     CHECK(hello(&looker) == 0);
-    CHECK(job_ref(&looker, TX_LEFT, lu, 0) == 0);               /* (reading is fine) */
+    /* K1452: the person's job, outside the agent's grants: not its to read. */
+    CHECK(job_ref(&looker, TX_LEFT, lu, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
     ts_stop(&s);
     /* ... and after a restart (the journal again). */
     CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
@@ -2723,6 +2758,27 @@ static bool f_agents_may_ask(void *ctx)
     return agents_ask;
 }
 
+/* K1433: what the service put into agents' action records. */
+static struct {
+    unsigned count;
+    uint32_t agent;
+    int64_t  pid;
+    int      status;
+    char     what[96], rule[96];
+} refused_rec;
+
+static void f_agent_refused(void *ctx, uint32_t agent, int64_t pid, int status,
+                            const char *what, const char *rule)
+{
+    (void)ctx;
+    refused_rec.count++;
+    refused_rec.agent = agent;
+    refused_rec.pid = pid;
+    refused_rec.status = status;
+    snprintf(refused_rec.what, sizeof refused_rec.what, "%s", what);
+    snprintf(refused_rec.rule, sizeof refused_rec.rule, "%s", rule);
+}
+
 static void grants_are(const char *read, const char *write)
 {
     agent_table_n = 0;
@@ -2743,6 +2799,8 @@ static void test_agent_jobs(void)
     os.agent_folders = f_agent_folders;
     os.beneath = f_beneath;
     os.agents_may_ask = f_agents_may_ask;
+    os.agent_refused = f_agent_refused;
+    memset(&refused_rec, 0, sizeof refused_rec);
     agent_alive = true;
     agents_ask = true;
     grants_are("/a/src", NULL);
@@ -2758,6 +2816,11 @@ static void test_agent_jobs(void)
     /* Outside its grants: the destination isn't written by any. */
     CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == -EACCES &&
           last.rule == TX_RULE_GRANTS && strstr(last.text, "write grants") != NULL);
+    /* ...and into the agent's action record (K1433): its agent and pid. */
+    CHECK(refused_rec.count == 1 && refused_rec.agent == 9 && refused_rec.pid == PID + 1 &&
+          refused_rec.status == -EACCES &&
+          strcmp(refused_rec.what, "transfers: a new job") == 0 &&
+          strstr(refused_rec.rule, "folder grants") != NULL);
     /* A move takes its source away: a read grant is not enough. */
     grants_are("/a/src", "/a/dst");
     CHECK(job_new(&a, TJ_MOVE, TJ_ASK, "/a/dst", "/a/src/one.txt", &job) == -EACCES &&
@@ -2813,8 +2876,16 @@ static void test_agent_jobs(void)
           strstr(r.text, "waits for your yes") != NULL);
     CHECK(!exists("/a/dst/src") && jfile(job, false) == NULL);   /* memory only */
     /* Only the person answers; nothing else moves it. */
+    unsigned before = refused_rec.count;
     CHECK(control(&a, TX_ALLOW, job) == -EPERM && last.rule == TX_RULE_AGENT);
-    CHECK(control(&other, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_AGENT);
+    CHECK(refused_rec.count == before + 1 && strcmp(refused_rec.what, "transfers: allow a job") == 0 &&
+          strstr(refused_rec.rule, "only the person") != NULL);
+    /* The person's own refusals are no agent's record. */
+    before = refused_rec.count;
+    CHECK(control(&p, TX_RESUME, job) == -EINVAL);
+    CHECK(refused_rec.count == before);
+    /* (Agent 5 isn't running: it sees none of another's jobs, K1452.) */
+    CHECK(control(&other, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_GRANTS);
     CHECK(control(&p, TX_RESUME, job) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     CHECK(job_ref(&p, TX_CANCEL_REMOVE, job, 0) == -EINVAL && last.rule == TX_RULE_NOT_NOW);
     CHECK(job_ref(&p, TX_SUMS, job, 0) == -EINVAL);
@@ -2922,9 +2993,12 @@ static void test_agent_jobs(void)
     CHECK(control(&a, TX_RESUME, job) == -EPERM && last.rule == TX_RULE_AGENT);
     /* Its own job it may pause and cancel; not another's. */
     uint64_t mine = job;
-    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0);
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst", "/a/src", &job) == 0);
     CHECK(control(&a, TX_CANCEL, job) == -EPERM && last.rule == TX_RULE_AGENT);
     CHECK(reaches(&p, job, TX_FINISHED));
+    drop(find("/a/dst/src/one.txt"));
+    drop(find("/a/dst/src/two.txt"));
+    drop(find("/a/dst/src"));
     CHECK(control(&a, TX_CANCEL, mine) == 0 && reaches(&p, mine, TX_CANCELLED));
     /* K818: its grant taken back while its job runs: the job is held at
      * the next tick, not when it ends, and only the person resumes it. */
@@ -3006,6 +3080,12 @@ static void test_agent_jobs(void)
         ts_tick(&s);
     }
     CHECK(state_of(&p, 60, &r) == TX_PAUSED && r.agent == 9 && marked_paused(60));
+    /* Read back, an agent's job is no longer its own (K1452): outside
+     * its grants it doesn't see it; inside them it sees it, and still
+     * can't control it. */
+    CHECK(control(&a, TX_CANCEL, 61) == -EPERM && last.rule == TX_RULE_GRANTS &&
+          state_of(&a, 61, NULL) == 0 && state_of(&p, 61, NULL) == TX_FINISHED);
+    grants_are("/a/srcx", "/b/dst");
     CHECK(control(&a, TX_CANCEL, 61) == -EPERM && last.rule == TX_RULE_AGENT &&
           strstr(last.text, "isn't this agent's") != NULL);
     /* The table is full: an agent's ask pushes out none of the person's
@@ -3017,6 +3097,260 @@ static void test_agent_jobs(void)
     ts_stop(&s);
     answer(&p, 0);
     CHECK(shms_open() == 0);
+}
+
+/* K1452 (owner's rule): an agent lists, watches and asks about only the
+ * jobs it asked for itself and those whose every path is inside its
+ * folder grants (looked up as the kernel judges a grant: no link on the
+ * way). The rest of the person's jobs - their titles, paths and names -
+ * are left out of its list and its watch, and asked about by number are
+ * refused with TX_RULE_GRANTS. The person's programs see every job. */
+static bool progress_for(struct prog *p, uint64_t job)
+{
+    struct port *q = port_of(p->port);
+    for (int k = 0; k < q->count; k++) {
+        struct tx_progress pr;
+        if (q->inbox[k].size != sizeof pr)
+            continue;
+        memcpy(&pr, q->inbox[k].data, sizeof pr);
+        if (pr.header.type == TX_EV_PROGRESS && pr.job == job)
+            return true;
+    }
+    return false;
+}
+
+static void test_agent_sees_only_its_share(void)
+{
+    svc_world();
+    struct ts_os os = fake_os;
+    os.agent_folders = f_agent_folders;
+    os.beneath = f_beneath;
+    os.agents_may_ask = f_agents_may_ask;
+    agent_alive = true;
+    agents_ask = true;
+    grants_are("/a/src", "/a/dst");
+    put_dir("/a/dst/real");
+    struct node *ln = make("/a/dst/ln", TJ_LINK);       /* a link inside a grant */
+    CHECK(ln != NULL);
+    if (ln != NULL)
+        snprintf(ln->target, TJ_PATH_MAX, "%s", "/b/dst");
+    struct ts_service s;
+    CHECK(ts_init(&s, &os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    struct prog a = program(&s, ME, 9, PID + 1);
+    CHECK(hello(&p) == 0 && hello(&a) == 0);
+    /* The agent watches every job from the start. */
+    struct tx_watch w = { .header = { .type = TX_WATCH }, .on = TX_WATCH_ALL };
+    CHECK(ask(&a, &w, sizeof w, -1) == 0);
+
+    uint64_t outside, inside, linked, own;
+    /* The person's job to another disk: not the agent's to see. */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &outside) == 0);
+    /* Every path inside its grants: it sees it. */
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/a/dst/real", "/a/src/one.txt", &inside) == 0);
+    /* Inside by name, but through a link: not inside as the kernel judges. */
+    CHECK(job_new(&p, TJ_CHECK, TJ_ASK, "/a/dst/ln/list.b2", "/a/src", &linked) == 0);
+    /* Its own job, allowed by the person. */
+    CHECK(job_new(&a, TJ_COPY, TJ_ASK, "/a/dst", "/a/src/two.txt", &own) == 0);
+    own = last.job;
+    CHECK(control(&p, TX_ALLOW, own) == 0);
+    CHECK(reaches(&p, outside, TX_FINISHED) && reaches(&p, inside, TX_FINISHED) &&
+          reaches(&p, own, TX_FINISHED));
+    for (int i = 0; i < 5; i++) {
+        now += 300;
+        ts_tick(&s);
+    }
+    /* Its watch told it of its share only. */
+    CHECK(!progress_for(&a, outside) && !progress_for(&a, linked));
+    CHECK(progress_for(&a, inside) && progress_for(&a, own));
+    /* Its list: the same. */
+    CHECK(state_of(&a, outside, NULL) == 0 && state_of(&a, linked, NULL) == 0);
+    CHECK(state_of(&a, inside, NULL) == TX_FINISHED && state_of(&a, own, NULL) == TX_FINISHED);
+    /* The person sees everything. */
+    CHECK(state_of(&p, outside, NULL) == TX_FINISHED && state_of(&p, linked, NULL) != 0);
+    /* By number: refused with the rule, every read. */
+    CHECK(job_ref(&a, TX_PATHS, outside, 0) == -EPERM && last.rule == TX_RULE_GRANTS &&
+          strstr(last.text, "folder grants") != NULL);
+    CHECK(job_ref(&a, TX_ITEMS, outside, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(job_ref(&a, TX_SUMS, linked, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(job_ref(&a, TX_LEFT, outside, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(files(&a, outside, 0, TX_FILTER_TOPS) == -EPERM && last.rule == TX_RULE_GRANTS);
+    CHECK(job_ref(&a, TX_PATHS, inside, 0) == 0 && job_ref(&a, TX_PATHS, own, 0) == 0);
+    CHECK(files(&a, inside, 0, TX_FILTER_TOPS) == 0);
+    /* A watch turned on now is told of its share only, and says so. */
+    CHECK(ask(&a, &w, sizeof w, -1) == 0 && last.count == 2 && last.next == 2);
+    /* Its grants taken back: only its own job is left in its sight. */
+    grants_are(NULL, NULL);
+    CHECK(state_of(&a, inside, NULL) == 0 && state_of(&a, own, NULL) == TX_FINISHED);
+    CHECK(job_ref(&a, TX_PATHS, inside, 0) == -EPERM && last.rule == TX_RULE_GRANTS);
+    /* ... and given again: back. */
+    grants_are("/a/src", "/a/dst");
+    CHECK(state_of(&a, inside, NULL) == TX_FINISHED);
+    /* An agent that isn't running sees its own jobs, no other. */
+    agent_alive = false;
+    CHECK(state_of(&a, inside, NULL) == 0 && state_of(&a, own, NULL) == TX_FINISHED);
+    agent_alive = true;
+    ts_stop(&s);
+    answer(&p, 0);
+    answer(&a, 0);
+    CHECK(shms_open() == 0);
+}
+
+/* Audit 16, r3 M4: a job that paused itself because its disk went away
+ * goes on by itself once the same disk is back (its folders opened
+ * afresh: the old handles died with the disk), and one paused for a full
+ * disk once there is room - as its text and docs/TRANSFERS.md promise.
+ * While the disk is still away it stays paused, without flickering. */
+static void test_goes_on_when_the_disk_is_back(void)
+{
+    svc_world();
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    /* Pulled out in the middle: held at the second file, the disk goes. */
+    gate("two.txt");
+    uint64_t job;
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst", "/a/src", &job) == 0);
+    ts_tick(&s);
+    wait_gate();
+    disk_gone("/b");
+    gate(NULL);
+    CHECK(reaches(&p, job, TX_PAUSED));
+    struct tx_job_record rec;
+    CHECK(state_of(&p, job, &rec) == TX_PAUSED && rec.pause_error == ENODEV);
+    CHECK(!marked_paused(job));                 /* a restart goes on too */
+    for (int i = 0; i < 10; i++) {              /* 40 s away: still paused */
+        now += 4000;
+        ts_tick(&s);
+        CHECK(state_of(&p, job, NULL) == TX_PAUSED);
+    }
+    disk_gone(NULL);                            /* plugged in again */
+    CHECK(reaches(&p, job, TX_FINISHED));
+    CHECK(text_of("/b/dst/src/two.txt") != NULL && strcmp(text_of("/b/dst/src/two.txt"), "two") == 0);
+    /* Paused by the person: never goes on by itself. */
+    uint64_t mine;
+    put_dir("/b/dst2");
+    gate("one.txt");
+    CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst2", "/a/src", &mine) == 0);
+    ts_tick(&s);
+    wait_gate();
+    CHECK(control(&p, TX_PAUSE, mine) == 0);
+    gate(NULL);
+    CHECK(reaches(&p, mine, TX_PAUSED));
+    for (int i = 0; i < 5; i++) {
+        now += 4000;
+        ts_tick(&s);
+    }
+    CHECK(state_of(&p, mine, NULL) == TX_PAUSED);
+    CHECK(control(&p, TX_CANCEL, mine) == 0 && reaches(&p, mine, TX_CANCELLED));
+    /* A full disk: paused, then room is made. */
+    struct volume_conf *b = NULL;
+    for (int i = 0; i < VOLUMES; i++)
+        if (strcmp(volumes[i].prefix, "/b") == 0)
+            b = &volumes[i];
+    CHECK(b != NULL);
+    if (b != NULL) {
+        b->v.free_bytes = 2;
+        put_dir("/b/dst3");
+        uint64_t full;
+        CHECK(job_new(&p, TJ_COPY, TJ_ASK, "/b/dst3", "/a/src", &full) == 0);
+        CHECK(reaches(&p, full, TX_PAUSED));
+        CHECK(state_of(&p, full, &rec) == TX_PAUSED && rec.pause_error == ENOSPC);
+        for (int i = 0; i < 5; i++) {
+            now += 4000;
+            ts_tick(&s);
+            CHECK(state_of(&p, full, NULL) == TX_PAUSED);
+        }
+        b->v.free_bytes = 1ull << 40;
+        CHECK(reaches(&p, full, TX_FINISHED));
+    }
+    ts_stop(&s);
+}
+
+/* Audit 16, r3 M6: an agent with many programs can't take every
+ * connection: TX_CONNS_AGENT_ALL for one agent, TX_CONNS_AGENTS for all
+ * agents; and a program of the person's that finds the table full takes
+ * the oldest agent's place - the person can always see and stop jobs. */
+static void test_agents_cannot_fill_the_table(void)
+{
+    svc_world();
+    last_attach = -1;
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    /* Agent 7: 16 programs of 2 connections each: only its share. */
+    unsigned in = 0;
+    for (unsigned i = 0; i < 16; i++)
+        for (unsigned k = 0; k < 2; k++) {
+            struct prog a = program(&s, ME, 7, 1000 + i);
+            a.conn = k;
+            int r = hello(&a);
+            if (r == 0)
+                in++;
+            else
+                CHECK(r == -EBUSY && last.rule == TX_RULE_TOO_MANY);
+        }
+    CHECK(in == TX_CONNS_AGENT_ALL);
+    /* Other agents: until all agents together hold TX_CONNS_AGENTS. */
+    unsigned agents = in;
+    for (uint32_t agent = 8; agent < 8 + TX_CONNS_AGENTS; agent++) {
+        struct prog a = program(&s, ME, agent, 2000 + agent);
+        if (hello(&a) == 0)
+            agents++;
+    }
+    CHECK(agents == TX_CONNS_AGENTS);
+    /* The person's programs fill the rest of the table... */
+    unsigned person = 0;
+    for (unsigned i = 0; i < TX_CLIENTS_MAX - TX_CONNS_AGENTS; i++) {
+        struct prog p = program(&s, ME, 0, 3000 + i);
+        person += hello(&p) == 0;
+    }
+    CHECK(person == TX_CLIENTS_MAX - TX_CONNS_AGENTS);
+    /* ... and one more still gets in, in an agent's place. */
+    struct prog late = program(&s, ME, 0, 4000);
+    CHECK(hello(&late) == 0);
+    unsigned agent_conns = 0;
+    for (int i = 0; i < TX_CLIENTS_MAX; i++)
+        agent_conns += s.clients[i].used && s.clients[i].agent != 0;
+    CHECK(agent_conns == TX_CONNS_AGENTS - 1);
+    /* An agent finds no place now. */
+    struct prog more = program(&s, ME, 99, 5000);
+    CHECK(hello(&more) == -EBUSY);
+    ts_stop(&s);
+}
+
+/* Audit 16, r3 L4: a job that can never run (here a move onto its own
+ * folder, from a journal: the rules at ask time refuse it) ends FAILED
+ * with that reason, not paused for ever as "can't be opened". */
+static void test_never_runnable_job_fails_clearly(void)
+{
+    svc_world();
+    struct tj_job j;
+    CHECK(tj_init(&j, TJ_MOVE, TJ_ASK, 0, 12, "/a", true) == 0);
+    CHECK(tj_set_who(&j, ME, 0) == 0 && tj_add_source(&j, "/a/src") == 0);
+    plant(12, &j, false);
+    struct ts_service s;
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    struct prog p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(reaches(&p, 12, TX_FAILED));
+    struct tx_job_record r;
+    CHECK(state_of(&p, 12, &r) == TX_FAILED && r.pause_error == EINVAL &&
+          strstr(r.text, "into itself") != NULL);
+    CHECK(exists("/a/src/one.txt"));            /* nothing moved */
+    ts_stop(&s);
+    /* K1455: its end is in the journal, so a restart lists it as failed
+     * (with its error) and never queues it again. */
+    struct journal_file *f = jfile(12, false);
+    CHECK(f != NULL && f->data != NULL && memmem(f->data, f->size, "end 3 22\n", 9) != NULL);
+    CHECK(ts_init(&s, &fake_os, ME, TRASH_FILES) == 0);
+    p = program(&s, ME, 0, PID);
+    CHECK(hello(&p) == 0);
+    CHECK(state_of(&p, 12, &r) == TX_FAILED && r.pause_error == EINVAL);
+    ts_tick(&s);
+    CHECK(state_of(&p, 12, &r) == TX_FAILED);
+    CHECK(exists("/a/src/one.txt"));
+    ts_stop(&s);
 }
 
 int main(void)
@@ -3050,6 +3384,10 @@ int main(void)
     test_undo_puts_back();
     test_check_in_service();
     test_agent_jobs();
+    test_agent_sees_only_its_share();
+    test_goes_on_when_the_disk_is_back();
+    test_agents_cannot_fill_the_table();
+    test_never_runnable_job_fails_clearly();
     fs_reset();
     os_reset();
     if (failures != 0) {

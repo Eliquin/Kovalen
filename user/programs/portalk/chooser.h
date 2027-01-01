@@ -36,7 +36,27 @@ enum {
     MSG_KEYS,
     MSG_INFO_CLOSE,
     MSG_FOCUS,              /* once, after the first frame (main.c)          */
+    MSG_SHOWN,              /* the window in front of the person or not (K1442) */
+    MSG_ARM,                /* the timer: CHOOSER_ARM_MS after it showed      */
 };
+
+/*
+ * THE ARMING DELAY (K1442, audit 16 R2-5; as the root dialog's, K486). A
+ * chooser comes up while the person may still be typing in the program
+ * that asked: an Enter meant for that program must not land on a just-
+ * opened Save and create the suggested file. So nothing that ends the
+ * chooser with a choice - OK, Enter in the name or path box, a double-
+ * click or Enter on a file, "Replace" - counts until CHOOSER_ARM_MS after
+ * the window is really in front of the person (kui's shown_msg), and the
+ * delay starts over whenever it leaves the front before that. Typing a
+ * name, walking folders and Cancel work at once: they choose nothing.
+ * And only the person's own input counts for those (KUI_SOURCE_PERSON):
+ * no program message and no agent action chooses a file for them, nor
+ * types the name or path (docs/AI.md 3.1: the person decides what is
+ * opened or written). No timer: never armed - fails closed (Cancel still
+ * works).
+ */
+#define CHOOSER_ARM_MS      500
 
 #define CHOOSER_PLACES      8
 #define CHOOSER_TYPES       8       /* extensions in a filter                */
@@ -71,6 +91,8 @@ struct chooser {
     char     info[200];                     /* a problem to show, or ""       */
     uint32_t generation;                    /* dialogs' keys                  */
     uint32_t focus_tries;                   /* MSG_FOCUS before a frame       */
+    bool     armed;                         /* K1442: choices count now       */
+    int      arm_timer;                     /* the running delay's timer, 0   */
 
     /* Open (or start saving) `path`; 0, or a negative error that keeps
      * the chooser open with the reason shown. */
@@ -100,6 +122,8 @@ int  chooser_focus(kui_ui *ui, const struct chooser *c);
 kui_id chooser_place_id(int i);
 void chooser_view(kui_ui *ui, const void *state, void *user);
 void chooser_update(kui_app *app, void *state, const struct kui_msg *m, void *user);
+/* K1442: whether `m` may act now (THE ARMING DELAY, above). */
+bool chooser_may(const struct chooser *c, const struct kui_msg *m);
 /* The window's title for a mode ("Open", "Save As", "Choose a Folder"). */
 const char *chooser_title(uint8_t mode);
 

@@ -13,7 +13,8 @@
  * only, to programs that ask (WM_TRANSFER_CONNECT). No name is published:
  * a name is first come, first served. Every message is then checked here
  * by who the KERNEL says sent it (SYS_PORT_RECEIVE_WHO): the person's own
- * account only. An agent of the person may look, ask for a job inside
+ * account only. An agent of the person may look at its own jobs and at
+ * those wholly inside its folder grants (K1452), ask for a job inside
  * its folder grants (it waits for the person's yes in the Transfers
  * window), and pause or cancel its own (TR6; docs/TRANSFERS.md 16).
  *
@@ -495,6 +496,15 @@ static bool os_agents_may_ask(void *ctx)
     return p.agent_requests != SYSTEM_AGENTS_NEVER;
 }
 
+/* K1433: an agent rule refused an agent's request: into its action record
+ * (the kernel checks it was this agent's message, one record each). */
+static void os_agent_refused(void *ctx, uint32_t agent, int64_t pid, int status,
+                             const char *what, const char *rule)
+{
+    (void)ctx;
+    agent_service_refused(agent, pid, status, what, rule);
+}
+
 static const struct ts_os the_os = {
     .send = os_send, .close = os_close, .share = os_share, .read_shared = os_read_shared,
     .journals = os_journals, .journal_read = os_journal_read,
@@ -503,7 +513,7 @@ static const struct ts_os the_os = {
     .thread_start = os_thread_start, .thread_join = os_thread_join,
     .lock = os_lock, .unlock = os_unlock, .now_ms = os_now,
     .agent_folders = os_agent_folders, .beneath = os_beneath,
-    .agents_may_ask = os_agents_may_ask,
+    .agents_may_ask = os_agents_may_ask, .agent_refused = os_agent_refused,
 };
 
 /* -------------------------------------------------------------- set up -- */
@@ -1108,6 +1118,8 @@ static int seal_checks(const char *cfg)
     char path[FILE_PATH_MAX];
     snprintf(path, sizeof path, "%s/900.ktj", cfg);
     static char v1[4096], now[4096];
+    char *records = NULL;
+    size_t size = 0;
     struct te_seal_mark mark = { 0 };
     CHECK(append_as_job(path, 900, &mark, "one\n", false) == 0 && mark.known, "written, marked");
     long v1_size = slurp(path, v1, sizeof v1);
@@ -1122,6 +1134,38 @@ static int seal_checks(const char *cfg)
     /* A file at a new job's number. */
     struct te_seal_mark none = { 0 };
     CHECK(append_as_job(path, 900, &none, "x\n", false) == -EEXIST, "a file at a new number");
+    /* K1457: a write that reported an error but reached the disk whole
+     * (the mark still the one before it, its seal pending): appended to,
+     * not refused for good. One that didn't land: the file's own seal
+     * still counts. A roll back stays refused, pending or not. */
+    mark = (struct te_seal_mark){ 0 };
+    CHECK(file_delete(path) == 0, "a fresh journal (K1457)");
+    CHECK(append_as_job(path, 900, &mark, "one\n", false) == 0, "one");
+    long one_size = slurp(path, v1, sizeof v1);
+    struct te_seal_mark before = mark;
+    CHECK(append_as_job(path, 900, &mark, "two\n", false) == 0, "two");
+    struct te_seal_mark landed = before;
+    landed.pending = true;
+    memcpy(landed.pending_line, mark.line, sizeof landed.pending_line);
+    CHECK(append_as_job(path, 900, &landed, "three\n", false) == 0 && !landed.pending,
+          "a write that erred but landed: appended to");
+    landed.pending = true;
+    memset(landed.pending_line, 'x', sizeof landed.pending_line);
+    CHECK(append_as_job(path, 900, &landed, "four\n", false) == 0 && !landed.pending,
+          "a write that erred and didn't land: the file's seal counts");
+    records = NULL;
+    size = 0;
+    CHECK(te_kovalen_read_sealed(path, saved_key, st.scope, 900, &records, &size, NULL) == 0 &&
+          size == 19 && memcmp(records, "one\ntwo\nthree\nfour\n", 19) == 0,
+          "every record there once");
+    free(records);
+    records = NULL;
+    CHECK(one_size > 0 && file_save_atomic(path, v1, (size_t)one_size) == 0, "rolled back");
+    landed.pending = true;
+    memcpy(landed.pending_line, before.line, sizeof landed.pending_line);
+    landed.pending_line[0] ^= 1;        /* a pending seal that isn't the file's */
+    CHECK(append_as_job(path, 900, &landed, "five\n", false) == -EPROTO,
+          "a roll back refused with a pending seal too");
     /* The key changes while the job writes: sealed afresh with the new
      * one, which the next start will have. */
     mark = (struct te_seal_mark){ 0 };
@@ -1129,8 +1173,8 @@ static int seal_checks(const char *cfg)
     CHECK(append_as_job(path, 900, &mark, "one\n", true) == 0, "written across a key change");
     uint8_t new_key[TS_SEAL_KEY_SIZE];
     memcpy(new_key, test_key_now, sizeof new_key);
-    char *records = NULL;
-    size_t size = 0;
+    records = NULL;
+    size = 0;
     CHECK(te_kovalen_read_sealed(path, new_key, st.scope, 900, &records, &size, NULL) == 0 &&
           size == 10 && memcmp(records, "one\nafter\n", 10) == 0,
           "the whole journal opens with the new key");
@@ -1246,6 +1290,18 @@ static int selftest(void)
     ts_message(&s, &forget, sizeof forget, &agent, -1);
     CHECK(pump(&s, svc, mine, 5, 2000) && last_reply.status == -EPERM &&
           last_reply.rule == TX_RULE_AGENT, "an agent can't forget a job");
+    /* K1452: an agent sees only its own jobs and those inside its folder
+     * grants (agent 7 isn't running: none): the person's job is left out
+     * of its list, and asked about by number it is refused. */
+    struct tx_header alist = { .type = TX_LIST, .version = TX_VERSION, .request = 50 };
+    ts_message(&s, &alist, sizeof alist, &agent, -1);
+    CHECK(pump(&s, svc, mine, 50, 2000) && last_reply.status == 0 && last_reply.count == 0,
+          "an agent's list leaves the person's jobs out");
+    struct tx_job_ref apaths = { .header = { .type = TX_PATHS, .version = TX_VERSION,
+                                             .request = 51 }, .job = job };
+    ts_message(&s, &apaths, sizeof apaths, &agent, -1);
+    CHECK(pump(&s, svc, mine, 51, 2000) && last_reply.status == -EPERM &&
+          last_reply.rule == TX_RULE_GRANTS, "an agent can't read the person's job's paths");
     /* Another account is refused. */
     struct ts_who other = { .pid = getpid(), .uid = me.uid + 1 };
     forget.header.request = 6;

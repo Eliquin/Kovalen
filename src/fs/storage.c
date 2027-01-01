@@ -31,6 +31,57 @@
 #include "net/firewall.h"
 
 #define MAX_DEVICES 64
+#define DEVICES_LIMIT 4096                  /* devices_get's heap list, at most */
+
+/*
+ * Every block device, each with a reference (block_get_all), for the walks
+ * below. They fit in `stack` most of the time; when there are more (a disk
+ * with a GPT of 128 partitions alone passes 64) a heap list is grown until
+ * they all fit, up to DEVICES_LIMIT (K1434: every device is listed, not the
+ * first 64). When the heap has no room the first MAX_DEVICES are walked,
+ * with `partial` set - the walk is still safe, only short. Give them back
+ * with devices_put.
+ */
+struct device_set {
+    struct block_device **list;
+    size_t count;
+    bool   partial;
+    struct block_device *stack[MAX_DEVICES];
+};
+
+static void devices_get(struct device_set *s)
+{
+    s->list = s->stack;
+    s->partial = false;
+    s->count = block_get_all(s->stack, MAX_DEVICES);
+    size_t capacity = MAX_DEVICES;
+    while (s->count == capacity && capacity < DEVICES_LIMIT) {
+        size_t more = capacity * 2;
+        struct block_device **heap = kmalloc(more * sizeof *heap);
+        if (heap == NULL) {
+            s->partial = true;
+            return;
+        }
+        size_t n = block_get_all(heap, more);
+        block_put_all(s->list, s->count);
+        if (s->list != s->stack)
+            kfree(s->list);
+        s->list = heap;
+        s->count = n;
+        capacity = more;
+    }
+    if (s->count == DEVICES_LIMIT)
+        s->partial = true;
+}
+
+static void devices_put(struct device_set *s)
+{
+    block_put_all(s->list, s->count);
+    if (s->list != s->stack)
+        kfree(s->list);
+    s->list = s->stack;
+    s->count = 0;
+}
 
 /* Mounting and unmounting happen at boot, from the shell, and from the
  * USB driver when a disk is plugged in or out: one at a time. */
@@ -131,6 +182,26 @@ static bool pin_matches(const struct block_device *dev, bool take)
     return ok;
 }
 
+/*
+ * WHY NOT (K1412 L4). Every refusal of the rule is remembered for the
+ * boot as a STORAGE_REFUSED_* bit, so that when the accounts end up in
+ * memory the login screen can say why (LOGIN_INFO's LOGIN_FLAG_DISK_*,
+ * session.c) instead of leaving it to the kernel log. Only the rule's
+ * callers ask (candidate volumes for /disk and the homes), and a bit
+ * matters only while no system disk was taken. Bits are only added.
+ */
+static uint32_t refusals;               /* STORAGE_REFUSED_*, atomically */
+
+static void refused(uint32_t bit)
+{
+    __atomic_fetch_or(&refusals, bit, __ATOMIC_RELAXED);
+}
+
+uint32_t storage_system_disk_refusals(void)
+{
+    return __atomic_load_n(&refusals, __ATOMIC_RELAXED);
+}
+
 static bool rule_allows(const struct block_device *dev, bool take, const char **why)
 {
     const char *unused;
@@ -144,6 +215,8 @@ static bool rule_allows(const struct block_device *dev, bool take, const char **
             by_origin = true;
             break;
         }
+        refused(block_boot_twins_seen() || disk->boot_end != 0 ? STORAGE_REFUSED_TWINS
+                                                                : STORAGE_REFUSED_ELSEWHERE);
         *why = block_boot_twins_seen()
                    ? "two disks carrying the id of the one Kovalen started from were seen in "
                      "this boot: remove the other Kovalen stick and restart"
@@ -158,17 +231,21 @@ static bool rule_allows(const struct block_device *dev, bool take, const char **
             by_origin = true;
             break;
         }
+        refused(STORAGE_REFUSED_OUTSIDE);
         *why = "Kovalen started from a CD or DVD, and then only a disk inside the computer "
                "may hold the system";
         return false;
     case BOOTDISK_FROM_NETWORK:
+        refused(STORAGE_REFUSED_UNKNOWN);
         *why = "Kovalen started from the network, so no disk is known to be its own";
         return false;
     default:
+        refused(STORAGE_REFUSED_UNKNOWN);
         *why = "the boot loader did not say which disk Kovalen started from";
         return false;
     }
     if (by_origin && !pin_matches(dev, take)) {
+        refused(STORAGE_REFUSED_SWAPPED);
         *why = "it is not the volume this boot took for the system disk (a stick put in for "
                "it, or one that can't be read)";
         return false;
@@ -188,6 +265,7 @@ bool storage_system_disk_take(const struct block_device *dev, const char **why)
 
 static struct system_pin saved_pin;
 static bool saved_twins;
+static uint32_t saved_refusals;
 
 void storage_test_identity(bool begin)
 {
@@ -203,8 +281,10 @@ void storage_test_identity(bool begin)
     if (begin) {
         saved_twins = block_boot_twins_seen();
         block_test_set_boot_twins_seen(false);
+        saved_refusals = __atomic_exchange_n(&refusals, 0, __ATOMIC_RELAXED);
     } else {
         block_test_set_boot_twins_seen(saved_twins);
+        __atomic_store_n(&refusals, saved_refusals, __ATOMIC_RELAXED);
     }
 }
 
@@ -385,8 +465,10 @@ void storage_driver_report(struct hwinfo_drivers *out)
     /* fs_info.type is the file system's own name, as the driver list
      * names its driver. */
     mutex_lock(&storage_mutex);
-    struct block_device *devices[MAX_DEVICES];
-    size_t count = block_get_all(devices, MAX_DEVICES);
+    struct device_set set;
+    devices_get(&set);
+    struct block_device **devices = set.list;
+    size_t count = set.count;
     for (size_t i = 0; i < count; i++) {
         char path[FILE_PATH_MAX];
         struct fs_info info;
@@ -408,7 +490,7 @@ void storage_driver_report(struct hwinfo_drivers *out)
             }
         }
     }
-    block_put_all(devices, count);
+    devices_put(&set);
     mutex_unlock(&storage_mutex);
 }
 
@@ -588,8 +670,10 @@ static int unmount_locked(const char *path)
 
 static void automount_locked(void)
 {
-    struct block_device *devices[MAX_DEVICES];
-    size_t count = block_get_all(devices, MAX_DEVICES);
+    struct device_set set;
+    devices_get(&set);
+    struct block_device **devices = set.list;
+    size_t count = set.count;
     for (size_t i = 0; i < count; i++) {
         struct block_device *dev = devices[i];
         char path[FILE_PATH_MAX];
@@ -624,7 +708,7 @@ static void automount_locked(void)
         else
             klog_ok("%s: %s mounted at %s%s", dev->name, name, path, access);
     }
-    block_put_all(devices, count);
+    devices_put(&set);
 }
 
 int storage_mount(struct block_device *dev, const char *path, char *path_out)
@@ -762,8 +846,10 @@ int storage_mount_named_at(const char *device, const char *path, char *path_out)
 size_t storage_list(struct volume_device *out, size_t max)
 {
     mutex_lock(&storage_mutex);
-    struct block_device *devices[MAX_DEVICES];
-    size_t count = block_get_all(devices, MAX_DEVICES);
+    struct device_set set;
+    devices_get(&set);
+    struct block_device **devices = set.list;
+    size_t count = set.count;
     size_t n = 0;
     for (size_t i = 0; i < count; i++) {
         struct block_device *dev = devices[i];
@@ -794,7 +880,7 @@ size_t storage_list(struct volume_device *out, size_t max)
         }
         n++;
     }
-    block_put_all(devices, count);
+    devices_put(&set);
     mutex_unlock(&storage_mutex);
     return n;
 }
@@ -813,8 +899,10 @@ static enum { BOOTING, SERVICE, FALLBACK } mode = BOOTING;
 void storage_mount_system_disk(void)
 {
     mutex_lock(&storage_mutex);
-    struct block_device *devices[MAX_DEVICES];
-    size_t count = block_get_all(devices, MAX_DEVICES);
+    struct device_set set;
+    devices_get(&set);
+    struct block_device **devices = set.list;
+    size_t count = set.count;
     enum bootdisk_origin origin = bootdisk_origin();
     bool mounted = false, refused = false;
     for (size_t i = 0; i < count; i++) {
@@ -847,7 +935,7 @@ void storage_mount_system_disk(void)
         mounted = true;
         break;
     }
-    block_put_all(devices, count);
+    devices_put(&set);
     mutex_unlock(&storage_mutex);
     /* Not knowing where Kovalen started from is said loudly: nothing is
      * mounted at /disk then, whatever disks there are. */
@@ -945,8 +1033,10 @@ int storage_mount_service(const char *device, uint64_t plug, const char *place, 
 int storage_forget(struct block_device *disk)
 {
     mutex_lock(&storage_mutex);
-    struct block_device *devices[MAX_DEVICES];
-    size_t count = block_get_all(devices, MAX_DEVICES);
+    struct device_set set;
+    devices_get(&set);
+    struct block_device **devices = set.list;
+    size_t count = set.count;
     int err = 0;
     for (size_t i = 0; i < count; i++) {
         char path[FILE_PATH_MAX];
@@ -963,7 +1053,7 @@ int storage_forget(struct block_device *disk)
                 err = e;
         }
     }
-    block_put_all(devices, count);
+    devices_put(&set);
     mutex_unlock(&storage_mutex);
     /* Outside the lock: block_unregister waits until every reference to
      * the disk is given back, and whoever holds one may be waiting for

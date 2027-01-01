@@ -98,6 +98,17 @@ any failure it deletes the temporary file and leaves the old one
 untouched. `file_save_begin` refuses a folder (-EISDIR) and a read-only
 file (-EACCES) before writing anything.
 
+`file_save_commit` is two steps, also callable on their own:
+`file_save_seal` (sync, rights, close; on failure the temporary is
+deleted) and `file_save_put_in_place` (the replace; on failure the
+sealed temporary is kept and the caller decides). A move across volumes
+needs the gap between them: `mv` (and `command_copy_file_staged` in
+user/lib/command.c) seals the copy, deletes the source, and only then
+puts the copy in place - so a source that can't be deleted leaves the
+destination as it was (`file_save_abort`), and a replace that fails
+after the delete keeps the sealed copy under its temporary name, which
+the message names: the content is never lost (audit 16, H1; K1440).
+
 ## 3. Why each file system's replace is crash-safe
 
 The whole argument is the same everywhere: find the **one write** that

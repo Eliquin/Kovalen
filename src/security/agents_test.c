@@ -31,6 +31,7 @@
  *   agent_asks_and_only_its_person_answers          TK5b: ask, allow
  *   agent_denied_question_keeps_it_quiet            deny, the setting, quiet
  *   agent_question_expires_or_is_withdrawn          no answer; a stop
+ *   only_the_systems_services_record_refusals_for_agents  K1433
  *   agent_question_names_the_folder_it_gets         a link or .. refused;
                                                     a grant that can't be
                                                     made ends the question
@@ -1636,6 +1637,86 @@ KTEST(security_reports_have_a_budget_per_account)
         KCHECK(strstr(text, "kt report") == NULL);
         kfree(text);
     }
+}
+
+/*
+ * K1433: AGENT_SERVICE_REFUSED is the system's services' only (initk
+ * and its services, /bin/transferk). From anyone else - a root program
+ * the kernel started (no service), the person's program, an agent's -
+ * it is -EPERM, nothing recorded for the agent named, and an agent's try
+ * is itself a record (not-an-agents). And the kernel's list of agents'
+ * messages a process took: each good for one record, the oldest of 16
+ * forgotten first, only for the agent and pid it came from. (initk's own
+ * use, and a service's malformed calls: initk_run_test.c.)
+ */
+static bool has_record_kind_target(uint32_t id, uint32_t kind, uint32_t rule, const char *words)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return false;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    bool found = false;
+    for (long i = 0; i < n; i++)
+        found |= r[i].kind == kind && r[i].rule == rule &&
+                 (words == NULL || strstr(r[i].target, words) != NULL);
+    kfree(r);
+    return found;
+}
+
+KTEST(only_the_systems_services_record_refusals_for_agents)
+{
+    struct fixture f;
+    KCHECK(setup(&f));
+    uint32_t id = 0;
+    KCHECK_EQ(agent_create("ktrefuse", f.uid, UID_ROOT, &id), 0);
+    const char *argv[] = { "agenttest", "refusecall" };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    /* Root, but no service (the kernel started it, not initk). */
+    KCHECK_EQ(process_spawn_as("agenttest", argv, 2, NULL, "/", SPAWN_HOLD, &root, &p), 0);
+    if (p != NULL) {
+        KCHECK(!process_may_record_service_refusals(p));
+        KCHECK_EQ(finish(p, 10000), EPERM);
+    }
+    /* The person's own program. */
+    p = NULL;
+    KCHECK_EQ(process_spawn_as("agenttest", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, &p), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), EPERM);
+    /* The agent's program: refused, and its record says it reached for
+     * what only the system may. */
+    p = NULL;
+    KCHECK_EQ(process_spawn_agent("agenttest", argv, 2, NULL, "/", SPAWN_HOLD, &f.owner, NULL,
+                                  NULL, NULL, id, &p), 0);
+    if (p != NULL)
+        KCHECK_EQ(finish(p, 10000), EPERM);
+    KCHECK(has_record_kind_target(id, AGENT_RECORD_CALL, AGENT_RULE_NOT_AN_AGENTS,
+                                  "a service's refusal record"));
+    KCHECK(!has_record_kind_target(id, AGENT_RECORD_SERVICE, AGENT_RULE_SERVICE, NULL));
+
+    /* The list of taken messages, on a program's process (not current). */
+    const char *spin[] = { "spin", "sleep" };
+    p = NULL;
+    KCHECK_EQ(process_spawn_as("spin", spin, 2, NULL, "/", SPAWN_HOLD, &f.owner, &p), 0);
+    if (p != NULL) {
+        KCHECK(!process_agent_message_use(p, id, 5));       /* nothing taken */
+        process_agent_message_taken(p, id, 5);
+        process_agent_message_taken(p, 0, 5);               /* no agent: not kept */
+        KCHECK(!process_agent_message_use(p, id, 6));       /* another sender */
+        KCHECK(!process_agent_message_use(p, id + 1, 5));   /* another agent */
+        KCHECK(!process_agent_message_use(p, 0, 5));
+        KCHECK(process_agent_message_use(p, id, 5));
+        KCHECK(!process_agent_message_use(p, id, 5));       /* once */
+        for (int64_t i = 0; i < PROCESS_AGENT_SENDERS + 1; i++)
+            process_agent_message_taken(p, id, 100 + i);
+        KCHECK(!process_agent_message_use(p, id, 100));     /* the oldest went */
+        KCHECK(process_agent_message_use(p, id, 101));
+        KCHECK(process_agent_message_use(p, id, 100 + PROCESS_AGENT_SENDERS));
+        process_kill(p);
+        finish(p, 10000);
+    }
+    KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
+    teardown();
 }
 
 /* The store on a RAM disk, as security_test.c does. */

@@ -65,8 +65,22 @@ bool rootask_init(struct rootask *r, uint32_t action, uint32_t option, const cha
     r->phase = ROOTASK_ASKING;
     r->status = -ECANCELED;             /* closing it before the end */
     r->info_color = KUI_C_DANGER;
-    if (action == WM_ROOT_RUN_PROGRAM)
+    if (action == WM_ROOT_RUN_PROGRAM) {
         rootask_read_command(r);
+    } else if (!login_root_text_shown_ok(argument)) {
+        /* The window shows the job only if it can show it as it is - the
+         * secure screen's own rule (audit 16, R2-6): a name or path with
+         * a direction override or a zero-width character could make this
+         * line say something the secure screen after it doesn't. The
+         * kernel checks names too; here it is only refused, never asked. */
+        snprintf(r->what, sizeof r->what, "%s (a name the dialog can't show)",
+                 r->ok_label);
+        r->phase = ROOTASK_DONE;
+        r->status = -EPERM;
+        say(r, KUI_C_DANGER, "This job can't be asked for: its name holds characters the "
+                             "root dialog can't show as they are (invisible or "
+                             "direction-changing ones). Nothing was done.");
+    }
     return true;
 }
 
@@ -125,6 +139,7 @@ static void refuse(struct rootask *r, const char *why)
              why);
     r->phase = ROOTASK_DONE;
     r->status = -EPERM;
+    r->refused_here = true;             /* ours, before any password: told (K539) */
     say(r, KUI_C_DANGER, text);
 }
 
@@ -217,6 +232,14 @@ int32_t rootask_what_height(const struct rootask *r)
 
 void rootask_package(struct rootask *r, const struct appconf *conf, const char *sha256_hex)
 {
+    /* The package's own words are shown only as they are (R2-6). */
+    if (!login_root_text_shown_ok(conf->name) || !login_root_text_shown_ok(conf->title) ||
+        !login_root_text_shown_ok(conf->version)) {
+        rootask_package_refused(r, "its name, title or version holds characters the root "
+                                   "dialog can't show as they are (invisible or "
+                                   "direction-changing ones)");
+        return;
+    }
     strlcpy(r->app_name, conf->name, sizeof r->app_name);
     strlcpy(r->sha256, sha256_hex, sizeof r->sha256);
     /* The name first: it is what the system knows the app by (the title
@@ -346,6 +369,10 @@ static void answered(kui_app *app, struct rootask *r, int err)
              * is not the boot image's own (K539). Close only. */
             refuse(r, "the kernel refused it - only a program file of the system's boot "
                       "image, directly in /bin, starts as root (the root dialog's rule)");
+            /* ...but the kernel decided, after root's password, and logged
+             * it itself: not a refusal "before it asked for a password" to
+             * tell it again (audit 16, R2-2). */
+            r->refused_here = false;
             return;
         }
         r->phase = ROOTASK_DONE;
@@ -466,7 +493,7 @@ static void follow(kui_app *app, struct rootask *r)
 void rootask_tell_refusal(struct rootask *r)
 {
     if (r->refusal_told || r->refused == NULL || r->action != WM_ROOT_RUN_PROGRAM ||
-        r->phase != ROOTASK_DONE || r->status != -EPERM)
+        r->phase != ROOTASK_DONE || r->status != -EPERM || !r->refused_here)
         return;
     r->refusal_told = true;
     r->refused(r);

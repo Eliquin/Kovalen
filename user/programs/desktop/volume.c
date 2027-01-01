@@ -236,7 +236,7 @@ uint64_t volume_tick(void)
 }
 
 /* A speaker, with 0-3 waves for `volume` (or a cross when muted). */
-static void draw_speaker_for(struct gfx_surface *s, float cx, float cy, uint32_t color,
+void draw_speaker_for(struct gfx_surface *s, float cx, float cy, uint32_t color,
                              unsigned v, bool is_muted)
 {
     float x = cx - 5.0f;
@@ -306,6 +306,36 @@ static void set_row_volume(int row, int v, bool mute)
         p->flags = mute ? p->flags | AUDIO_PROGRAM_MUTED : p->flags & ~AUDIO_PROGRAM_MUTED;
     }
     damage_flyout();
+}
+
+/* The media island's slider (K1371): program pid's row, as the flyout's
+ * Apps list has it (the kernel's AUDIO_PROGRAMS, asked every 2 s). */
+static int row_of_pid(int64_t pid)
+{
+    for (int i = 0; i < vol.program_count; i++)
+        if (vol.programs[i].pid == pid && pid > 0)
+            return i;
+    return NOWHERE;
+}
+
+bool volume_program_get(int64_t pid, unsigned *volume, bool *is_muted)
+{
+    int row = vol.present ? row_of_pid(pid) : NOWHERE;
+    if (row == NOWHERE)
+        return false;
+    *volume = row_volume(row);
+    *is_muted = row_muted(row);
+    return true;
+}
+
+bool volume_program_set(int64_t pid, unsigned volume)
+{
+    int row = vol.present ? row_of_pid(pid) : NOWHERE;
+    if (row == NOWHERE)
+        return false;
+    if (volume != row_volume(row) || row_muted(row))
+        set_row_volume(row, (int)volume, false);    /* a move unmutes, as the flyout's */
+    return true;
 }
 
 /* The wheel over the panel's icon. */
@@ -863,6 +893,13 @@ void volume_use_fixed(const struct audio_info *info, const struct audio_program 
     vol.open_read = false;              /* read the setting again */
     clamp();
     reshape(true);
+}
+
+void volume_fixed_get(struct audio_info *info, struct audio_program *list, int *count)
+{
+    *info = vol.info;
+    memcpy(list, vol.programs, (size_t)vol.program_count * sizeof list[0]);
+    *count = vol.program_count;
 }
 
 size_t volume_flyout_describe(char *out, size_t size)

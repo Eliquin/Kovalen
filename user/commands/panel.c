@@ -274,7 +274,7 @@ int main(int argc, char **argv)
                                  "Panel");
     struct settings *s = settings_open("desktop");
     if (s == NULL) {
-        command_error(&c, ENOMEM, "the desktop's settings couldn't be read");
+        command_error(&c, -ENOMEM, "the desktop's settings couldn't be read");
         return command_end(&c);
     }
     /* A file that is there but can't be read (an agent without a grant

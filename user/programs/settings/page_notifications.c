@@ -44,6 +44,14 @@
  * switches are the person's (KUI_PERSON_ONLY): an agent could otherwise
  * silence the very app that would tell the person what it is doing
  * (docs/AI.md 3.1).
+ *
+ * BREAKING THROUGH (K1320). Under each app that may notify, a second
+ * switch, off by default: "Urgent ones during Do Not Disturb" - its urgent
+ * live islands (a call, an alarm) pop up even then ([urgent] KEY = true in
+ * the same file; notify_rules.h). Never an agent's program, never with
+ * pop-ups off, never an ordinary notification. An app let through stays
+ * listed, like one switched off, after the record let it go, so no grant
+ * is ever out of the person's sight. The person's alone, too.
  */
 #include "settingsapp.h"
 #include "desktop_prefs.h"
@@ -51,9 +59,11 @@
 #include "notify_rules.h"
 
 enum { ID_DND = 1, ID_DURATION, ID_TEST, ID_APP };
-/* the pop-ups' rows, past the apps' range (ID_APP + NOTIFY_SENDERS_MAX) */
+/* each app's "urgent ones break through" switch (K1320), past the apps' */
+enum { ID_URGENT = ID_APP + NOTIFY_SENDERS_MAX };
+/* the pop-ups' rows, past the apps' range (ID_URGENT + NOTIFY_SENDERS_MAX) */
 enum { ID_POPUPS = 200, ID_EDGE, ID_ALIGN, ID_DISTANCE, ID_MEDIA };
-_Static_assert(ID_APP + NOTIFY_SENDERS_MAX < ID_POPUPS && ID_MEDIA <= PAGE_ID_MAX,
+_Static_assert(ID_URGENT + NOTIFY_SENDERS_MAX < ID_POPUPS && ID_MEDIA <= PAGE_ID_MAX,
                "the pop-ups' ids are their own");
 
 #define REFRESH_MS 2000
@@ -111,8 +121,9 @@ static void put_back_off(void)
     k.count = 0;
     settings_each(na.switches, collect_off, &k);
     for (uint32_t i = 0; i < k.count; i++) {
-        if (settings_get_bool(na.switches, NOTIFY_SECTION_APPS, k.key[i], true))
-            continue;                   /* on: nothing to keep in view */
+        if (settings_get_bool(na.switches, NOTIFY_SECTION_APPS, k.key[i], true) &&
+            !settings_get_bool(na.switches, NOTIFY_SECTION_URGENT, k.key[i], false))
+            continue;                   /* the defaults: nothing to keep in view */
         const char *subject = settings_get_string(na.switches, "names", k.key[i], "");
         if (notify_record_find(&na.rec, subject) == NULL &&
             na.rec.count < NOTIFY_SENDERS_MAX)
@@ -189,8 +200,16 @@ static void view_apps(kui_ui *ui)
         snprintf(detail, sizeof detail, "%s%s", counts, kind);
         if (i > 0)
             part_line(ui);
-        part_switch(ui, name, detail, ID_APP + (int)i,
-                    notify_app_allowed(na.switches, s->subject), na.switches != NULL);
+        bool allowed = notify_app_allowed(na.switches, s->subject);
+        part_switch(ui, name, detail, ID_APP + (int)i, allowed, na.switches != NULL);
+        if (allowed) {                  /* K1320 */
+            char urgent[112];
+            snprintf(urgent, sizeof urgent, "Urgent ones from %s during Do Not Disturb", name);
+            part_switch(ui, urgent, "Its calls and alarms still pop up (an agent's never do)",
+                        ID_URGENT + (int)i,
+                        notify_app_breaks_through(na.switches, s->subject),
+                        na.switches != NULL);
+        }
     }
     part_close(ui);
     part_note(ui, "Off: the app's notifications are not shown or kept in the bell's list; "
@@ -356,12 +375,40 @@ static void switch_app(int i, bool on)
     int err;
     if (on) {
         err = settings_remove(na.switches, NOTIFY_SECTION_APPS, s->key);
-        if (err == 0)
+        if (err == 0 && !notify_app_breaks_through(na.switches, s->subject))
             err = settings_remove(na.switches, "names", s->key);
     } else {
         err = settings_set_bool(na.switches, NOTIFY_SECTION_APPS, s->key, false);
         if (err == 0)
             err = settings_set_string(na.switches, "names", s->key, s->subject);
+    }
+    if (err == 0)
+        err = settings_save(na.switches);
+    if (err < 0) {
+        settings_refresh(na.switches);
+        app_toast(true, "The setting could not be saved: %s.", error_name(err));
+    }
+}
+
+/* K1320: app i's urgent islands through Do Not Disturb, or not. The
+ * subject's name is kept beside it ([names]) while either switch differs
+ * from its default, so the app stays listed. */
+static void switch_urgent(int i, bool on)
+{
+    if (i < 0 || (uint32_t)i >= na.rec.count || na.switches == NULL)
+        return;
+    const struct notify_sender *s = &na.rec.senders[i];
+    if (notify_app_breaks_through(na.switches, s->subject) == on)
+        return;
+    int err;
+    if (on) {
+        err = settings_set_bool(na.switches, NOTIFY_SECTION_URGENT, s->key, true);
+        if (err == 0)
+            err = settings_set_string(na.switches, "names", s->key, s->subject);
+    } else {
+        err = settings_remove(na.switches, NOTIFY_SECTION_URGENT, s->key);
+        if (err == 0 && notify_app_allowed(na.switches, s->subject))
+            err = settings_remove(na.switches, "names", s->key);
     }
     if (err == 0)
         err = settings_save(na.switches);
@@ -451,6 +498,8 @@ static void update(int id, int choice, const struct kui_msg *m)
     default:
         if (id >= ID_APP && id < ID_APP + NOTIFY_SENDERS_MAX)
             switch_app(id - ID_APP, m != NULL ? m->value != 0 : choice != 0);
+        else if (id >= ID_URGENT && id < ID_URGENT + NOTIFY_SENDERS_MAX)
+            switch_urgent(id - ID_URGENT, m != NULL ? m->value != 0 : choice != 0);
         break;
     }
 }
@@ -467,7 +516,7 @@ const struct page page_notifications = {
                 "Until I close it=How long a pop-up stays|"
                 "Send Test Notification|Test notification=Send Test Notification|"
                 "Bell=Behaviour|Alerts=Behaviour|Apps|Block an app=Apps|"
-                "Per app=Apps",
+                "Per app=Apps|Break through=Apps|Urgent=Apps",
     .icon = ICON_NOTIFICATIONS,
     .enter = enter,
     .view = view,

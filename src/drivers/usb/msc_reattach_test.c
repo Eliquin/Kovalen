@@ -75,6 +75,8 @@ struct fake {
                                            probe's) kills it: dead, gone */
     uint32_t reads_of_0;
     char died_by[THREAD_NAME_MAX];      /* ...and the thread that sent it */
+    uint32_t ready_delay_ms;            /* K1425: its first TEST UNIT READY
+                                           answers this late */
 };
 
 /* What the next fake_plug'd drive is like (before its thread starts). */
@@ -82,6 +84,8 @@ static bool next_no_sync;
 static uint64_t next_slow_from;
 static uint32_t next_slow_ms;
 static bool next_die_on_scan;
+static uint32_t next_ready_delay_ms;
+static uint32_t next_boot_order;        /* K1425: found at boot, here */
 
 static void put_be32(uint8_t *p, uint32_t v)
 {
@@ -111,6 +115,12 @@ static int fake_command(void *context, const uint8_t *cdb, uint8_t cdb_length, b
         return -ENODEV;
     switch (cdb[0]) {
     case 0x00:                          /* TEST UNIT READY */
+        if (f->ready_delay_ms != 0) {
+            uint32_t ms = f->ready_delay_ms;
+            f->ready_delay_ms = 0;
+            thread_sleep_ms(ms);
+        }
+        return 0;
     case 0x1B:                          /* START STOP UNIT */
         return 0;
     case 0x35:                          /* SYNCHRONIZE CACHE */
@@ -221,9 +231,13 @@ static struct fake *fake_plug(struct block_device *backing, const char *serial)
     f->slow_from = next_slow_from;
     f->slow_ms = next_slow_ms;
     f->die_on_scan = next_die_on_scan;
+    f->ready_delay_ms = next_ready_delay_ms;
     set_serial(&f->t.serial, serial);
+    if (next_boot_order != 0 && msc_boot_expect(next_boot_order))
+        f->t.boot_order = next_boot_order;
     struct thread *t = thread_create("kt-usb-disk", fake_thread, f);
     if (t == NULL) {
+        msc_boot_done(f->t.boot_order);
         kfree(f);
         return NULL;
     }
@@ -1623,6 +1637,73 @@ KTEST(a_waiting_usb_disk_is_not_waited_for_at_shutdown)
     msc_test_set_reattach_ms(old_ms);
     KCHECK_EQ(line, 0);
     KCHECK(done);
+}
+
+/* The number in "usbN" (-1 if the name isn't one). */
+static int usb_number(const struct block_device *dev)
+{
+    if (strncmp(dev->name, "usb", 3) != 0 || dev->name[3] < '0' || dev->name[3] > '9')
+        return -1;
+    int n = 0;
+    for (const char *p = dev->name + 3; *p >= '0' && *p <= '9'; p++)
+        n = n * 10 + (*p - '0');
+    return n;
+}
+
+/* K1425: two sticks present at boot are named in root-port order however
+ * fast each answers - the one on the lower port answers last here, and
+ * still gets the lower name. A stick that doesn't answer in time holds
+ * up the other only for the bound. */
+KTEST(usb_sticks_found_at_boot_are_named_in_port_order)
+{
+    struct block_device *ram_a = ramdisk_create("ktorda", MIB_SECTORS);
+    struct block_device *ram_b = ramdisk_create("ktordb", MIB_SECTORS);
+    KCHECK(ram_a != NULL && ram_b != NULL);
+    if (ram_a == NULL || ram_b == NULL)
+        goto out;
+    for (int round = 0; round < 2; round++) {
+        /* Round 0: port 1 answers 600 ms late, port 2 at once. Round 1:
+         * the bound cut to 200 ms and port 1 answering 1.5 s late: port 2
+         * doesn't wait for it past the bound. */
+        uint32_t old_wait = msc_test_set_boot_wait_ms(round == 0 ? 0 : 200);
+        msc_boot_scan_begin();                  /* a controller's first scan */
+        next_boot_order = 0x00120001;           /* port 1 */
+        next_ready_delay_ms = round == 0 ? 600 : 1500;
+        struct fake *low = fake_plug(ram_a, round == 0 ? "ORDERLOW0" : "ORDERLOW1");
+        next_boot_order = 0x00120002;           /* port 2 */
+        next_ready_delay_ms = 0;
+        struct fake *high = fake_plug(ram_b, round == 0 ? "ORDERHIGH0" : "ORDERHIGH1");
+        next_boot_order = 0;
+        thread_sleep_ms(50);                    /* the scan goes on a moment */
+        msc_boot_scan_end();
+        KCHECK(low != NULL && high != NULL);
+        struct block_device *dev_high = high != NULL ? wait_device(high, WAIT_MS) : NULL;
+        /* (round 1: the high one is named while the low one still waits
+         * for its first answer) */
+        struct block_device *early = low != NULL ? msc_test_device(&low->t) : NULL;
+        bool low_named_first = early != NULL;
+        block_put(early);
+        struct block_device *dev_low = low != NULL ? wait_device(low, WAIT_MS) : NULL;
+        KCHECK(dev_low != NULL && dev_high != NULL);
+        if (dev_low != NULL && dev_high != NULL) {
+            kprintf("[ktest] K1425 round %d: port 1 is %s, port 2 is %s\n", round,
+                    dev_low->name, dev_high->name);
+            if (round == 0)
+                KCHECK(usb_number(dev_low) >= 0 && usb_number(dev_low) < usb_number(dev_high));
+            else
+                KCHECK(!low_named_first && usb_number(dev_high) < usb_number(dev_low));
+        }
+        block_put(dev_low);
+        block_put(dev_high);
+        fake_free(low);
+        fake_free(high);
+        msc_test_set_boot_wait_ms(old_wait);
+    }
+out:
+    if (ram_a != NULL)
+        ramdisk_destroy(ram_a);
+    if (ram_b != NULL)
+        ramdisk_destroy(ram_b);
 }
 
 KTEST(usb_string_descriptors_become_bounded_ascii)

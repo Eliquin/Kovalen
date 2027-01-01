@@ -41,6 +41,7 @@
 #include "lib/errno.h"
 #include "lib/panic.h"
 #include "lib/string.h"
+#include "proc/object.h"            /* HANDLE_TABLE_SIZE */
 
 #define RGROUP_MAGIC      0x5052554f52474b52ull   /* "RKGROUP" */
 #define RGROUP_DEAD_MAGIC 0x444145444752474bull
@@ -113,6 +114,73 @@ int rgroup_set_cpu_cap(struct rgroup *g, uint32_t permille)
     return 0;
 }
 
+int rgroup_set_process_limit(struct rgroup *g, uint32_t processes)
+{
+    check(g);
+    __atomic_store_n(&g->process_limit, processes, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int rgroup_set_handle_limit(struct rgroup *g, uint32_t handles)
+{
+    check(g);
+    if (handles != 0 && (handles < 3 || handles > HANDLE_TABLE_SIZE))
+        return -EINVAL;
+    __atomic_store_n(&g->handle_limit, handles, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int rgroup_set_end_on_limit(struct rgroup *g, bool end)
+{
+    check(g);
+    int err = 0;
+    uint64_t flags = spin_lock_irqsave(&g->lock);
+    if (end && g->holds_unkillable)
+        err = -EBUSY;                   /* a member the kernel won't kill */
+    else
+        __atomic_store_n(&g->end_on_limit, end, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&g->lock, flags);
+    return err;
+}
+
+int rgroup_join_unkillable(struct rgroup *g)
+{
+    check(g);
+    int err = 0;
+    uint64_t flags = spin_lock_irqsave(&g->lock);
+    if (__atomic_load_n(&g->end_on_limit, __ATOMIC_ACQUIRE))
+        err = -EBUSY;
+    else
+        g->holds_unkillable = true;
+    spin_unlock_irqrestore(&g->lock, flags);
+    return err;
+}
+
+void rgroup_note_passed(struct rgroup *g, uint32_t which)
+{
+    check(g);
+    __atomic_fetch_or(&g->passed, which, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g->end_on_limit, __ATOMIC_ACQUIRE)) {
+        uint32_t none = RGROUP_END_NONE;
+        __atomic_compare_exchange_n(&g->end_state, &none, RGROUP_END_PENDING, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+}
+
+uint32_t rgroup_passed(const struct rgroup *g)
+{
+    check(g);
+    return __atomic_load_n(&g->passed, __ATOMIC_ACQUIRE);
+}
+
+bool rgroup_take_end(struct rgroup *g)
+{
+    check(g);
+    uint32_t pending = RGROUP_END_PENDING;
+    return __atomic_compare_exchange_n(&g->end_state, &pending, RGROUP_END_DONE, false,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
 /* --------------------------------------------------------------- memory -- */
 
 int rgroup_commit(struct rgroup *g, uint64_t pages)
@@ -132,8 +200,12 @@ int rgroup_commit(struct rgroup *g, uint64_t pages)
     uint64_t now = __atomic_load_n(&g->committed_pages, __ATOMIC_RELAXED);
     for (;;) {
         uint64_t limit = __atomic_load_n(&g->memory_limit_pages, __ATOMIC_ACQUIRE);
-        if (now > UINT64_MAX - pages || (limit != 0 && now + pages > limit))
+        if (now > UINT64_MAX - pages)
             return -ENOMEM;
+        if (limit != 0 && now + pages > limit) {
+            rgroup_note_passed(g, RGROUP_PASSED_MEMORY);
+            return -ENOMEM;
+        }
         if (__atomic_compare_exchange_n(&g->committed_pages, &now, now + pages, false,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             return 0;
@@ -147,10 +219,25 @@ void rgroup_uncommit(struct rgroup *g, uint64_t pages)
     KASSERT(before >= pages);
 }
 
-void rgroup_member_join(struct rgroup *g)
+int rgroup_member_join(struct rgroup *g)
 {
     check(g);
-    __atomic_add_fetch(&g->members, 1, __ATOMIC_RELAXED);
+    /* One step, as rgroup_commit: two spawns at once can't both pass a
+     * check with room for one. */
+    uint32_t now = __atomic_load_n(&g->members, __ATOMIC_RELAXED);
+    for (;;) {
+        if (__atomic_load_n(&g->end_state, __ATOMIC_ACQUIRE) != RGROUP_END_NONE)
+            return -ESRCH;
+        uint32_t limit = __atomic_load_n(&g->process_limit, __ATOMIC_ACQUIRE);
+        if (limit != 0 && now >= limit) {
+            rgroup_note_passed(g, RGROUP_PASSED_PROCESSES);
+            return -EAGAIN;
+        }
+        KASSERT(now < UINT32_MAX);
+        if (__atomic_compare_exchange_n(&g->members, &now, now + 1, false, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED))
+            return 0;
+    }
 }
 
 void rgroup_member_leave(struct rgroup *g)
@@ -289,6 +376,10 @@ void rgroup_get_stats(struct rgroup *g, struct rgroup_stats *out)
     out->committed_pages = __atomic_load_n(&g->committed_pages, __ATOMIC_RELAXED);
     out->cpu_cap_permille = __atomic_load_n(&g->cpu_cap_permille, __ATOMIC_ACQUIRE);
     out->members = __atomic_load_n(&g->members, __ATOMIC_RELAXED);
+    out->process_limit = __atomic_load_n(&g->process_limit, __ATOMIC_ACQUIRE);
+    out->handle_limit = __atomic_load_n(&g->handle_limit, __ATOMIC_ACQUIRE);
+    out->end_on_limit = __atomic_load_n(&g->end_on_limit, __ATOMIC_ACQUIRE);
+    out->passed = __atomic_load_n(&g->passed, __ATOMIC_ACQUIRE);
     out->cpu_ns = __atomic_load_n(&g->cpu_ns, __ATOMIC_RELAXED);
     out->capped_periods = __atomic_load_n(&g->capped_periods, __ATOMIC_RELAXED);
     out->disk_read_bytes = __atomic_load_n(&g->disk_read_bytes, __ATOMIC_RELAXED);

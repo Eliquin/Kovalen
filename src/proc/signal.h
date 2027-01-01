@@ -78,6 +78,10 @@ void signal_init(void);
  * (`creator`'s mask, or none for a program's first thread). */
 void signal_process_init(struct process *p);
 void signal_thread_init(struct thread *t, const struct thread *creator);
+/* K1242: a new program p (not yet known to anyone) and its first thread t
+ * start with `blocked` as t's mask (SIGKILL dropped) and the signals in
+ * `ignored` (never SIGKILL) at SIGNAL_IGNORE. */
+void signal_spawn_apply(struct process *p, struct thread *t, uint64_t blocked, uint64_t ignored);
 
 /*
  * Send `signal` to process `p` as the kernel (no permission checks):
@@ -141,6 +145,11 @@ size_t signal_queued_user_count(uint32_t uid);
 /* On the way back to the program (process_return_to_user_check), with
  * interrupts on and nothing locked: deliver what is pending. May end the
  * program (a default action). */
+/* The bytes a handler's frame takes at the top of an alternate stack on
+ * this processor: the frame, the FPU image (fpu_state_size()) and the
+ * 64 bytes its alignment may cost (K1244). Programs learn it as
+ * AT_MINSIGSTKSZ (abi/program.h). */
+size_t signal_frame_size(void);
 void signal_deliver(struct interrupt_frame *frame);
 
 /*

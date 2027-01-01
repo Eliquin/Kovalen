@@ -40,6 +40,7 @@
 #include "lib/format.h"
 #include "lib/kprintf.h"
 #include "lib/errno.h"
+#include "lib/sha256.h"           /* secure_zero */
 
 #define TOP         "/tmp/ktacct"
 #define FOLDER      TOP "/Kovalen/System"
@@ -124,11 +125,11 @@ static void check_locked(struct ktest_context *ktest_ctx, uint32_t why)
     KCHECK(!account_must_change_password("root"));
     struct cred c;
     KCHECK_EQ(account_check_password("root", ACCOUNT_DEFAULT_ROOT_PASSWORD, &c), -EACCES);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", &c), -EACCES);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, &c), -EACCES);
     struct account_entry e;
     KCHECK(!account_by_name("ktuser", &e));
-    KCHECK_EQ(account_create("ktnew", "x", NULL), -EROFS);
-    KCHECK_EQ(account_set_password("root", "anything"), -EROFS);
+    KCHECK_EQ(account_create("ktnew", "ktnew password", NULL), -EROFS);
+    KCHECK_EQ(account_set_password("root", "anything else"), -EROFS);
 }
 
 static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *good,
@@ -180,7 +181,7 @@ static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *
         KCHECK(restart_accountk());
         check_locked(ktest_ctx, ACCOUNT_ENTRY_STORE_DAMAGED);
         KCHECK_EQ(account_recover_root("kt recovered 2", ACCOUNT_REQ_BY_RECOVERY_KEY), 0);
-        KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+        KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
         KCHECK_EQ(account_check_password("root", "kt recovered 2", NULL), 0);
     }
     kfree(broken);
@@ -199,13 +200,13 @@ static void damaged_and_unreadable(struct ktest_context *ktest_ctx, const char *
     /* It reads again: unlocked, as it was. */
     KCHECK_EQ(accounts_reload(), 0);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
     /* An error that passes is tried again: nothing locked. */
     security_store_test_fail_reads(ACCOUNTS_FILE, -EBUSY, 2);
     KCHECK_EQ(accounts_reload(), 0);
     security_store_test_fail_reads(NULL, 0, 0);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
 
     /* Back to the file the test started with. */
     KCHECK_EQ(security_store_replace(ACCOUNTS_FILE, good, good_size), 0);
@@ -222,7 +223,7 @@ static void power_cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v)
     for (; cut < MAX_CUTS; cut++) {
         KCHECK_EQ(use_volume(v), 0);
         powercut_arm_writes(cut, POWERCUT_DROP);
-        int made = account_create("ktpower", "power pw", NULL);
+        int made = account_create("ktpower", "power password", NULL);
         bool lost = powercut_dropped();
         leave_volume(v);
         lost |= powercut_dropped();
@@ -237,10 +238,10 @@ static void power_cuts(struct ktest_context *ktest_ctx, struct ktest_volume *v)
             kprintf("\n      cut after write %lu: the accounts are locked (%u)",
                     (unsigned long)cut, locked);
         KCHECK_EQ(locked, 0u);
-        KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+        KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
         struct account_entry e;
         if (account_by_name("ktpower", &e)) {
-            KCHECK_EQ(account_check_password("ktpower", "power pw", NULL), 0);
+            KCHECK_EQ(account_check_password("ktpower", "power password", NULL), 0);
             had++;
         } else {
             not++;
@@ -298,7 +299,7 @@ KTEST(accounts_fail_closed_when_the_file_is_damaged_or_unreadable)
     vfs_rmdir(TOP);
     restore(&saved);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
 }
 
 /*
@@ -372,7 +373,7 @@ KTEST(accounts_survive_a_power_cut_in_their_first_save)
                     kprintf("\n      cut after write %lu: the accounts are locked (%u)",
                             (unsigned long)cut, locked);
                 KCHECK_EQ(locked, 0u);
-                KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+                KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
                 KCHECK(exists(FILE_));
                 KCHECK(!aside);
             }
@@ -397,7 +398,7 @@ KTEST(accounts_survive_a_power_cut_in_their_first_save)
     vfs_rmdir(TOP);
     restore(&saved);
     KCHECK_EQ(account_store_locked(), 0u);
-    KCHECK_EQ(account_check_password("ktuser", "ktuser", NULL), 0);
+    KCHECK_EQ(account_check_password("ktuser", KTUSER_PASSWORD, NULL), 0);
 }
 
 /* ------------------------------------------------- su, sudo (item 4) -- */
@@ -448,4 +449,60 @@ KTEST(keepfiles_recovery_key_is_wiped_only_once_handed_over)
     KCHECK_EQ(keepfiles_status(&s, &root), 0);
     KCHECK(strcmp(s.recovery_key, "NEW-KEY") == 0);
     keepfiles_test_set_recovery_key(NULL);
+}
+
+/* What a root shell wrote into `path` (up to size - 1 bytes), or "". */
+static void read_small_file(const char *path, char *out, size_t size)
+{
+    struct vfs_file *f;
+    out[0] = '\0';
+    if (vfs_open(path, FILE_READ, &f) < 0)
+        return;
+    long n = vfs_read(f, out, size - 1);
+    vfs_close(f);
+    out[n > 0 ? n : 0] = '\0';
+}
+
+static int root_shell(const char *line)
+{
+    const char *argv[] = { "kosh", "-c", line };
+    struct process *p;
+    if (process_spawn_as("kosh", argv, 3, NULL, "/", 0, NULL, &p) < 0)
+        return -1;
+    int code = -1;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return code;
+}
+
+/* K1447 (audit 16, L10): a setup that finished while nothing followed it
+ * (its window closed) left its recovery key, shown only once, in the
+ * kernel for good. Plain `homes` hands it out now - but only where it can
+ * be shown: `homes > FILE` without --json never takes it (the kernel
+ * wipes it once handed over), `homes --json` into a file does. */
+KTEST(homes_hands_out_a_recovery_key_no_one_was_shown)
+{
+    struct cred root = CRED_ROOT;
+    struct disk_keep_status s;
+    static char out[4096];
+    keepfiles_test_set_finished("KT1447-ABCD-EFGH");
+    /* Redirected without --json: not taken, not written. */
+    KCHECK_EQ(root_shell("homes > /tmp/kt1447.txt"), 0);
+    read_small_file("/tmp/kt1447.txt", out, sizeof out);
+    KCHECK(out[0] != '\0' && strstr(out, "KT1447") == NULL);
+    KCHECK_EQ(keepfiles_status(&s, &root), 0);
+    KCHECK(strcmp(s.recovery_key, "KT1447-ABCD-EFGH") == 0);
+    /* --json into a file: handed out there, once, under its own name. */
+    KCHECK_EQ(root_shell("homes --json > /tmp/kt1447.txt"), 0);
+    read_small_file("/tmp/kt1447.txt", out, sizeof out);
+    KCHECK(strstr(out, "\"pending_recovery_key\":\"KT1447-ABCD-EFGH\"") != NULL);
+    KCHECK_EQ(keepfiles_status(&s, &root), 0);
+    KCHECK_EQ(s.recovery_key[0], '\0');
+    /* Handed out: the next `homes --json` has none. */
+    KCHECK_EQ(root_shell("homes --json > /tmp/kt1447.txt"), 0);
+    read_small_file("/tmp/kt1447.txt", out, sizeof out);
+    KCHECK(out[0] == '{' && strstr(out, "pending_recovery_key") == NULL);
+    secure_zero(out, sizeof out);
+    vfs_unlink("/tmp/kt1447.txt");
+    keepfiles_test_set_finished(NULL);
 }

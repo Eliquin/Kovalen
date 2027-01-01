@@ -44,7 +44,8 @@
  *   there are never two free blocks next to each other, and memory freed
  *   in any order becomes one big block again. A completely free arena is
  *   returned to the kernel - except one, kept as a spare (whose RAM is
- *   given back all the same, give_back_free_pages): a program that
+ *   given back all the same, give_back_free_pages, by the automatic
+ *   release below): a program that
  *   allocates and frees around an arena boundary would otherwise map and
  *   unmap a whole arena on every call.
  *
@@ -65,9 +66,12 @@
  *   a damaged link ends the program with "heap corrupted" instead of
  *   letting the unlink write where the damage says (audit 14, M1).
  *
- * GIVING RAM BACK (audit 14, M2)
- *   An arena goes back to the kernel only when all of it is free, so a
- *   big free block between live ones keeps its pages. malloc_release()
+ * GIVING RAM BACK (audit 14, M2; K1231)
+ *   An arena goes back to the kernel only when all of it is free. A big
+ *   free block between live ones (256 KiB or more) gives its inner pages
+ *   back by itself, as a whole free spare arena does - once 256 KiB were
+ *   freed since the last time (auto_release: the hysteresis keeps a
+ *   free/malloc loop from advising and faulting at every call). malloc_release()
  *   gives the RAM of every free block's whole pages back (the pages
  *   strictly inside it, MEMORY_ADVICE_DONT_NEED; they come back zeroed
  *   when a block is cut from there again) - what a program does when the
@@ -132,6 +136,7 @@ static uint64_t      bin_map;           /* bit i set: bins[i] is not empty */
 static struct arena *arenas;            /* list of 1 MiB arenas            */
 static struct arena *large_blocks;      /* list of big blocks' mappings    */
 static size_t        arena_count, large_count, bytes_in_use, blocks_in_use;
+static size_t        freed_since_release;   /* K1231: bytes, since the last release */
 /* One completely free arena is kept instead of being returned, so a
  * program that hovers at an arena boundary (malloc, free, malloc, ...)
  * doesn't map and unmap 1 MiB - a system call plus 256 zeroed pages - on
@@ -479,6 +484,7 @@ static size_t give_back_free_pages(struct block *free_block, struct block *end_m
 static size_t heap_release(void)
 {
     size_t bytes = 0;
+    freed_since_release = 0;            /* (everything free is given back) */
     for (unsigned i = 0; i < 64; i++) {
         for (struct block *b = bins[i]; b != NULL; b = links(b)->next) {
             verify_header(b);
@@ -586,6 +592,33 @@ void *calloc(size_t count, size_t size)
 
 /* -------------------------------------------------------------- free -- */
 
+/*
+ * The automatic release (K1231). free() gives RAM back by itself, with a
+ * hysteresis: only once AUTO_RELEASE_EVERY bytes were freed since the
+ * last time, so a program that frees and allocates in a loop advises and
+ * faults at most once per that much freeing - not at every free (before
+ * K1231 a wholly free spare arena gave its pages back at every free: a
+ * malloc+free loop of 64 bytes took 30 us, a system call and a page
+ * fault each time). Then the free block just made gives back its inner
+ * pages if it is AUTO_RELEASE_MIN or more, or is a whole spare arena.
+ * What stays is bounded: free blocks smaller than that, and at most
+ * AUTO_RELEASE_EVERY freed since; malloc_release (SIGMEMORY) takes it all.
+ */
+#define AUTO_RELEASE_MIN    (256 * 1024)
+#define AUTO_RELEASE_EVERY  (256 * 1024)
+
+/* Lock held: free block `b` (its end at `after`, in its bin) gives its
+ * inner pages back if the above says so. */
+static void auto_release(struct block *b, struct block *after, bool whole_arena)
+{
+    if (freed_since_release < AUTO_RELEASE_EVERY ||
+        (!whole_arena && block_size(b) < AUTO_RELEASE_MIN) || (b->size_flags & FLAG_RELEASED))
+        return;
+    freed_since_release = 0;
+    give_back_free_pages(b, after);
+    set_header(b, b->prev_size, block_size(b), FLAG_RELEASED, 0);
+}
+
 /* Is `b` a block inside one of our arenas or large mappings? */
 static bool owned_by_us(const struct block *b)
 {
@@ -649,6 +682,7 @@ static void heap_free(void *pointer)
 
     /* Merge with free neighbours. */
     size_t size = block_size(b);
+    freed_since_release += size;
     struct block *next = next_block(b);
     verify_header(next);
     if (!in_use(next)) {
@@ -682,11 +716,11 @@ static void heap_free(void *pointer)
         }
         spare_arena = a;
         bin_insert(b);
-        give_back_free_pages(b, after);
-        set_header(b, b->prev_size, size, FLAG_RELEASED, 0);
+        auto_release(b, after, true);
         return;
     }
     bin_insert(b);
+    auto_release(b, after, false);
 }
 
 /* ------------------------------------------------------------ realloc -- */

@@ -413,6 +413,7 @@ static struct process *process_allocate(const char *name)
     rwsem_init(&p->memory_lock, "process memory");
     p->touch_lock = (struct spinlock)SPINLOCK_INIT("process touch promises");
     mutex_init(&p->agent_map_lock, "agent map");
+    p->agent_senders_lock = (struct spinlock)SPINLOCK_INIT("process agent senders");
     p->account_slot = -1;               /* K861: counted at the spawn */
     p->agent_slot = -1;
     list_init(&p->regions);
@@ -524,6 +525,7 @@ static int push_arguments(struct process *p, const char *const *argv, size_t arg
         { AT_GID, p->cred.gid }, { AT_EGID, p->cred.gid }, { AT_SECURE, 0 },
         { AT_RANDOM, random_at }, { AT_HWCAP, edx }, { AT_HWCAP2, 0 }, { AT_CLKTCK, 100 },
         { AT_PLATFORM, platform_at }, { AT_EXECFN, path_at },
+        { AT_MINSIGSTKSZ, signal_frame_size() },
         { AT_KOVALEN_STACK, elf->stack_pages * PAGE_SIZE }, { AT_NULL, 0 },
     };
     STATIC_ASSERT(sizeof aux / sizeof aux[0] <= START_AUX_MAX, "START_AUX_MAX");
@@ -819,7 +821,8 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
                       struct process *parent, const char *cwd, unsigned flags_in,
                       const struct cred *cred_in, const struct spawn_std *std,
                       const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
-                      struct terminal *shell_of, struct process **out)
+                      struct terminal *shell_of, const struct spawn_signals *signals,
+                      struct process **out)
 {
     struct cred cred = cred_in != NULL ? *cred_in : cred_current();
     /*
@@ -924,10 +927,31 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
      * set now, before its program is loaded and its stack mapped, so every
      * page promised to it is counted in the group that will take it back
      * (free_process leaves the group, also when the spawn fails). */
-    p->rgroup = group != NULL ? group : parent != NULL ? parent->rgroup : NULL;
-    if (p->rgroup != NULL) {
-        rgroup_hold(p->rgroup);
-        rgroup_member_join(p->rgroup);
+    struct rgroup *joining = group != NULL ? group : parent != NULL ? parent->rgroup : NULL;
+    if (joining != NULL) {
+        /* Past its process limit, or ending (K1430): nothing starts in it. */
+        err = rgroup_member_join(joining);
+        if (err < 0) {
+            process_discard(p);         /* closes the image too */
+            return err;
+        }
+        rgroup_hold(joining);
+        p->rgroup = joining;
+        /* Its handle limit: only the first slots of its table, from the
+         * start (K1430). */
+        uint32_t handles = __atomic_load_n(&joining->handle_limit, __ATOMIC_ACQUIRE);
+        if (handles != 0 && handles < HANDLE_TABLE_SIZE)
+            p->handles.usable = handles;
+        p->handles.group = joining;
+        /* Process 1 and the protected services are never killed, so their
+         * group can't end them on a limit (review of K1430, L4). */
+        if (flags_in & (SPAWN_INIT | SPAWN_PROTECTED | SPAWN_ACCOUNT_SERVICE)) {
+            err = rgroup_join_unkillable(joining);
+            if (err < 0) {
+                process_discard(p);
+                return err;
+            }
+        }
     }
     /* Its page tables count against it and that group from the first
      * (audit MM-3): set before anything is mapped. */
@@ -1020,6 +1044,10 @@ static int spawn_core(const char *program, const char *const *argv, size_t argc,
         return -ENOMEM;
     }
     signal_thread_init(t, NULL);        /* a new program: nothing blocked */
+    /* K1242: posix_spawn's mask and ignored signals, before the process
+     * is known to anyone (nothing can be sent to it yet). */
+    if (signals != NULL)
+        signal_spawn_apply(p, t, signals->blocked, signals->ignored);
     int account_slot = -1, agent_slot = -1;     /* K861 */
 
     uint64_t flags = spin_lock_irqsave(&process_lock);
@@ -1130,7 +1158,17 @@ int process_spawn_agent(const char *program, const char *const *argv, size_t arg
                         struct process **out)
 {
     return spawn_core(program, argv, argc, parent, cwd, flags_in, cred_in, std, env, group,
-                      agent_in, NULL, out);
+                      agent_in, NULL, NULL, out);
+}
+
+int process_spawn_signals(const char *program, const char *const *argv, size_t argc,
+                          struct process *parent, const char *cwd, unsigned flags_in,
+                          const struct cred *cred_in, const struct spawn_std *std,
+                          const struct spawn_env *env, struct rgroup *group, uint32_t agent_in,
+                          const struct spawn_signals *signals, struct process **out)
+{
+    return spawn_core(program, argv, argc, parent, cwd, flags_in, cred_in, std, env, group,
+                      agent_in, NULL, signals, out);
 }
 
 int process_spawn_terminal_shell(const char *program, struct process *parent,
@@ -1148,7 +1186,7 @@ int process_spawn_terminal_shell(const char *program, struct process *parent,
      * window's program waiting for any child, the shell ending at once)
      * could let the process go. */
     return spawn_core(program, argv, 1, parent, cwd, SPAWN_HOLD, cred, &none, NULL, NULL,
-                      AGENT_INHERIT, terminal, out);
+                      AGENT_INHERIT, terminal, NULL, out);
 }
 
 /* ------------------------------------------------------------- waiting -- */
@@ -1458,6 +1496,20 @@ static void init_ending(struct process *p, int exit_code)
           p->name, exit_code);
 }
 
+/* Tests (K1560): called by an ending process right after it handed its
+ * children on (process_exit, step 3), with no lock held. */
+static void (*orphans_test_hook)(struct process *p);
+
+void process_orphans_test_hook(void (*hook)(struct process *p))
+{
+    __atomic_store_n(&orphans_test_hook, hook, __ATOMIC_RELEASE);
+}
+
+bool process_orphans_test_hook_disarm(void)
+{
+    return __atomic_exchange_n(&orphans_test_hook, NULL, __ATOMIC_ACQ_REL) != NULL;
+}
+
 void process_exit(int exit_code)
 {
     struct process *p = process_current();
@@ -1560,12 +1612,32 @@ void process_exit(int exit_code)
         (in_foreground_locked(p) || (adopter != NULL && in_foreground_locked(adopter)));
     while (!list_empty(&p->children)) {
         struct list_node *node = list_pop_front(&p->children);
-        if (adopter == NULL) {
-            list_push_back(&orphans, node);
-            continue;
-        }
         struct process *child = list_entry(node, struct process, sibling_node);
         p->child_count--;
+        if (adopter == NULL) {
+            /*
+             * K1560: let it go HERE, under the lock, as process_release
+             * would - never later from a list of our own. A terminal's
+             * shell collects itself when it ends (step 4): ending at this
+             * moment (we closed its terminal in step 1), it could release
+             * itself while it sat on that list, or between our taking it
+             * off and our release - and then we released a descriptor its
+             * last reference had freed ("process descriptor ... is
+             * corrupted", found by the system-call fuzzer). Marked
+             * released now, it no longer collects itself; one it has
+             * claimed already (collecting) is its claimer's to release.
+             * Only our own threads could claim it otherwise (SYS_WAIT),
+             * and they are all gone (step 0).
+             */
+            child->parent = NULL;
+            if (child->collecting)
+                continue;
+            KASSERT(!child->handle_released);   /* released = off our list */
+            child->handle_released = true;
+            if (put_locked(child))
+                list_push_back(&orphans, node); /* the last reference: freed below */
+            continue;
+        }
         child->parent = adopter;
         list_push_back(&adopter->children, node);
         adopter->child_count++;
@@ -1587,9 +1659,16 @@ void process_exit(int exit_code)
         tty_gate_changed();
     if (had_children && p->terminal != NULL)
         terminal_gate_changed(p->terminal);     /* that terminal's own gate */
+    /* Tests (K1560): every child is handed on by now. */
+    void (*orphans_hook)(struct process *) = __atomic_load_n(&orphans_test_hook,
+                                                             __ATOMIC_ACQUIRE);
+    if (orphans_hook != NULL)
+        orphans_hook(p);
+    /* Orphans whose last reference we held: nobody else can reach them
+     * (off every list, no references), so the list is ours alone. */
     struct list_node *node;
     while ((node = list_pop_front(&orphans)) != NULL)
-        process_release(list_entry(node, struct process, sibling_node));
+        free_process(list_entry(node, struct process, sibling_node));
 
     /* 4. Become a zombie: record the exit code and tell anyone waiting -
      *    the parent also with SIGCHLD (ignored unless it has a handler).
@@ -1872,7 +1951,8 @@ void process_return_to_user_check(struct interrupt_frame *frame)
         return;
     if (!t->stop_requested && !__atomic_load_n(&p->suspended, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&p->agent_held, __ATOMIC_ACQUIRE) &&
-        !(t->signal_pending && frame != NULL) && !rgroup_throttled(p->rgroup))
+        !(t->signal_pending && frame != NULL) && !rgroup_throttled(p->rgroup) &&
+        !rgroup_ending(p->rgroup))
         return;
     /* Both cases may sleep. The interrupt-return path calls us with
      * interrupts off (the interrupt itself is over by now); put them back
@@ -1893,6 +1973,14 @@ void process_return_to_user_check(struct interrupt_frame *frame)
      * no lock and is in the middle of nothing in the kernel. */
     if (!t->stop_requested && rgroup_throttled(p->rgroup))
         rgroup_wait_for_period(p->rgroup);
+    /* Its resource group passed a limit that ends it (K1430, END ON
+     * LIMIT): the first member here kills every member - itself too -
+     * with the kernel's authority; process 1 sees the service end and
+     * asks the group which limit it was. */
+    if (!t->stop_requested && rgroup_ending(p->rgroup) && rgroup_take_end(p->rgroup)) {
+        struct cred kernel = CRED_ROOT;
+        process_rgroup_kill(p->rgroup, &kernel, 0);
+    }
     if (t->stop_requested) {
         int code = __atomic_load_n(&p->kill_exit_code, __ATOMIC_ACQUIRE);
         process_exit(code != 0 ? code : EXIT_KILLED);
@@ -3040,6 +3128,45 @@ bool process_unstoppable(const struct process *p)
 bool process_is_service(const struct process *p)
 {
     return p != NULL && p->service;
+}
+
+bool process_may_record_service_refusals(const struct process *p)
+{
+    if (p == NULL || p->cred.agent != 0)
+        return false;
+    if (p == init_process)
+        return true;
+    if (!p->system_program)
+        return false;
+    /* p->path is set once, before the process runs: no lock needed. */
+    return p->service || strcmp(p->path, "/bin/transferk") == 0;
+}
+
+void process_agent_message_taken(struct process *p, uint32_t agent, int64_t pid)
+{
+    if (agent == 0)
+        return;
+    uint64_t flags = spin_lock_irqsave(&p->agent_senders_lock);
+    uint32_t i = p->agent_senders_next++ % PROCESS_AGENT_SENDERS;
+    p->agent_senders[i].agent = agent;
+    p->agent_senders[i].pid = pid;
+    spin_unlock_irqrestore(&p->agent_senders_lock, flags);
+}
+
+bool process_agent_message_use(struct process *p, uint32_t agent, int64_t pid)
+{
+    if (agent == 0)
+        return false;
+    bool found = false;
+    uint64_t flags = spin_lock_irqsave(&p->agent_senders_lock);
+    for (uint32_t i = 0; i < PROCESS_AGENT_SENDERS && !found; i++) {
+        if (p->agent_senders[i].agent == agent && p->agent_senders[i].pid == pid) {
+            p->agent_senders[i].agent = 0;      /* one record per message */
+            found = true;
+        }
+    }
+    spin_unlock_irqrestore(&p->agent_senders_lock, flags);
+    return found;
 }
 
 void process_init_test_hook(void (*hook)(int exit_code))

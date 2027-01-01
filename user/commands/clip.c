@@ -16,6 +16,7 @@
  * of the text is shown; redirected, all of it is written, byte for byte.
  */
 #include "command.h"
+#include "lib/safe_name.h"
 #include "clipboard.h"
 
 #define SHOWN_MAX 4096          /* bytes of text shown on the screen */
@@ -169,9 +170,20 @@ static void show(void)
     if (files)
         command_print(&c, "Files, to be %s (paste them in Files):\n",
                       (info.flags & CLIPBOARD_CUT) ? "moved" : "copied");
+    /* At the screen the text is shown as text (K1445, audit 16 L3): a
+     * clip may hold terminal control bytes, which would act on the
+     * terminal; `clip > FILE` above keeps every byte. Cut at SHOWN_MAX
+     * (never inside a UTF-8 character: safe_text would show its first
+     * bytes as \xHH), and the cut part made safe. */
     size_t shown = length > SHOWN_MAX ? SHOWN_MAX : length;
-    command_write(&c, text, shown);
-    if (shown > 0 && text[shown - 1] != '\n')
+    while (shown > 0 && shown < length && ((unsigned char)text[shown] & 0xC0) == 0x80)
+        shown--;
+    static char cut[SHOWN_MAX + 1], safe[SAFE_NAME_SIZE(SHOWN_MAX)];
+    memcpy(cut, text, shown);
+    cut[shown] = '\0';
+    size_t safe_length = safe_text(cut, safe, sizeof safe);
+    command_write(&c, safe, safe_length);
+    if (safe_length > 0 && safe[safe_length - 1] != '\n')
         command_write(&c, "\n", 1);
     if (shown < length)
         command_print(&c, "... (%lu bytes in all; 'clip > FILE' saves everything)\n",

@@ -249,7 +249,8 @@ KTEST(desktop_decodes_the_wallpaper_off_its_main_thread)
  * short lock wait - `desktop --selftest saving`: 30 key repeats are one
  * save, a steady stream is still saved, a lock held by someone else costs
  * the main loop a short wait (not 3 s) and the change is kept and saved
- * once the lock is free.
+ * once the lock is free. And K1321: the calendar's snoozed reminders kept
+ * in desktop.conf, read back whole, late and damaged lines dropped.
  */
 KTEST(desktop_saves_its_choices_after_a_burst_without_waiting_on_a_lock)
 {
@@ -769,7 +770,10 @@ KTEST(desktop_shows_a_programs_media_island_and_sends_its_controls_back)
         band2 = island_band(base, now, again, &top2);
         kprintf("    opened: rows %d..%d\n", top2, top2 + band2 - 1);
         if (band2 >= 140) {
-            int32_t px = (w - 440) / 2 + 351, py = top2 + 120;
+            /* Next's centre (media.c control_rect): the column (pad 16,
+             * art 116, gap 18) + SKIP/2 + 4 + two CONTROL_GAPs = 274; the
+             * volume slider (K1371) starts at 326, where Next used to be. */
+            int32_t px = (w - 440) / 2 + 274, py = top2 + 120;
             glide(w / 2, cy, px, py);
             thread_sleep_ms(150);
             buttons(px, py, BUTTON_LEFT);

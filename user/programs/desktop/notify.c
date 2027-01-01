@@ -94,6 +94,7 @@
  */
 #include "desktop.h"
 #include "desktop_prefs.h"
+#include "gates.h"
 #include "islands.h"
 #include "notify_rules.h"
 #include "lib/time.h"
@@ -176,12 +177,25 @@ int notify_unseen(void)
     return nt.unseen;
 }
 
+/* A field kept as given, but with no newlines or control codes: the
+ * icon's name and the command a double-click runs (changing them would
+ * run or show something else). */
 static void copy_clean(char *dst, const char *src, size_t size)
 {
     strlcpy(dst, src != NULL ? src : "", size);
     for (char *p = dst; *p != '\0'; p++)
         if ((unsigned char)*p < 0x20)
             *p = ' ';                   /* no newlines or control codes */
+}
+
+/* A text the person reads (title, body, a button, an agent's name):
+ * cleaned as window titles and tray texts are (gates_clean_text: controls
+ * as spaces, invisible and direction-changing characters and bad UTF-8 as
+ * U+FFFD), so a notification can't carry a right-to-left override or
+ * zero-width characters that make it read as another program's (K1350). */
+static void copy_shown(char *dst, const char *src, size_t size)
+{
+    (void)gates_clean_text(src, src != NULL ? strlen(src) : 0, dst, size);
 }
 
 /* -------------------------------------------------------------- islands -- */
@@ -344,7 +358,11 @@ static void sender_words(const struct note *n, char *out, size_t size)
         const char *slash = strrchr(at, '/');
         copy_text(name, sizeof name, slash != NULL && slash[1] != '\0' ? slash + 1 : at);
     }
-    snprintf(out, size, "\xC2\xB7 %s", name);
+    /* The subject is kept as the kernel named it (it finds the app), but
+     * a file's name in it is shown cleaned, as any text (K1350). */
+    char shown[NOTIFY_SUBJECT_MAX];
+    copy_shown(shown, name, sizeof shown);
+    snprintf(out, size, "\xC2\xB7 %s", shown);
 }
 
 static int32_t sender_width(const struct note *n)
@@ -1186,6 +1204,14 @@ static void per_app_open(void)
     notify_record_load(pa.file, &pa.rec);
 }
 
+static bool breaks_through(const char *subject)
+{
+    per_app_open();
+    if (pa.switches != NULL)
+        (void)settings_refresh(pa.switches);   /* a switch counts at once */
+    return notify_app_breaks_through(pa.switches, subject);
+}
+
 bool notify_subject_allowed(const char *subject)
 {
     per_app_open();
@@ -1591,6 +1617,21 @@ static bool popup_allowed(void)
     return prefs_popup_shown(is.popups, dnd);
 }
 
+static bool breaks_through(const char *subject);
+
+/* ... and for this island: also an urgent live island of a program the
+ * person lets through Do Not Disturb (K1320; Settings > Notifications >
+ * Apps) - never an agent's, never with pop-ups off, never another kind. */
+static bool popup_allowed_for(const struct note *n)
+{
+    if (popup_allowed())
+        return true;
+    if (!n->live || !(n->flags & WM_ISLAND_URGENT) || n->agent || n->subject[0] == '\0' ||
+        !is.popups)
+        return false;
+    return breaks_through(n->subject);
+}
+
 static uint64_t popup_ms(const struct note *n)
 {
     if (n->flags & (WM_ISLAND_ONGOING | WM_ISLAND_URGENT))
@@ -1606,15 +1647,15 @@ static struct note *note_insert(const struct note *tmpl);
 /* The message's state into n (the rest of n kept). */
 static void note_from_set(struct note *n, const struct wm_island_set *m)
 {
-    copy_clean(n->title, m->title, sizeof n->title);
-    copy_clean(n->body, m->body, sizeof n->body);
+    copy_shown(n->title, m->title, sizeof n->title);
+    copy_shown(n->body, m->body, sizeof n->body);
     copy_clean(n->icon, m->icon, sizeof n->icon);
     n->kind = m->kind;
     n->flags = m->flags;
     n->progress = m->progress;
     n->seconds_left = m->seconds_left;
     for (int b = 0; b < WM_ISLAND_BUTTONS; b++)
-        copy_clean(n->buttons[b], m->buttons[b], sizeof n->buttons[b]);
+        copy_shown(n->buttons[b], m->buttons[b], sizeof n->buttons[b]);
     n->live = true;
 }
 
@@ -1646,7 +1687,7 @@ static int live_set(struct client *c, notify_live_fn owner, uint64_t id,
         copy_clean(n.subject, subject, sizeof n.subject);
         n.pid = pid;
         n.agent = agent;
-        copy_clean(n.agent_name, agent_name, sizeof n.agent_name);
+        copy_shown(n.agent_name, agent_name, sizeof n.agent_name);
         n.open = (uint8_t)open;
         copy_clean(n.command, command, sizeof n.command);
         memset(l, 0, sizeof *l);
@@ -1657,7 +1698,7 @@ static int live_set(struct client *c, notify_live_fn owner, uint64_t id,
         l->generation = m->generation;
         l->n = *note_insert(&n);        /* the bell's entry: its seq and time */
         l->drawn_at = desktop.now;
-        if (popup_allowed() && !quiet) {
+        if (popup_allowed_for(&l->n) && !quiet) {
             island_push(&l->n, popup_ms(&l->n));
         } else if (l->n.flags & WM_ISLAND_ONGOING) {
             l->hidden = true;           /* the bell's list; back when it may */
@@ -1689,7 +1730,7 @@ static int live_set(struct client *c, notify_live_fn owner, uint64_t id,
         l->hidden = false;
         l->by_person = false;
         l->pending = false;
-        if (popup_allowed()) {
+        if (popup_allowed_for(&l->n)) {
             island_push(&l->n, popup_ms(&l->n));
         } else {
             uint32_t gen = l->generation;
@@ -1719,11 +1760,15 @@ static void live_clear(struct live *l)
  * a reminder must not be lost in the bell's list for the session. */
 static void lives_return(void)
 {
-    if (!popup_allowed())
-        return;
+    if (!is.read)
+        islands_settings();
+    if (!is.popups)
+        return;                         /* (nothing breaks through that) */
+    bool all = popup_allowed();
     for (int k = 0; k < LIVE_MAX && is.count < ISLANDS_MAX; k++) {
         struct live *l = &lv.lives[k];
-        if (!l->used || !l->hidden || l->by_person || island_find(l->n.seq) >= 0)
+        if (!l->used || !l->hidden || l->by_person || island_find(l->n.seq) >= 0 ||
+            (!all && !popup_allowed_for(&l->n)))
             continue;
         l->hidden = false;
         island_push(&l->n, popup_ms(&l->n));
@@ -1946,7 +1991,7 @@ static const char *agent_name_of(uint32_t id, char out[AGENT_NAME_MAX])
     long n = agent_list(list, AGENTS_MAX);
     for (long k = 0; k < n && k < AGENTS_MAX; k++)
         if (list[k].id == id) {
-            copy_clean(out, list[k].name, AGENT_NAME_MAX);
+            copy_shown(out, list[k].name, AGENT_NAME_MAX);
             break;
         }
     return out;
@@ -2077,6 +2122,13 @@ void notify_client_gone(struct client *c)
  * sender's notifications dropped and counted, others shown; the switch
  * read again at once; the record saved, read back, and its limit; a real
  * sender (ourselves) named by the kernel; a hostile record file. */
+static void k1320_owner(uint64_t id, uint32_t what, uint32_t button)
+{
+    (void)id;
+    (void)what;
+    (void)button;
+}
+
 void notify_selftest(const char *root)
 {
     char dir[FILE_PATH_MAX];
@@ -2110,12 +2162,41 @@ void notify_selftest(const char *root)
     CHECK(nt.count == before, "not in the bell's list");
     CHECK(notify_from_subject("bin:files", "Copied", "3 files", "files"), "shown");
     CHECK(nt.count == before + 1 && strcmp(nt.history[0].title, "Copied") == 0, "in the list");
+    /* K1350: a right-to-left override (U+202E) and a zero-width space
+     * (U+200B) never reach the screen - a title, a body, a live island's
+     * title and button, and a file's name in the sender - each shown as
+     * U+FFFD; plain text and other languages unchanged */
+    CHECK(notify_from_subject("bin:files", "Pay\xE2\x80\xAEnow", "a\xE2\x80\x8B" "b caf\xC3\xA9",
+                              "files"), "shown");
+    CHECK(strcmp(nt.history[0].title, "Pay\xEF\xBF\xBDnow") == 0 &&
+              strcmp(nt.history[0].body, "a\xEF\xBF\xBD" "b caf\xC3\xA9") == 0,
+          "the override and the zero-width space shown as U+FFFD: %s / %s",
+          nt.history[0].title, nt.history[0].body);
+    {
+        struct wm_island_set m;
+        memset(&m, 0, sizeof m);
+        strlcpy(m.title, "Files\xE2\x80\xAE", sizeof m.title);
+        strlcpy(m.body, "ok", sizeof m.body);
+        strlcpy(m.buttons[0], "\xE2\x80\x8BOpen", sizeof m.buttons[0]);
+        struct note ln;
+        memset(&ln, 0, sizeof ln);
+        note_from_set(&ln, &m);
+        CHECK(strcmp(ln.title, "Files\xEF\xBF\xBD") == 0 &&
+                  strcmp(ln.buttons[0], "\xEF\xBF\xBDOpen") == 0 && strcmp(ln.body, "ok") == 0,
+              "a live island's texts cleaned: %s / %s", ln.title, ln.buttons[0]);
+        struct note sn;
+        memset(&sn, 0, sizeof sn);
+        strlcpy(sn.subject, "bin:evil\xE2\x80\xAEtxt", sizeof sn.subject);
+        char words[NOTIFY_SUBJECT_MAX + 4];
+        sender_words(&sn, words, sizeof words);
+        CHECK(strcmp(words, "\xC2\xB7 evil\xEF\xBF\xBDtxt") == 0, "the sender cleaned: %s", words);
+    }
     /* a sender nobody can name (gone already): refused, counted apart
      * (the fresh review: shown, it slipped past its parent's switch) */
     CHECK(!notify_from_subject(NULL, "Ended", "x", "info"), "an unnamed sender refused");
     CHECK(pa.unnamed == 1, "and counted apart");
     notify_from(999999, "Gone", "y", "info");
-    CHECK(pa.unnamed == 2 && nt.count == before + 1, "a gone sender's: refused too");
+    CHECK(pa.unnamed == 2 && nt.count == before + 2, "a gone sender's: refused too");
     /* switched back on: counts at once */
     CHECK(settings_set_bool(other, NOTIFY_SECTION_APPS, key, true) == 0 &&
               settings_save(other) == 0, "switched on");
@@ -2143,7 +2224,7 @@ void notify_selftest(const char *root)
     notify_record_load(again, &back);
     const struct notify_sender *f = notify_record_find(&back, "bin:files");
     c = notify_record_find(&back, "app:chatty");
-    CHECK(back.count == 2 && f != NULL && f->shown == 2 && c != NULL && c->dropped == 1,
+    CHECK(back.count == 2 && f != NULL && f->shown == 3 && c != NULL && c->dropped == 1,
           "read back: %u senders", back.count);
     /* a hostile file: a key not the subject's, a bad subject, junk counts */
     char k2[NOTIFY_KEY_SIZE];
@@ -2169,6 +2250,58 @@ void notify_selftest(const char *root)
     CHECK(back.count == NOTIFY_SENDERS_MAX && notify_record_find(&back, "app:chatty") == NULL &&
               notify_record_find(&back, "bin:p66") != NULL, "kept %u", back.count);
     settings_close(again);
+
+    /* K1320: during Do Not Disturb an urgent live island pops up only
+     * from an app the person lets through - not an agent's program, not
+     * an ordinary island, not with pop-ups off */
+    {
+        struct settings *was_settings = desktop.settings;
+        desktop.settings = settings_open_in(dir, "desktop");
+        CHECK(desktop.settings != NULL, "a desktop.conf of the test's");
+        settings_set_bool(desktop.settings, "notifications", "do_not_disturb", true);
+        islands_settings();
+        is.count = 0;                   /* the limit's pop-ups above filled it */
+        int base = is.count;
+        struct wm_island_set m;
+        memset(&m, 0, sizeof m);
+        strlcpy(m.title, "Call", sizeof m.title);
+        m.kind = WM_ISLAND_MESSAGE;
+        m.flags = WM_ISLAND_URGENT | WM_ISLAND_ONGOING;
+        m.progress = WM_ISLAND_NO_PROGRESS;
+        m.seconds_left = WM_ISLAND_NO_TIME;
+        uint32_t rule;
+        CHECK(live_set(NULL, k1320_owner, 1, &m, "app:phone", 0, false, NULL,
+                       NOTIFY_OPEN_SENDER, "", false, &rule) == 0 && is.count == base,
+              "DND: an app not let through stays in the bell's list (%d up)", is.count - base);
+        char pk[NOTIFY_KEY_SIZE];
+        CHECK(notify_key("app:phone", pk) == 0 &&
+                  settings_set_bool(pa.switches, NOTIFY_SECTION_URGENT, pk, true) == 0 &&
+                  settings_save(pa.switches) == 0, "let through");
+        int set2 = live_set(NULL, k1320_owner, 2, &m, "app:phone", 0, false, NULL,
+                            NOTIFY_OPEN_SENDER, "", false, &rule);
+        CHECK(set2 == 0 && is.count == base + 1,
+              "its urgent island breaks through (%d, %d up, let through %d, pop-ups %d)", set2,
+              is.count - base, breaks_through("app:phone"), is.popups);
+        CHECK(live_set(NULL, k1320_owner, 3, &m, "app:phone", 0, true, "helper",
+                       NOTIFY_OPEN_SENDER, "", false, &rule) == 0 && is.count == base + 1,
+              "an agent's program never does (%d up)", is.count - base);
+        m.flags = WM_ISLAND_ONGOING;
+        CHECK(live_set(NULL, k1320_owner, 4, &m, "app:phone", 0, false, NULL,
+                       NOTIFY_OPEN_SENDER, "", false, &rule) == 0 && is.count == base + 1,
+              "nor its ordinary one (%d up)", is.count - base);
+        CHECK(live_set(NULL, k1320_owner, 5, &m, "app:other", 0, false, NULL,
+                       NOTIFY_OPEN_SENDER, "", false, &rule) == 0 && is.count == base + 1,
+              "nor another app's");
+        m.flags = WM_ISLAND_URGENT | WM_ISLAND_ONGOING;
+        settings_set_bool(desktop.settings, "notifications", "popups", false);
+        islands_settings();
+        CHECK(live_set(NULL, k1320_owner, 6, &m, "app:phone", 0, false, NULL,
+                       NOTIFY_OPEN_SENDER, "", false, &rule) == 0 && is.count == base + 1,
+              "nor past pop-ups off");
+        settings_close(desktop.settings);
+        desktop.settings = was_settings;
+        islands_settings();
+    }
 
     /* leave the list, the islands and the record as they were */
     nt.count = before;
@@ -2271,8 +2404,8 @@ static void notify_note(const char *title, const char *body, const char *icon,
 {
     struct note t;
     memset(&t, 0, sizeof t);
-    copy_clean(t.title, title, sizeof t.title);
-    copy_clean(t.body, body, sizeof t.body);
+    copy_shown(t.title, title, sizeof t.title);
+    copy_shown(t.body, body, sizeof t.body);
     copy_clean(t.icon, icon, sizeof t.icon);
     copy_clean(t.subject, subject, sizeof t.subject);
     t.pid = pid;
@@ -2282,7 +2415,7 @@ static void notify_note(const char *title, const char *body, const char *icon,
     t.progress = WM_ISLAND_NO_PROGRESS;
     t.seconds_left = WM_ISLAND_NO_TIME;
     t.agent = agent_name != NULL;
-    copy_clean(t.agent_name, agent_name, sizeof t.agent_name);
+    copy_shown(t.agent_name, agent_name, sizeof t.agent_name);
     struct note *n = note_insert(&t);
     if (popup_allowed())
         island_push(n, popup_ms(n));

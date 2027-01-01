@@ -19,6 +19,8 @@
  *     (the pin), the real one put back is taken again; a boot from
  *     a CD/DVD allows only disks inside the computer; a boot from the
  *     network, or one the bootloader didn't describe, allows none.
+ *   - each refusal is kept for the boot (K1412 L4), as the login screen's
+ *     LOGIN_FLAG_DISK_* bits say it when the accounts are in memory.
  */
 #include "test/ktest.h"
 #include "fs/storage.h"
@@ -28,6 +30,8 @@
 #include "block/bootdisk.h"
 #include "block/ptable.h"
 #include "session/homes.h"
+#include "session/session.h"
+#include "abi/syscall.h"
 #include "proc/cred.h"
 #include "lib/string.h"
 #include "lib/format.h"
@@ -251,9 +255,13 @@ KTEST(a_stick_that_comes_first_never_takes_the_system_disks_place)
     KCHECK_EQ(bootdisk_origin(), BOOTDISK_FROM_DISK);
 
     const char *why = NULL;
+    KCHECK_EQ(storage_system_disk_refusals(), 0u);     /* (put aside with the pin) */
     KCHECK(!storage_system_disk_allowed(first, &why));
     KCHECK(why != NULL && strstr(why, "not on the disk Kovalen started from") != NULL);
     KCHECK(host == NULL || !storage_system_disk_allowed(host, NULL));
+    /* K1412 L4: the refusal is kept for the login screen's line. */
+    KCHECK_EQ(storage_system_disk_refusals(), STORAGE_REFUSED_ELSEWHERE);
+    KCHECK_EQ(session_login_disk_flags(storage_system_disk_refusals()), LOGIN_FLAG_DISK_ELSEWHERE);
 
     /* The boot's mounting step, the boot stick not there yet: nothing at
      * /disk, the first stick passed over. */
@@ -318,6 +326,9 @@ KTEST(a_stick_that_comes_first_never_takes_the_system_disks_place)
     KCHECK(st.twin != NULL);
     KCHECK(!storage_system_disk_allowed(sys, &why));
     KCHECK(why != NULL && strstr(why, "remove the other Kovalen stick") != NULL);
+    KCHECK(storage_system_disk_refusals() & STORAGE_REFUSED_TWINS);
+    KCHECK(session_login_disk_flags(storage_system_disk_refusals()) & LOGIN_FLAG_DISK_TWINS);
+    KCHECK(!(storage_system_disk_refusals() & (STORAGE_REFUSED_UNKNOWN | STORAGE_REFUSED_SWAPPED)));
     KCHECK(!storage_system_disk_allowed(st.twin, NULL));
     homes_test_choose();                /* (as at the next login) */
     KCHECK(!homes_where(where, sizeof where));
@@ -340,10 +351,14 @@ KTEST(a_stick_that_comes_first_never_takes_the_system_disks_place)
     KCHECK_EQ(bootdisk_origin(), BOOTDISK_FROM_OPTICAL);
     KCHECK(!storage_system_disk_allowed(first, NULL));
     KCHECK(!storage_system_disk_allowed(sys, NULL));
+    KCHECK(storage_system_disk_refusals() & STORAGE_REFUSED_OUTSIDE);
+    KCHECK(session_login_disk_flags(STORAGE_REFUSED_OUTSIDE) == LOGIN_FLAG_DISK_OUTSIDE);
     /* From the network, or not said: none - nothing at /disk. */
     bootdisk_pretend(&net);
     KCHECK_EQ(bootdisk_origin(), BOOTDISK_FROM_NETWORK);
     KCHECK(!storage_system_disk_allowed(sys, NULL));
+    KCHECK(storage_system_disk_refusals() & STORAGE_REFUSED_UNKNOWN);
+    KCHECK(session_login_disk_flags(STORAGE_REFUSED_UNKNOWN) == LOGIN_FLAG_DISK_UNKNOWN);
     KCHECK(host == NULL || !storage_system_disk_allowed(host, NULL));
     bootdisk_pretend(&none);
     KCHECK_EQ(bootdisk_origin(), BOOTDISK_FROM_UNKNOWN);
@@ -415,8 +430,11 @@ KTEST(the_system_disk_pulled_and_put_back_must_be_the_same_stick)
     KCHECK_EQ(err, 0);
     KCHECK(!block_boot_twins_seen());                   /* never both at once */
     const char *why = NULL;
+    KCHECK(!(storage_system_disk_refusals() & STORAGE_REFUSED_SWAPPED));
     KCHECK(!storage_system_disk_allowed(st.swap, &why));
     KCHECK(why != NULL && strstr(why, "not the volume this boot took") != NULL);
+    KCHECK(storage_system_disk_refusals() & STORAGE_REFUSED_SWAPPED);   /* K1412 L4 */
+    KCHECK(session_login_disk_flags(STORAGE_REFUSED_SWAPPED) == LOGIN_FLAG_DISK_SWAPPED);
     KCHECK_EQ(mount_auto(st.swap, path), 0);
     KCHECK(strcmp(path, SYSTEM_DISK_PATH) != 0);
     KCHECK_EQ(unmount_path(path), 0);

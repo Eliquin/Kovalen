@@ -1,0 +1,60 @@
+Kovalen's patch to musl 1.2.5 (applied by user/musl/musl.mk after unpacking).
+
+The alternate signal stack's size (K1244). On Kovalen every handler a
+program installs runs through the layer's trampoline (src/kovalen/
+signal.c), which builds a siginfo_t and a ucontext_t above the kernel's
+frame before the handler's own frame: the kernel's frame (200 bytes plus
+the FPU image: 512 with SSE only, 832 with AVX, 2688 with AVX-512, and 64
+for its alignment; AT_MINSIGSTKSZ) plus about 1.2 KB of the trampoline
+plus room for the handler itself. Linux's 2048 is not enough for that.
+
+- MINSIGSTKSZ is 6144: the most it takes on any processor Kovalen runs
+  on today (AVX-512: 2952 + 1536 + 1024 = 5512, rounded up). SIGSTKSZ is
+  16384 (abi/signal.h's SIGNAL_STACK_SIZE), room for a real handler.
+- sysconf(_SC_MINSIGSTKSZ) asks the layer (__kv_minsigstksz: the
+  kernel's frame on this processor, the trampoline and the handler's
+  room, never below MINSIGSTKSZ), and _SC_SIGSTKSZ adds SIGSTKSZ -
+  MINSIGSTKSZ to it, as before.
+- The layer's sigaltstack refuses (ENOMEM) a stack smaller than that,
+  so a handler never runs below the stack it was given.
+
+Tested by muslsignals (KTEST musl_signals_work): the numbers, the
+refusals, and the depth a handler on a stack of exactly the minimum
+reaches, measured.
+
+diff -ruN a/arch/x86_64/bits/signal.h b/arch/x86_64/bits/signal.h
+--- a/arch/x86_64/bits/signal.h
++++ b/arch/x86_64/bits/signal.h
+@@ -2,8 +2,8 @@
+  || defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
+ 
+ #if defined(_XOPEN_SOURCE) || defined(_GNU_SOURCE) || defined(_BSD_SOURCE)
+-#define MINSIGSTKSZ 2048
+-#define SIGSTKSZ 8192
++#define MINSIGSTKSZ 6144
++#define SIGSTKSZ 16384
+ #endif
+ 
+ #ifdef _GNU_SOURCE
+diff -ruN a/src/conf/sysconf.c b/src/conf/sysconf.c
+--- a/src/conf/sysconf.c
++++ b/src/conf/sysconf.c
+@@ -8,6 +8,8 @@
+ #include "syscall.h"
+ #include "libc.h"
+ 
++hidden long __kv_minsigstksz(void);     /* src/kovalen/signal.c (K1244) */
++
+ #define JT(x) (-256|(x))
+ #define VER JT(1)
+ #define JT_ARG_MAX JT(2)
+@@ -220,8 +222,7 @@
+ 		return (mem > LONG_MAX) ? LONG_MAX : mem;
+ 	case JT_MINSIGSTKSZ & 255:
+ 	case JT_SIGSTKSZ & 255: ;
+-		long val = __getauxval(AT_MINSIGSTKSZ);
+-		if (val < MINSIGSTKSZ) val = MINSIGSTKSZ;
++		long val = __kv_minsigstksz();
+ 		if (values[name] == JT_SIGSTKSZ)
+ 			val += SIGSTKSZ - MINSIGSTKSZ;
+ 		return val;

@@ -29,6 +29,8 @@
 #include "proc/process.h"
 #include "proc/accounts.h"
 #include "fs/vfs.h"
+#include "security/security.h"
+#include "security/apps.h"
 #include "arch/x86_64/stacktrace.h"
 #include "arch/x86_64/probe.h"
 #include "sched/wait.h"
@@ -254,6 +256,86 @@ void ktest_leftovers_before(struct ktest_leftovers *before)
 {
     before->max_pid = newest_pid();
     before->max_thread_id = newest_kernel_thread();
+    security_store_test_get(&before->store_fs, before->store_mount, before->store_folder);
+    apps_test_get(&before->apps_fs, before->apps_dir);
+}
+
+/*
+ * K1311: a test that attaches the security store (or the place for apps)
+ * to a folder of its own and fails before it puts the old one back left
+ * the store there; the next test of its kind unmounted that folder at its
+ * start, and the store's next use read freed memory (a kernel crash in
+ * mutex_lock that ended the whole run).
+ *
+ * What counts: a store or place for apps that moved during the test onto
+ * a file system the test owns - one mounted only under /tmp (every test's
+ * scratch, which must be left clean anyway), or not mounted at all any
+ * more. A move elsewhere is the system's own (homes moving to the
+ * encrypted /vault, a system disk chosen again) and is left alone. What
+ * counts is put back as it was before the test, if that file system is
+ * still mounted (else detached) - the place for apps first, since
+ * attaching the store reads the apps' list (apps_load_store) - and the
+ * test fails, naming it.
+ */
+static bool fs_mounted(const struct filesystem *fs, bool *outside_tmp)
+{
+    static char path[FILE_PATH_MAX];
+    struct filesystem *at;
+    bool mounted = false;
+    *outside_tmp = false;
+    for (size_t n = 0; vfs_mount_at_index(n, path, &at); n++) {
+        if (at != fs)
+            continue;
+        mounted = true;
+        if (strcmp(path, "/tmp") != 0 && strncmp(path, "/tmp/", 5) != 0)
+            *outside_tmp = true;
+    }
+    return mounted;
+}
+
+/* Did the test leave this (the store's or the apps' file system, moved
+ * since `was`) on a file system of its own? */
+static bool left_on_test_fs(const struct filesystem *now, const struct filesystem *was)
+{
+    if (now == NULL || now == was)
+        return false;
+    bool outside_tmp;
+    return !fs_mounted(now, &outside_tmp) || !outside_tmp;
+}
+
+static bool still_mounted(const struct filesystem *fs)
+{
+    bool outside_tmp;
+    return fs != NULL && fs_mounted(fs, &outside_tmp);
+}
+
+static void check_store(const struct ktest_leftovers *before, char *what, size_t size,
+                        size_t *found)
+{
+    static char mount[FILE_PATH_MAX], folder[FILE_PATH_MAX], dir[FILE_PATH_MAX];
+    struct filesystem *fs;
+    apps_test_get(&fs, dir);
+    if (left_on_test_fs(fs, before->apps_fs)) {
+        bool back = still_mounted(before->apps_fs);
+        add_line(what, size, found, "the place for apps at %s (put back: %s)", dir,
+                 back ? before->apps_dir : "none");
+        if (back)
+            apps_attach(before->apps_fs, before->apps_dir);
+        else
+            apps_detach();
+    }
+    security_store_test_get(&fs, mount, folder);
+    if (left_on_test_fs(fs, before->store_fs)) {
+        bool back = still_mounted(before->store_fs);
+        add_line(what, size, found, "the security store at %s/%s (put back: %s%s%s)", mount,
+                 folder, back ? before->store_mount : "none", back ? "/" : "",
+                 back ? before->store_folder : "");
+        if (back)
+            security_store_attach(before->store_fs, before->store_mount,
+                                  before->store_folder);
+        else
+            security_store_detach();
+    }
 }
 
 /* How long programs a test started may take to end after it returned
@@ -340,6 +422,7 @@ size_t ktest_leftovers_check(const struct ktest_leftovers *before, char *what, s
     if (armed > 0)
         add_line(what, size, &found, "%zu test switch(es) on: %s", armed, knobs);
     check_programs(before, what, size, &found);
+    check_store(before, what, size, &found);
     note_kernel_threads(before, note, note_size);
     return found;
 }

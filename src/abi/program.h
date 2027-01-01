@@ -83,6 +83,13 @@
  *   AT_PLATFORM                   "x86_64"
  *   AT_EXECFN                     the program's path
  *   AT_BASE, AT_FLAGS             0 (no dynamic linker)
+ *   AT_MINSIGSTKSZ                the bytes the kernel's signal frame takes
+ *                                 on this processor (abi/signal.h: the frame,
+ *                                 the FPU image - larger with AVX and
+ *                                 AVX-512 - and its alignment), as Linux
+ *                                 gives it (K1244). A C library adds what its
+ *                                 own handler glue needs (Kovalen's musl:
+ *                                 sysconf(_SC_MINSIGSTKSZ), docs/MUSL.md)
  *   AT_KOVALEN_STACK              Kovalen's own: the size of the main
  *                                 stack in bytes (C libraries ignore types
  *                                 they don't know; Kovalen's musl reports
@@ -106,7 +113,7 @@
 #define KOVALEN_NOTE_ABI_MIN    1u          /* the oldest it still runs        */
 #define KOVALEN_NOTE_SIZE       24u         /* header 12 + name 8 + desc 4   */
 #define KOVALEN_NOTE_MINOR      2u          /* the second note's type        */
-#define KOVALEN_NOTE_ABI_MINOR  7u          /* the newest vN.M (of KOVALEN_NOTE_ABI)
+#define KOVALEN_NOTE_ABI_MINOR  8u          /* the newest vN.M (of KOVALEN_NOTE_ABI)
                                              * this kernel runs (K889)         */
 
 /* Auxiliary vector types (System V ABI / Linux numbering). */
@@ -130,6 +137,7 @@
 #define AT_RANDOM       25
 #define AT_HWCAP2       26
 #define AT_EXECFN       31
+#define AT_MINSIGSTKSZ  51          /* K1244: the kernel's signal frame size */
 /* Kovalen's own type, far above any the System V ABI or Linux uses. */
 #define AT_KOVALEN_STACK 0x4b56     /* "KV": the main stack's size in bytes */
 

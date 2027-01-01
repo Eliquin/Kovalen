@@ -166,17 +166,40 @@ KTEST(security_root_must_replace_the_built_in_password)
     KCHECK(!account_new_password_acceptable("abc"));        /* too short */
     KCHECK(!account_new_password_acceptable(""));
     KCHECK(!account_new_password_acceptable("tab\there"));
-    KCHECK(account_new_password_acceptable("abcd"));
     KCHECK(account_new_password_acceptable("a much longer one"));
+    /* K1435: at least 8 characters - characters, not bytes - and not one
+     * of the most common, a-z case ignored. */
+    KCHECK(!account_new_password_acceptable("abcd"));       /* the old minimum */
+    KCHECK(!account_new_password_acceptable("abcdefg"));    /* 7 */
+    KCHECK(account_new_password_acceptable("abcdefgx"));    /* 8 */
+    KCHECK(!account_new_password_acceptable("\xC5\xBC\xC3\xB3\xC5\x82wiak"));  /* 7 (10 bytes) */
+    KCHECK(account_new_password_acceptable("\xC5\xBC\xC3\xB3\xC5\x82wiaki"));  /* 8 */
+    KCHECK(!account_new_password_acceptable("password"));
+    KCHECK(!account_new_password_acceptable("PassWord"));
+    KCHECK(!account_new_password_acceptable("12345678"));
+    KCHECK(!account_new_password_acceptable("123456789"));
+    KCHECK(!account_new_password_acceptable("QwertyUiop"));
+    KCHECK(!account_new_password_acceptable("11111111"));
+    KCHECK(!account_new_password_acceptable("00000000"));
+    KCHECK(!account_new_password_acceptable("iloveyou"));
+    KCHECK(!account_new_password_acceptable("Kovalen1"));
+    KCHECK(account_new_password_acceptable("password!"));   /* not on the list */
 
     account_delete("ktchange");
-    KCHECK_EQ(account_create("ktchange", "first", NULL), 0);
-    KCHECK_EQ(account_change_password("ktchange", "wrong", "second"), -EACCES);
-    KCHECK_EQ(account_change_password("ktchange", "first", "toor"), -EINVAL);
-    KCHECK_EQ(account_change_password("ktchange", "first", "ab"), -EINVAL);
-    KCHECK_EQ(account_change_password("ktchange", "first", "second"), 0);
-    KCHECK_EQ(account_check_password("ktchange", "first", NULL), -EACCES);
-    KCHECK_EQ(account_check_password("ktchange", "second", NULL), 0);
+    /* Every new password: a create, a set and a change alike. */
+    KCHECK_EQ(account_create("ktchange", "short", NULL), -EINVAL);
+    KCHECK_EQ(account_create("ktchange", "Password", NULL), -EINVAL);
+    KCHECK_EQ(account_create("ktchange", "first one", NULL), 0);
+    KCHECK_EQ(account_set_password("ktchange", "1234567"), -EINVAL);
+    KCHECK_EQ(account_set_password("ktchange", "iloveyou"), -EINVAL);
+    KCHECK_EQ(account_check_password("ktchange", "first one", NULL), 0);   /* unchanged */
+    KCHECK_EQ(account_change_password("ktchange", "wrong", "second one"), -EACCES);
+    KCHECK_EQ(account_change_password("ktchange", "first one", "toor"), -EINVAL);
+    KCHECK_EQ(account_change_password("ktchange", "first one", "ab"), -EINVAL);
+    KCHECK_EQ(account_change_password("ktchange", "first one", "12345678"), -EINVAL);
+    KCHECK_EQ(account_change_password("ktchange", "first one", "second one"), 0);
+    KCHECK_EQ(account_check_password("ktchange", "first one", NULL), -EACCES);
+    KCHECK_EQ(account_check_password("ktchange", "second one", NULL), 0);
     KCHECK_EQ(account_delete("ktchange"), 0);
 }
 

@@ -191,6 +191,69 @@ KTEST(orphans_without_process_one_are_released_as_before)
     KCHECK_EQ(process_snapshot(info, 4), STAYING);
 }
 
+/* K1560: the orphans' hand-off, seen from inside the ending parent. */
+static int64_t orphan_parent_pid;               /* the maker: the first to end */
+static volatile int orphans_still_ours = -1;    /* children naming it, after step 3 */
+static struct process_info orphan_snapshot[16];
+
+static void orphans_hook(struct process *p)
+{
+    /* The first servicetest to end is the maker (its children sleep
+     * first, and the hook is gone by the time they end). */
+    int64_t none = -1;
+    if (strcmp(p->name, "servicetest") != 0 ||
+        !__atomic_compare_exchange_n(&orphan_parent_pid, &none, process_pid(p), false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    size_t n = process_snapshot(orphan_snapshot, 16);
+    int ours = 0;
+    for (size_t i = 0; i < n; i++)
+        ours += orphan_snapshot[i].parent_pid == orphan_parent_pid;
+    orphans_still_ours = ours;
+}
+
+/*
+ * K1560: an ending parent without a process 1 lets its children go at the
+ * moment it hands them on, under the process lock - it used to keep them
+ * on a list of its own and release them one by one after the lock, while
+ * a terminal's shell among them could release itself meanwhile (freed
+ * twice: found by the fuzzer; a_program_ending_with_terminals_open...
+ * in terminal_test.c runs that case). Right after the hand-off no live
+ * process still names the parent, and they all go when they end.
+ */
+KTEST(an_ending_parent_lets_its_orphans_go_at_once)
+{
+    struct process *found = process_init_get();
+    KCHECK(found == NULL);
+    if (found != NULL)
+        process_put(found);
+    const char *argv[] = { "servicetest", "orphans", "2" };
+    struct cred root = CRED_ROOT;
+    struct process *maker = NULL;
+    orphans_still_ours = -1;
+    orphan_parent_pid = -1;
+    process_orphans_test_hook(orphans_hook);
+    /* Its children sleep 300 ms first: they still live at its end. */
+    KCHECK_EQ(process_spawn_as("servicetest", argv, 3, NULL, "/", 0, &root, &maker), 0);
+    if (maker == NULL) {
+        process_orphans_test_hook(NULL);
+        return;
+    }
+    int64_t maker_pid = process_pid(maker);
+    int code = -1;
+    process_wait(maker, &code, false, WAIT_FOREVER);
+    process_orphans_test_hook(NULL);
+    process_release(maker);
+    KCHECK_EQ(code, 0);
+    KCHECK_EQ(orphan_parent_pid, maker_pid);
+    KCHECK_EQ(orphans_still_ours, 0);   /* -1: the hook never ran */
+    uint64_t end = timer_uptime_ms() + 5000;
+    struct process_info info[4];
+    while (process_snapshot(info, 4) != STAYING && timer_uptime_ms() < end)
+        thread_sleep_ms(10);
+    KCHECK_EQ(process_snapshot(info, 4), STAYING);
+}
+
 KTEST(kernel_spawned_processes_have_their_own_group)
 {
     const char *argv[] = { "spin", "sleep" };

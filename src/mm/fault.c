@@ -31,7 +31,9 @@
  * app - abi/process.h MEMORY BANDS), the biggest in it (K94: the most
  * private pages and tables), among those the toucher's account could end
  * itself; never a service (process_pick_out_of_memory_victim). If that is another program, it is
- * ended, and the touch tries again as its memory comes back (up to a
+ * ended - with EXIT_OUT_OF_MEMORY too, never EXIT_KILLED, which says
+ * someone asked (audit 16: sessionk took the desktop's end for the person
+ * leaving) - and the touch tries again as its memory comes back (up to a
  * second). If the toucher is the biggest, or nothing came back, the
  * toucher is ended with EXIT_OUT_OF_MEMORY and a line in the log. From
  * ring 3 that happens at once, here. In a system call the copy fails
@@ -112,7 +114,10 @@ static int init_waits_for_memory(struct process *p, uint64_t address, bool write
                 kprintf("\n[out of memory: ending process %ld '%s', the biggest, so that "
                         "process 1 can go on]\n", victim->pid, victim->name);
                 user_memory_count_out_of_memory();
-                process_kill(victim);
+                /* Its own code, not EXIT_KILLED: nobody asked for this
+                 * end, and a supervisor must not read it as one (audit
+                 * 16: sessionk took it for the person leaving). */
+                process_kill_because(victim, EXIT_OUT_OF_MEMORY);
             }
             process_put(victim);
         }
@@ -203,7 +208,7 @@ bool mm_page_fault(struct interrupt_frame *frame, uint64_t address)
                     (uint64_t)__atomic_load_n(&victim->private_pages, __ATOMIC_RELAXED) *
                         (PAGE_SIZE / 1024), p->pid, p->name);
             user_memory_count_out_of_memory();
-            process_kill(victim);
+            process_kill_because(victim, EXIT_OUT_OF_MEMORY);   /* (see above) */
             for (int i = 0; i < 50 && err == -ENOMEM; i++) {
                 thread_sleep_ms(20);
                 err = process_handle_fault(p, address, (error & PF_WRITE) != 0,

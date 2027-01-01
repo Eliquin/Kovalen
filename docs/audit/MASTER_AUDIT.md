@@ -99,7 +99,7 @@ read are done and its findings have verdicts.
 - [x] 13. src/shell, src/test
 - [x] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
 - [x] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
-- [ ] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
+- [x] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
 - [ ] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
 - [ ] 18. the everyday apps, part 1: user/programs files, notepad, paint, imgview, kondensar, kondensar-app (~60 000)
 - [ ] 19. the everyday apps, part 2: user/programs music, calc, calendar, recorder, cameraapp, avxtest and the test programs in user/programs/*.c (~70 000)
@@ -154,6 +154,29 @@ and PLAN.md's K-rows of their audits)
   work) and r4 X1 (apps surviving a desktop restart) are their own steps.
   The rest are debt rows K1341-K1344, K1350-K1353, K1360-K1364.
   FUNCTIONAL BUT INCOMPLETE until K1400 lands.
+- **16. the services and the shell: initk, accountk, sessionk, netk,
+  diskk, portalk, transferk, keepfiles, login, kosh, user/commands,
+  user/transfer, user/fileops** (31 December 2026 - 1 January 2027,
+  K1430-K1459, K1530; BUGS_AND_RISKS.md section 16): four fresh reviews
+  (the core services; the trust surfaces; Transfers; kosh and the
+  commands), 3 high, 20 medium and about 40 low findings, all checked
+  against the code, then a fresh review of the fixes (1 medium, 5 low,
+  all confirmed and fixed or written down). Confirmed and fixed with
+  tests, each mutation-checked: one oversized message wedging process 1
+  (r1 H1), AltGr unusable on the login and secure screens (r2 R2-1),
+  `mv` across volumes deleting the destination when the source stayed
+  (r4 H1); agents acting with the person's rights through initk, the
+  desktop's out-of-memory kill ending the session, per-serial disk rules
+  widening [all], PBKDF2 at 30 000 rounds (now 200 000, upgraded at
+  login, 8 characters and a deny list for new passwords), no watchdog or
+  service limits (now `watchdog`, memory/processes/files/CPU limits with
+  END ON LIMIT), private files made world-readable by copies, delete and
+  paused jobs stuck for ever, agents filling transferk or seeing every
+  job, swallowed write errors, `mkdir -p`, invalid JSON, the recovery key
+  on serial. The rest are debt rows (K1433-K1459 open parts, K1529,
+  K1531, K1532, K1540). FUNCTIONAL BUT INCOMPLETE: services have limits
+  but none is set until measured on the Legion (K1529); a reply to a
+  port a request carries is still sent as process 1 (K1532).
 - **7. src/proc** (29 December 2026, K960-K979; BUGS_AND_RISKS.md section
   7): four fresh reviews, 39 claims (23 once duplicates are merged), all
   checked against the code: 15 confirmed and fixed with tests (one

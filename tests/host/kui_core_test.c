@@ -7314,6 +7314,49 @@ static void a15_late_messages(void)
     kui_destroy(ui);
 }
 
+/* K1344: a taken message's text that points into the box's own buffer
+ * stays as it was until the next event or kui_end, though an agent's
+ * kui_act_text writes the box meanwhile - a longer text (the buffer must
+ * grow and move: under ASan a read of the freed block fails) or a shorter
+ * one (written in place, it would change the taken text). */
+static void k1344_taken_text_stays(void)
+{
+    kui_ui *ui = new_ui();
+    kui_begin(ui, 300, 80);
+    kui_field(ui, "", KUI_KEY("f"), .name = "Field", .msg = 1, .max_length = 200);
+    CHECK(kui_end(ui) == 0, "K1344: frame");
+    kui_id id = find_by_name(ui, "textbox", "Field");
+    kui_act(ui, id, KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    type(ui, "ab");
+    struct kui_msg m;
+    CHECK(kui_message(ui, &m) && m.source == KUI_SOURCE_PERSON && m.text_len == 2,
+          "K1344: the person's message taken");
+    char longer[121];
+    memset(longer, 'L', sizeof longer - 1);
+    longer[sizeof longer - 1] = '\0';
+    CHECK(kui_act_text(ui, id, longer, sizeof longer - 1, KUI_SOURCE_AGENT, 5) == 0,
+          "K1344: the agent writes a longer text");
+    CHECK(m.text_len == 2 && memcmp(m.text, "ab", 2) == 0 && m.text[2] == '\0',
+          "K1344: the taken text is still the person's after a move");
+    struct kui_msg a;
+    CHECK(kui_message(ui, &a) && a.source == KUI_SOURCE_AGENT && a.text_len == 120,
+          "K1344: the agent's message gives its own text");
+    kui_begin(ui, 300, 80);             /* the program shows the agent's text */
+    kui_field(ui, longer, KUI_KEY("f"), .name = "Field", .msg = 1, .max_length = 200);
+    CHECK(kui_end(ui) == 0, "K1344: the next frame");
+    /* the box's own text again (no other hand wrote it): taken, then an
+     * agent writes in place */
+    type(ui, "Q");
+    struct kui_msg q;
+    CHECK(kui_message(ui, &q) && q.text_len == 121, "K1344: the person types: %u", q.text_len);
+    CHECK(kui_act_text(ui, id, "xy", 2, KUI_SOURCE_AGENT, 5) == 0, "K1344: a shorter text");
+    CHECK(q.text_len == 121 && memcmp(q.text, longer, 120) == 0 && q.text[120] == 'Q',
+          "K1344: the taken text unchanged by a write in place");
+    while (kui_message(ui, &a)) {
+    }
+    kui_destroy(ui);
+}
+
 /* F11: a timer, a post and a task's post started by an agent's update
  * are the agent's; by the person's, the program's. */
 enum { A15_GO = 1, A15_TIMER, A15_POST, A15_TASK_POST, A15_TASK_DONE };
@@ -7607,6 +7650,7 @@ static void test_audit15(void)
     a15_click();
     a15_undo_attribution();
     a15_late_messages();
+    k1344_taken_text_stays();
     a15_go(KUI_SOURCE_AGENT, 6);
     a15_go(KUI_SOURCE_PERSON, 0);
     a15_blink_and_tip();

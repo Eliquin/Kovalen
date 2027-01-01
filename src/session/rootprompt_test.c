@@ -42,6 +42,7 @@
 #include "proc/cred.h"
 #include "abi/syscall.h"
 #include "abi/security.h"
+#include "security/security.h"
 #include "drivers/timer.h"
 #include "sched/thread.h"
 #include "lib/errno.h"
@@ -263,9 +264,20 @@ static void grants_once_body(struct ktest_context *ktest_ctx, int64_t dialog, in
      * Ended, never started. */
     rootprompt_test_begin(dialog, desktop, asker, &job);
     KCHECK_EQ(rootprompt_test_verdict(0), 0);
+    uint64_t before = security_events_last();
     KCHECK_EQ(rootprompt_test_collect(dialog, &changed), -EINVAL);
     KCHECK_EQ(rootprompt_test_phase(), ROOTPROMPT_NONE);
     KCHECK_EQ(rootprompt_test_collect(dialog, &job), -ENOENT);
+    /* ...and only a bug or tampering gets there: the security log says
+     * so, with the rule (audit 16, R2-7). */
+    static struct security_event events[64];
+    size_t n = security_events_copy(events, 64, before);
+    bool logged = false;
+    for (size_t i = 0; i < n; i++)
+        if (events[i].kind == SECURITY_EVENT_ROOT_DIALOG &&
+            strstr(events[i].detail, "the request changed while it was asked") != NULL)
+            logged = true;
+    KCHECK(logged);
 
     /* Cancel (or Esc, or the screen ending): -ECANCELED for the dialog. */
     rootprompt_test_begin(dialog, desktop, asker, &job);
@@ -820,7 +832,8 @@ KTEST(root_prompt_takes_a_password_only_after_ctrl_alt_del)
 
 /* A new account's password on the secure screen (owner, 31 December
  * 2026, K1401): the rules (the same twice, at least
- * LOGIN_NEW_PASSWORD_MIN, ended inside its field); a request that creates
+ * PASSWORD_MIN_CHARACTERS characters, not a most common one, ended
+ * inside its field); a request that creates
  * an account must bring it with root's and any other must not; a grant
  * hands it to the job's starter once, and nothing of it stays after. */
 KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
@@ -839,6 +852,8 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
     static const char *const refused[] = {
         "\xC3\xA9\xC3\xA9",                 /* two characters in four bytes */
         "toor",                             /* root's built-in password */
+        "\xC3\xA9t\xC3\xA9s\xC3\xA9t\xC3\xA9", /* 7 characters in 11 bytes (K1435) */
+        "Password", "12345678",             /* most common ones (K1435) */
         "tab\there", "line\nbreak",          /* control bytes: a newline would
                                              * cut the job's input line */
     };
@@ -847,7 +862,7 @@ KTEST(root_prompt_takes_a_new_accounts_password_on_the_screen)
         strlcpy(n.again, refused[i], sizeof n.again);
         KCHECK_EQ(rootprompt_new_password_ok(&n), -ERANGE);
     }
-    strlcpy(n.password, "\xC3\xA9t\xC3\xA9s", sizeof n.password);   /* 4 characters */
+    strlcpy(n.password, "\xC3\xA9t\xC3\xA9s\xC3\xA9t\xC3\xA9s", sizeof n.password); /* 8 characters */
     strlcpy(n.again, n.password, sizeof n.again);
     KCHECK_EQ(rootprompt_new_password_ok(&n), 0);
     memset(n.password, 'a', sizeof n.password);            /* not ended */

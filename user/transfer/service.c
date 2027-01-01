@@ -40,6 +40,10 @@
 #define INBOX_SLACK     256             /* decisions queued beyond the files
                                          * waiting, before a pass takes them */
 #define TICK_MS         (1000u / TX_PROGRESS_HZ)
+/* A job that paused itself because its disk was gone or full is looked at
+ * this often, and queued again once the disk is back or has more room
+ * (audit 16, r3 M4: "the job goes on" had been promised, never done). */
+#define AUTO_RESUME_MS  3000u
 
 /* The inbox: the person's choices for the job's thread to take at its
  * next pass or item. action 0: a decision for a waiting file; else an
@@ -127,9 +131,19 @@ struct ts_job {
                                          * journal, nothing done (TR6)    */
     bool     reloaded;                  /* an agent's, read back after a
                                          * restart: no agent's any more  */
+    /* K1452: what an agent may see of it - the verdict for agent
+     * `sight_agent` under the grants whose fingerprint is `sight_print`
+     * (main thread; agent_sees). The paths never change, so a verdict
+     * lasts until the agent's grants do. */
+    uint32_t sight_agent;
+    uint64_t sight_print;
+    bool     sight_ok;
     bool     person_paused;             /* paused by the person, or held
                                          * with its agent: an agent may
                                          * not resume it                  */
+    uint64_t paused_free;               /* paused for a full disk: the free
+                                         * bytes then (UINT64_MAX: unknown,
+                                         * no going on by itself)          */
     char     dest[TJ_PATH_MAX];
     char   (*sources)[TJ_PATH_MAX];
     uint32_t source_count;
@@ -882,9 +896,9 @@ static void job_ended(struct ts_service *s, struct ts_job *job)
     job->engine_ready = false;
     unlock(s);
     if (job->opened) {
-        job->kept = job->e.kept_sources;
-        job->warnings = job->e.warnings;
-        job->specials = job->e.specials;
+        job->kept += job->e.kept_sources;       /* (+ an earlier engine's: */
+        job->warnings += job->e.warnings;       /* closed_for_place)      */
+        job->specials += job->e.specials;
         te_close(&job->e);
         job->opened = false;
     }
@@ -1021,6 +1035,129 @@ static void settle(struct ts_service *s, struct ts_job *job)
         reap(s, job);
 }
 
+/* The engine of a job paused for a gone disk, closed (its counts kept):
+ * the next start opens it again. Main thread, the job not running. */
+static void closed_for_place(struct ts_service *s, struct ts_job *job)
+{
+    if (!job->opened)
+        return;
+    lock(s);
+    job->engine_ready = false;
+    unlock(s);
+    job->kept += job->e.kept_sources;
+    job->warnings += job->e.warnings;
+    job->specials += job->e.specials;
+    te_close(&job->e);
+    job->opened = false;
+}
+
+/* The first folder of `path` or above it that opens: its handle, or -1. */
+static int open_up(const struct te_fs *fs, const char *path)
+{
+    char at[TJ_PATH_MAX];
+    copy_text(at, sizeof at, path);
+    for (;;) {
+        int base;
+        int err = fs->open_base(fs->ctx, at, &base);
+        if (err == 0)
+            return base;
+        if (err != -ENOENT || strcmp(at, "/") == 0)
+            return -1;
+        char *slash = strrchr(at, '/');
+        if (slash == NULL)
+            return -1;
+        if (slash == at)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+    }
+}
+
+/* The destination's free bytes (UINT64_MAX: can't tell). */
+static uint64_t dest_free(struct ts_job *job)
+{
+    if (job->fs == NULL || !job->job_live)
+        return UINT64_MAX;
+    int base = open_up(job->fs, job->job.dest);
+    if (base < 0)
+        return UINT64_MAX;
+    struct te_volume v;
+    int err = job->fs->volume(job->fs->ctx, base, &v);
+    job->fs->close(job->fs->ctx, base);
+    return err < 0 ? UINT64_MAX : v.free_bytes;
+}
+
+/* Is folder `path` there - or with `walk_up`, the first folder above it
+ * that is (a Restore makes its destination again) - and on the volume the
+ * job recorded ("": not recorded yet, any)? As te_open will judge it. */
+static bool place_is_back(const struct te_fs *fs, const char *path, const char *recorded,
+                          bool walk_up)
+{
+    int base;
+    if (walk_up) {
+        if ((base = open_up(fs, path)) < 0)
+            return false;
+    } else if (fs->open_base(fs->ctx, path, &base) < 0) {
+        return false;
+    }
+    struct te_volume v;
+    int err = fs->volume(fs->ctx, base, &v);
+    fs->close(fs->ctx, base);
+    if (err < 0)
+        return false;
+    v.id[TJ_VOLUME_MAX - 1] = '\0';
+    return recorded[0] == '\0' || te_volume_match(recorded, v.id);
+}
+
+static void folder_of(const char *path, char *out, size_t size);
+
+/*
+ * A job that paused itself for its disk (gone: ENODEV, or a folder of it
+ * not there: ENOENT; full: ENOSPC) - never one the person (or an agent's
+ * hold) paused - goes back in the queue once that has changed: every
+ * disk of it back as the volume the job recorded, or more free room than
+ * when it paused (te_run then checks that what is left fits, and pauses
+ * again if not). Looked at every AUTO_RESUME_MS; only cheap opens and
+ * volume questions, no thread, so a job that stays paused doesn't flicker
+ * between states (audit 16, r3 M4; docs/TRANSFERS.md section 3).
+ */
+static void resume_when_back(struct ts_service *s)
+{
+    for (uint32_t i = 0; i < s->job_count; i++) {
+        struct ts_job *job = s->jobs[i];
+        if (job->state != TX_PAUSED || job->person_paused || job->asked || !job->job_live ||
+            job->fs == NULL || running(s, job))
+            continue;
+        bool back = false;
+        if (job->pause_error == ENOSPC) {
+            uint64_t now_free = dest_free(job);
+            back = job->paused_free != UINT64_MAX && now_free != UINT64_MAX &&
+                   now_free > job->paused_free;
+        } else if (job->pause_error == ENODEV || job->pause_error == ENOENT) {
+            const struct tj_job *j = &job->job;
+            char at[TJ_PATH_MAX];
+            if (j->op == TJ_CHECK)
+                folder_of(j->dest, at, sizeof at);     /* a check's dest is its list */
+            else
+                copy_text(at, sizeof at, j->dest);
+            back = j->op == TJ_DELETE ||
+                   place_is_back(job->fs, at, j->dest_volume,
+                                 (j->flags & TJ_RESTORE) != 0 ||
+                                     ((j->flags & TJ_UNDO) && j->op == TJ_MOVE));  /* K1456 */
+            for (uint32_t k = 0; back && k < j->source_count; k++) {
+                folder_of(j->sources[k], at, sizeof at);
+                back = place_is_back(job->fs, at, j->source_volumes[k], false);
+            }
+        }
+        if (!back)
+            continue;
+        job->state = TX_QUEUED;
+        job->text[0] = '\0';
+        job->pause_error = 0;
+        s->os->mark_paused(s->os->ctx, job->id, false);
+    }
+}
+
 static void reap(struct ts_service *s, struct ts_job *job)
 {
     s->os->thread_join(s->os->ctx, job->thread);
@@ -1044,6 +1181,27 @@ static void reap(struct ts_service *s, struct ts_job *job)
                 job->fs->journal_replace(job->fs->ctx, job->job.out.data, job->job.out.size);
             tj_out_clear(&job->job);
             job->state = TX_CANCELLED;
+            job_ended(s, job);
+            return;
+        }
+        if (open_error == -EINVAL) {
+            /* Never runnable (audit 16, r3 L4): a folder into itself or a
+             * move onto itself (the paths changed since the job was
+             * asked for), or a record the engine refuses. A clear end
+             * with its reason, not a pause that can't be resumed. */
+            job->state = TX_FAILED;
+            job->pause_error = EINVAL;
+            copy_text(job->text, sizeof job->text,
+                      "It can't run: a folder can't go into itself, nor a move onto "
+                      "itself.");
+            /* Its end recorded (K1455), or it would be queued again at
+             * the next start. A journal that can't be written leaves it
+             * to fail the same way then. */
+            if (job->job_live && job->job.ended == 0 && tj_set_failed(&job->job, EINVAL) == 0 &&
+                tj_write_all(&job->job) == 0)
+                job->fs->journal_replace(job->fs->ctx, job->job.out.data, job->job.out.size);
+            if (job->job_live)
+                tj_out_clear(&job->job);
             job_ended(s, job);
             return;
         }
@@ -1072,6 +1230,14 @@ static void reap(struct ts_service *s, struct ts_job *job)
         copy_text(job->text, sizeof job->text, job->e.pause_text);
         if (job->e.pause_error != 0)
             s->os->mark_paused(s->os->ctx, job->id, false);
+        if (job->pause_error == ENOSPC)
+            job->paused_free = dest_free(job);
+        /* A disk gone: the engine's folder handles are on a volume that
+         * went away and don't come back with it. Closed now, so the next
+         * run opens the folders afresh and checks it is the same volume
+         * (te_open). */
+        if (job->pause_error == ENODEV)
+            closed_for_place(s, job);
         break;
     case TE_CANCELLED:
         job->state = TX_CANCELLED;
@@ -1115,10 +1281,37 @@ static int send_to(struct ts_service *s, struct ts_client *c, const void *msg, s
     return err < 0 ? err : 0;
 }
 
+/* A request's name, for an agent's action record (K1433). */
+static const char *request_name(uint16_t type)
+{
+    static const char *const names[] = {
+        [TX_HELLO] = "hello", [TX_JOB_NEW] = "a new job", [TX_LIST] = "the job list",
+        [TX_ITEMS] = "a job's waiting files", [TX_PATHS] = "a job's paths",
+        [TX_DECIDE] = "a file's decision", [TX_DECIDE_ALL] = "decisions for all files",
+        [TX_PAUSE] = "pause", [TX_RESUME] = "resume", [TX_CANCEL] = "cancel",
+        [TX_FORGET] = "forget a job", [TX_WATCH] = "watch", [TX_GOODBYE] = "goodbye",
+        [TX_FILES] = "a job's files", [TX_FILE_ACT] = "a file's action", [TX_UNDO] = "undo",
+        [TX_CANCEL_REMOVE] = "cancel and remove", [TX_SUMS] = "a job's checksums",
+        [TX_LEFT] = "what an undo left", [TX_ALLOW] = "allow a job", [TX_DENY] = "deny a job",
+    };
+    return type < sizeof names / sizeof names[0] && names[type] != NULL ? names[type]
+                                                                        : "a request";
+}
+
 static void reply(struct ts_service *s, struct ts_client *c, uint32_t request, int status,
                   uint32_t count, uint64_t job, uint32_t next, enum tx_rule rule,
                   const char *text, int attach)
 {
+    /* An agent's request refused by an agent rule: its action record
+     * says so too (K1433; the kernel takes one record per message). */
+    if (status < 0 && s->asking.agent != 0 && (rule == TX_RULE_AGENT || rule == TX_RULE_GRANTS) &&
+        s->os->agent_refused != NULL) {
+        char what[64];
+        snprintf(what, sizeof what, "transfers: %s", request_name(s->asking_type));
+        s->os->agent_refused(s->os->ctx, s->asking.agent, s->asking.pid, status, what,
+                             rule == TX_RULE_AGENT ? "only the person may do that"
+                                                   : "outside the agent's folder grants");
+    }
     struct tx_reply r = {
         .header = { .type = TX_EV_REPLY, .version = TX_VERSION, .request = request },
         .status = status, .count = count, .job = job, .next = next, .rule = rule,
@@ -1199,6 +1392,8 @@ static void fill_record(struct ts_service *s, struct ts_job *job, struct tx_job_
     unlock(s);
 }
 
+static bool agent_sees(struct ts_service *s, uint32_t agent, struct ts_job *job);
+
 /* The job's progress to the watchers: to those of every change, and to
  * those of state changes when its state changed - or, `only` not NULL,
  * to that one client (a watch just turned on). */
@@ -1231,7 +1426,8 @@ static bool send_progress(struct ts_service *s, struct ts_job *job, struct ts_cl
     for (int i = 0; i < TX_CLIENTS_MAX; i++) {
         struct ts_client *c = &s->clients[i];
         if (c->used && (c->watching == TX_WATCH_ALL ||
-                        (c->watching == TX_WATCH_STATES && state_changed)))
+                        (c->watching == TX_WATCH_STATES && state_changed)) &&
+            agent_sees(s, c->agent, job))
             send_to(s, c, &p, sizeof p, -1);
     }
     return true;
@@ -1357,6 +1553,90 @@ static void folder_of(const char *path, char *out, size_t size)
     else if (slash != NULL)
         *slash = '\0';
 }
+
+/* K1452 (owner's rule, 31 December 2026): what an agent may see. The
+ * person's programs see every job. An agent sees the jobs it asked for
+ * itself (not one read back after a restart: agent numbers come again
+ * after a boot), and of the others only those whose every path - each
+ * source and the destination (a check's list; a delete has none) - is
+ * inside its read grants, looked up as the kernel judges a grant (no
+ * link, no other disk on the way: granted). Anything else is left out
+ * of its list and its watch, and asking about it by number is refused
+ * (TX_RULE_GRANTS): a job's title, paths and file names are the
+ * person's (docs/AI.md 3.1: narrow permissions).
+ *
+ * The grants are read once per round (one message, or one tick: a
+ * grant taken back counts from the next one), and each job keeps its
+ * verdict for the grants it was made under: a job's paths never change,
+ * so the lookups (a system call per path) run once per job and grant
+ * set. Like the running jobs' check (K818), a link put on the way later
+ * is judged at the agent's next grant change. */
+static bool sight_grants(struct ts_service *s, uint32_t agent, size_t *count, uint64_t *print)
+{
+    if (s->sight_agent != agent || s->sight_round != s->round) {
+        size_t n = 0;
+        int err = s->os->agent_folders(s->os->ctx, agent, s->sight, TS_GRANTS_MAX, &n);
+        if (n > TS_GRANTS_MAX)
+            n = TS_GRANTS_MAX;
+        s->sight_agent = agent;
+        s->sight_round = s->round;
+        s->sight_count = err < 0 ? 0 : n;
+        s->sight_ok = err >= 0;
+        /* FNV-1a over the grants as they are now. */
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i < s->sight_count; i++) {
+            s->sight[i].path[TJ_PATH_MAX - 1] = '\0';
+            for (const char *c = s->sight[i].path; ; c++) {
+                h = (h ^ (uint8_t)*c) * 1099511628211ull;
+                if (*c == '\0')
+                    break;
+            }
+            h = (h ^ (s->sight[i].write ? 2u : 1u)) * 1099511628211ull;
+        }
+        s->sight_print = h;
+    }
+    *count = s->sight_count;
+    *print = s->sight_print;
+    return s->sight_ok;
+}
+
+static bool agent_sees(struct ts_service *s, uint32_t agent, struct ts_job *job)
+{
+    if (agent == 0 || (job->agent == agent && !job->reloaded))
+        return true;
+    if (s->os->agent_folders == NULL || s->os->beneath == NULL || job->sources == NULL)
+        return false;
+    size_t count;
+    uint64_t print;
+    if (!sight_grants(s, agent, &count, &print) || count == 0)
+        return false;                   /* not running, or no folder grant */
+    if (job->sight_agent == agent && job->sight_print == print)
+        return job->sight_ok;
+    bool ok = true;
+    /* By name first (no system call), then each path looked up. */
+    for (int pass = 0; pass < 2 && ok; pass++) {
+        for (uint32_t i = 0; i <= job->source_count && ok; i++) {
+            const char *path = i == 0 ? (job->op == TJ_DELETE ? NULL : job->dest)
+                                      : job->sources[i - 1];
+            if (path == NULL)
+                continue;
+            if (path[0] != '/')
+                ok = false;
+            else if (pass == 0)
+                ok = covered_by_any(s->sight, count, path, false);
+            else
+                ok = granted(s, s->sight, count, path, false) == 0;
+        }
+    }
+    job->sight_agent = agent;
+    job->sight_print = print;
+    job->sight_ok = ok;
+    return ok;
+}
+
+static const char *const NOT_IN_SIGHT =
+    "That job is outside the agent's folder grants: an agent sees only its own jobs "
+    "and those wholly inside its grants.";
 
 /* An agent's job, against its folder grants (docs/AGENTS.md section 2):
  * every source read (written for a move or a delete: it goes), the
@@ -1783,16 +2063,18 @@ static void do_answer(struct ts_service *s, struct ts_client *c, uint16_t type,
     ts_tick(s);
 }
 
-static void do_list(struct ts_service *s, struct ts_client *c, uint32_t rq)
+/* `agent`: who asks (0: the person's program), K1452. */
+static void do_list(struct ts_service *s, struct ts_client *c, uint32_t rq, uint32_t agent)
 {
-    size_t n = s->job_count;
-    struct tx_job_record *records = calloc(n > 0 ? n : 1, sizeof *records);
+    struct tx_job_record *records = calloc(s->job_count > 0 ? s->job_count : 1, sizeof *records);
     if (records == NULL) {
         refuse(s, c, rq, -ENOMEM, TX_RULE_NONE, "Out of memory.");
         return;
     }
-    for (size_t i = 0; i < n; i++)
-        fill_record(s, s->jobs[i], &records[i]);
+    size_t n = 0;                       /* an agent: only what it may see */
+    for (size_t i = 0; i < s->job_count; i++)
+        if (agent_sees(s, agent, s->jobs[i]))
+            fill_record(s, s->jobs[i], &records[n++]);
     int h = share(s, records, n * sizeof *records);
     free(records);
     if (h < 0) {
@@ -2474,9 +2756,52 @@ static bool agent_may_send(uint16_t type)
     return type == TX_JOB_NEW || type == TX_PAUSE || type == TX_RESUME || type == TX_CANCEL;
 }
 
+/* Has agent `agent` room for one more connection: fewer than
+ * TX_CONNS_AGENT_ALL of its own and TX_CONNS_AGENTS of all agents'?
+ * Agents' connections whose program is gone give their place back first
+ * (a send to them fails). */
+static bool agent_place(struct ts_service *s, uint32_t agent)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        unsigned own = 0, all = 0;
+        for (int i = 0; i < TX_CLIENTS_MAX; i++) {
+            if (!s->clients[i].used || s->clients[i].agent == 0)
+                continue;
+            all++;
+            own += s->clients[i].agent == agent;
+        }
+        if (own < TX_CONNS_AGENT_ALL && all < TX_CONNS_AGENTS)
+            return true;
+        if (pass == 1)
+            break;
+        struct tx_header alive = { .type = TX_EV_ALIVE, .version = TX_VERSION };
+        for (int i = 0; i < TX_CLIENTS_MAX; i++)
+            if (s->clients[i].used && s->clients[i].agent != 0)
+                send_to(s, &s->clients[i], &alive, sizeof alive, -1);
+    }
+    return false;
+}
+
+static void message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
+                    int attach);
+
 void ts_message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
                 int attach)
 {
+    s->asking = *who;
+    uint16_t type = 0;
+    if (size >= sizeof type)
+        memcpy(&type, msg, sizeof type);    /* type is the first field of every header */
+    s->asking_type = type;
+    message(s, msg, size, who, attach);
+    memset(&s->asking, 0, sizeof s->asking);
+    s->asking_type = 0;
+}
+
+static void message(struct ts_service *s, const void *msg, size_t size, const struct ts_who *who,
+                    int attach)
+{
+    s->round++;                         /* grants read afresh (agent_sees) */
     struct tx_header h;
     if (size < sizeof h) {
         /* A shorter header: an older protocol (version 1's was 8 bytes).
@@ -2552,6 +2877,17 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                     s->os->close(s->os->ctx, attach);
                 return;
             }
+            /* An agent's programs together, and all agents together, have
+             * a few places only (audit 16, r3 M6): an agent with many
+             * programs can't take the table from the person's Files,
+             * desktop and Transfers window. */
+            if (who->agent != 0 && !agent_place(s, who->agent)) {
+                reply(s, &tmp, h.request, -EBUSY, 0, 0, 0, TX_RULE_TOO_MANY,
+                      "Agents have too many connections to the transfer service.", -1);
+                if (tmp.used)
+                    s->os->close(s->os->ctx, attach);
+                return;
+            }
             for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
                 if (!s->clients[i].used)
                     c = &s->clients[i];
@@ -2566,6 +2902,19 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
             for (int i = 0; i < TX_CLIENTS_MAX && c == NULL; i++)
                 if (!s->clients[i].used)
                     c = &s->clients[i];
+            /* Still full, and the person's own program: the oldest
+             * agent's connection makes way (the person always gets in). */
+            if (c == NULL && who->agent == 0) {
+                struct ts_client *oldest = NULL;
+                for (int i = 0; i < TX_CLIENTS_MAX; i++)
+                    if (s->clients[i].used && s->clients[i].agent != 0 &&
+                        (oldest == NULL || s->clients[i].since < oldest->since))
+                        oldest = &s->clients[i];
+                if (oldest != NULL) {
+                    client_drop(s, oldest);
+                    c = oldest;
+                }
+            }
         }
         if (c == NULL) {
             reply(s, &tmp, h.request, -EBUSY, 0, 0, 0, TX_RULE_TOO_MANY,
@@ -2574,7 +2923,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                 s->os->close(s->os->ctx, attach);
             return;
         }
-        *c = (struct ts_client){ .used = true, .pid = who->pid, .conn = h.conn, .port = attach };
+        *c = (struct ts_client){ .used = true, .pid = who->pid, .conn = h.conn, .port = attach,
+                                 .agent = who->agent, .since = ++s->hellos };
         reply(s, c, h.request, 0, TX_VERSION, 0, 0, TX_RULE_NONE, NULL, -1);
         return;
     }
@@ -2609,8 +2959,11 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         do_job_new(s, c, &m, attach, who->agent);
         goto out;
     }
+    /* Who looks (K1452): the agent the kernel recorded for this message,
+     * or the one its connection said hello as. */
+    uint32_t looker = who->agent != 0 ? who->agent : c->agent;
     if (h.type == TX_LIST) {
-        do_list(s, c, h.request);
+        do_list(s, c, h.request, looker);
         goto out;
     }
     if (h.type == TX_WATCH) {
@@ -2628,7 +2981,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
          * at once. (send_to may drop c: then the rest finds it unused.) */
         uint32_t told = 0, there = 0;
         for (uint32_t i = 0; i < s->job_count && m.on != TX_WATCH_OFF && c->used; i++) {
-            if (m.on == TX_WATCH_STATES && ended(s->jobs[i]))
+            if ((m.on == TX_WATCH_STATES && ended(s->jobs[i])) ||
+                !agent_sees(s, looker, s->jobs[i]))
                 continue;
             there++;
             told += send_progress(s, s->jobs[i], c);
@@ -2655,6 +3009,8 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
         struct ts_job *job = find_job(s, id);
         if (job == NULL) {
             refuse(s, c, h.request, -ENOENT, TX_RULE_NO_JOB, "No such job.");
+        } else if (!agent_sees(s, looker, job)) {
+            refuse(s, c, h.request, -EPERM, TX_RULE_GRANTS, NOT_IN_SIGHT);
         } else if (h.type == TX_FILES) {
             struct tx_files m;
             memcpy(&m, msg, sizeof m);
@@ -2677,7 +3033,12 @@ void ts_message(struct ts_service *s, const void *msg, size_t size, const struct
                job == NULL ? "No such job." : "Malformed request.");
         goto out;
     }
-    /* An agent changes only its own jobs (reading is open to it). */
+    /* An agent reads only what it may see (K1452) and changes only its
+     * own jobs. */
+    if (!agent_sees(s, looker, job)) {
+        refuse(s, c, h.request, -EPERM, TX_RULE_GRANTS, NOT_IN_SIGHT);
+        goto out;
+    }
     if (who->agent != 0 && !reads_only(h.type) && (job->agent != who->agent || job->reloaded)) {
         refuse(s, c, h.request, -EPERM, TX_RULE_AGENT, "That job isn't this agent's.");
         goto out;
@@ -2760,6 +3121,7 @@ static void hold_agents_jobs(struct ts_service *s)
 
 void ts_tick(struct ts_service *s)
 {
+    s->round++;                         /* grants read afresh (agent_sees) */
     uint64_t now = s->os->now_ms(s->os->ctx);
     /* Threads that ended. */
     for (uint32_t i = 0; i < s->job_count; i++) {
@@ -2772,6 +3134,11 @@ void ts_tick(struct ts_service *s)
             /* reap may have dropped older ended jobs: start over. */
             i = (uint32_t)-1;
         }
+    }
+    /* Self-paused jobs whose disk is back or has room again. */
+    if (now - s->last_resume_ms >= AUTO_RESUME_MS) {
+        s->last_resume_ms = now;
+        resume_when_back(s);
     }
     /* Queued jobs whose disks are free, oldest first. */
     for (uint32_t i = 0; i < s->job_count; i++) {
@@ -2911,7 +3278,15 @@ static int load(struct ts_service *s, uint64_t id, bool paused)
          * nothing to pause. */
         if (paused)
             s->os->mark_paused(s->os->ctx, id, false);
-        job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED : TX_FINISHED;
+        job->state = job->job.ended == TJ_END_CANCELLED ? TX_CANCELLED
+                   : job->job.ended == TJ_END_FAILED    ? TX_FAILED : TX_FINISHED;
+        if (job->state == TX_FAILED) {
+            /* K1455: a job that failed before the restart stays failed,
+             * with its error; it is not run again. */
+            job->pause_error = job->job.end_error;
+            copy_text(job->text, sizeof job->text,
+                      "The job stopped with an error before the last restart.");
+        }
         /* An agent's, ended or not, is no agent's after a restart: agent
          * numbers come again each boot (fresh review of TR6). */
         job->reloaded = job->job.who_agent != 0;

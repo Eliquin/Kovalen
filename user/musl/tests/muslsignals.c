@@ -16,7 +16,8 @@
  * "killall" and "waitlong" (below); "dflrace", "execwrap" and "execchild"
  * for the audit 14 checks (an action changed while a signal is on its
  * way; execve's stand-in forwarding signals and closing close-on-exec
- * descriptors).
+ * descriptors); "spawnstate N" and "execsig" for posix_spawn's and
+ * execve's signal inheritance (K1242).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -24,6 +25,9 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/auxv.h>
+#include <unistd.h>
 #include <spawn.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -155,6 +159,67 @@ static void check_altstack_and_resethand(void)
 	CHECK(sigaltstack(NULL, &old) == 0 && (old.ss_flags & SS_DISABLE));
 }
 
+/* K1244: the alternate stack's minimum is what a handler needs - the
+ * kernel's frame (AT_MINSIGSTKSZ), the layer's trampoline and room for
+ * the handler - and is said by MINSIGSTKSZ and sysconf. Smaller is
+ * refused, by musl's own check and by the layer's (reached straight
+ * through syscall()). A handler on a stack of exactly the minimum runs
+ * inside it with room left, and nothing below the stack is written: the
+ * depth it reached is measured and printed. */
+static volatile uintptr_t deep_sp;
+
+static void on_deep(int sig, siginfo_t *si, void *ctx)
+{
+	(void)si;
+	(void)ctx;
+	volatile char local[64];
+	local[0] = (char)sig;
+	deep_sp = (uintptr_t)local;
+}
+
+static void check_altstack_minimum(void)
+{
+	long frame = (long)getauxval(AT_MINSIGSTKSZ);
+	CHECK(frame >= 200 + 512 + 64 && frame <= 200 + 2688 + 64);
+	long min = sysconf(_SC_MINSIGSTKSZ);
+	CHECK(MINSIGSTKSZ == 6144 && SIGSTKSZ == 16384);
+	CHECK(min >= MINSIGSTKSZ && min >= frame + 1536 + 1024 && min % 64 == 0);
+	CHECK(sysconf(_SC_SIGSTKSZ) == min + SIGSTKSZ - MINSIGSTKSZ);
+
+	static char buf[4096 + 16384] __attribute__((aligned(64)));
+	char *base = buf + 4096;                /* 4096 bytes below: a guard */
+	stack_t ss = { .ss_sp = base, .ss_size = MINSIGSTKSZ - 1, .ss_flags = 0 };
+	errno = 0;
+	CHECK(sigaltstack(&ss, NULL) == -1 && errno == ENOMEM);
+	ss.ss_size = (size_t)min - 1;
+	errno = 0;
+	CHECK(syscall(SYS_sigaltstack, &ss, NULL) == -1 && errno == ENOMEM);
+	stack_t now;
+	CHECK(sigaltstack(NULL, &now) == 0 && (now.ss_flags & SS_DISABLE));
+
+	memset(buf, 0xa5, sizeof buf);
+	ss.ss_size = (size_t)min;
+	CHECK(sigaltstack(&ss, NULL) == 0);
+	struct sigaction sa = { .sa_sigaction = on_deep, .sa_flags = SA_SIGINFO | SA_ONSTACK };
+	CHECK(sigaction(SIGUSR1, &sa, NULL) == 0);
+	deep_sp = 0;
+	raise(SIGUSR1);
+	uintptr_t top = (uintptr_t)base + (uintptr_t)min;
+	CHECK(deep_sp > (uintptr_t)base && deep_sp < top);
+	long depth = (long)(top - deep_sp);
+	printf("muslsignals: measured: K1244: kernel frame %ld bytes, handler at %ld below the top, "
+	       "minimum %ld\n", frame, depth, min);
+	CHECK(depth <= frame + 1536);           /* the trampoline within its allowance */
+	CHECK(depth + 1024 <= min);             /* the handler's room left */
+	int below = 0;
+	for (int i = 0; i < 4096; i++)
+		below += buf[i] != (char)0xa5;
+	CHECK(below == 0);
+	signal(SIGUSR1, SIG_DFL);
+	ss.ss_flags = SS_DISABLE;
+	CHECK(sigaltstack(&ss, NULL) == 0);
+}
+
 /* A handler that skips the faulting instruction: ud2 is 2 bytes. */
 static void skip_ud2(int sig, siginfo_t *si, void *ctx)
 {
@@ -175,6 +240,50 @@ static void check_context_change(void)
 	CHECK(got_signal == SIGILL);
 	CHECK(rax == 1234);
 	signal(SIGILL, SIG_DFL);
+}
+
+/* K1243: si_code tells a fault on an address nothing maps (SEGV_MAPERR)
+ * from one a mapping refuses (SEGV_ACCERR): a write to a read-only page,
+ * a read of a PROT_NONE one - what a garbage collector's write barrier
+ * by protection relies on. The handler skips the 3-byte access. */
+static volatile int segv_code;
+static void *volatile segv_addr;
+
+static void skip_access(int sig, siginfo_t *si, void *ctx)
+{
+	ucontext_t *uc = ctx;
+	got_signal = sig;
+	segv_code = si->si_code;
+	segv_addr = si->si_addr;
+	uc->uc_mcontext.gregs[REG_RIP] += 3;
+}
+
+static void check_fault_codes(void)
+{
+	struct sigaction sa = { .sa_sigaction = skip_access, .sa_flags = SA_SIGINFO };
+	CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+	char *p = mmap(NULL, 2 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(p != MAP_FAILED);
+	if (p == MAP_FAILED)
+		return;
+	p[0] = 1;
+	CHECK(mprotect(p, 4096, PROT_READ) == 0);
+	CHECK(mprotect(p + 4096, 4096, PROT_NONE) == 0);
+	/* mov %rax, (%rdx): 48 89 02 */
+	got_signal = 0;
+	__asm__ volatile (".byte 0x48, 0x89, 0x02" : : "a"(7L), "d"(p) : "memory");
+	CHECK(got_signal == SIGSEGV && segv_code == SEGV_ACCERR && segv_addr == p);
+	/* mov (%rdx), %rax: 48 8b 02 */
+	long v = 0;
+	got_signal = 0;
+	__asm__ volatile (".byte 0x48, 0x8b, 0x02" : "+a"(v) : "d"(p + 4096) : "memory");
+	CHECK(got_signal == SIGSEGV && segv_code == SEGV_ACCERR && segv_addr == p + 4096);
+	CHECK(munmap(p, 2 * 4096) == 0);
+	/* Nothing mapped there now: SEGV_MAPERR. */
+	got_signal = 0;
+	__asm__ volatile (".byte 0x48, 0x8b, 0x02" : "+a"(v) : "d"(p) : "memory");
+	CHECK(got_signal == SIGSEGV && segv_code == SEGV_MAPERR && segv_addr == p);
+	signal(SIGSEGV, SIG_DFL);
 }
 
 /* ------------------------------------------- EINTR and SA_RESTART -- */
@@ -1042,9 +1151,124 @@ static void check_execve_stand_in(void)
 	unlink(lock);
 }
 
+/* "spawnstate B": exit 0 if this program started with exactly the
+ * signals its parent said (K1242): B=1 SIGUSR2 blocked, SIGUSR1 and
+ * SIGPIPE ignored; B=2 SIGTERM blocked, SIGPIPE ignored; every other
+ * signal at its default (the parent's SIGINT handler isn't one). */
+static int spawnstate_main(const char *which)
+{
+	int b = atoi(which);
+	sigset_t now;
+	if (sigprocmask(SIG_BLOCK, NULL, &now) != 0)
+		return 10;
+	for (int sig = 1; sig < 65; sig++) {
+		if (sig == SIGKILL || sig == SIGSTOP || (sig >= 32 && sig <= 34))
+			continue;
+		int want_blocked = b == 1 ? sig == SIGUSR2 : sig == SIGTERM;
+		int want_ignored = sig == SIGPIPE || (b == 1 && sig == SIGUSR1);
+		if (sigismember(&now, sig) != want_blocked) {
+			fprintf(stderr, "muslsignals spawnstate %d: signal %d blocked %d\n", b, sig,
+			        sigismember(&now, sig));
+			return 11;
+		}
+		struct sigaction sa;
+		if (sigaction(sig, NULL, &sa) != 0)
+			return 12;
+		int is_ignored = sa.sa_handler == SIG_IGN;
+		if (is_ignored != want_ignored || (!is_ignored && sa.sa_handler != SIG_DFL)) {
+			fprintf(stderr, "muslsignals spawnstate %d: signal %d's action %p\n", b, sig,
+			        (void *)sa.sa_handler);
+			return 13;
+		}
+	}
+	return 0;
+}
+
+/* "execsig": execv spawnstate 1 (the stand-in's child keeps the mask and
+ * the ignored signals, as exec does). */
+static int execsig_main(void)
+{
+	char *argv[] = { (char *)self_path, "spawnstate", "1", 0 };
+	execv(self_path, argv);
+	return 90;
+}
+
+static int run_child(char *const *argv, const posix_spawnattr_t *attr)
+{
+	pid_t pid;
+	if (posix_spawn(&pid, self_path, NULL, attr, argv, environ) != 0)
+		return -1;
+	int status = 0;
+	if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status))
+		return -2;
+	return WEXITSTATUS(status);
+}
+
+static void on_int(int sig)
+{
+	(void)sig;
+}
+
+/* posix_spawn's signal attributes (K1242, PROCESS_SPAWN_SIGNALS): the
+ * caller's mask and ignored signals reach the child unless
+ * POSIX_SPAWN_SETSIGMASK / SETSIGDEF say otherwise; a caught signal
+ * starts at its default. */
+static void check_posix_spawn_signals(void)
+{
+	struct sigaction ign = { .sa_handler = SIG_IGN }, catch = { .sa_handler = on_int };
+	struct sigaction old_usr1, old_pipe, old_int;
+	sigemptyset(&ign.sa_mask);
+	sigemptyset(&catch.sa_mask);
+	CHECK(sigaction(SIGUSR1, &ign, &old_usr1) == 0);
+	CHECK(sigaction(SIGPIPE, &ign, &old_pipe) == 0);
+	CHECK(sigaction(SIGINT, &catch, &old_int) == 0);
+	sigset_t block, old_mask;
+	sigemptyset(&block);
+	sigaddset(&block, SIGUSR2);
+	CHECK(sigprocmask(SIG_BLOCK, &block, &old_mask) == 0);
+
+	char *one[] = { (char *)self_path, "spawnstate", "1", 0 };
+	int r = run_child(one, NULL);
+	CHECK(r == 0);
+	if (r != 0)
+		fprintf(stderr, "muslsignals: posix_spawn without attributes: %d\n", r);
+
+	posix_spawnattr_t attr;
+	posix_spawnattr_init(&attr);
+	sigset_t mask, def;
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGTERM);
+	sigemptyset(&def);
+	sigaddset(&def, SIGUSR1);
+	posix_spawnattr_setsigmask(&attr, &mask);
+	posix_spawnattr_setsigdefault(&attr, &def);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+	char *two[] = { (char *)self_path, "spawnstate", "2", 0 };
+	r = run_child(two, &attr);
+	CHECK(r == 0);
+	if (r != 0)
+		fprintf(stderr, "muslsignals: posix_spawn with SETSIGMASK/SETSIGDEF: %d\n", r);
+	posix_spawnattr_destroy(&attr);
+
+	char *ex[] = { (char *)self_path, "execsig", 0 };
+	r = run_child(ex, NULL);
+	CHECK(r == 0);
+	if (r != 0)
+		fprintf(stderr, "muslsignals: execv's child: %d\n", r);
+
+	sigprocmask(SIG_SETMASK, &old_mask, NULL);
+	sigaction(SIGUSR1, &old_usr1, NULL);
+	sigaction(SIGPIPE, &old_pipe, NULL);
+	sigaction(SIGINT, &old_int, NULL);
+}
+
 int main(int argc, char **argv)
 {
 	self_path = argv[0];
+	if (argc >= 3 && strcmp(argv[1], "spawnstate") == 0)
+		return spawnstate_main(argv[2]);
+	if (argc >= 2 && strcmp(argv[1], "execsig") == 0)
+		return execsig_main();
 	if (argc >= 3 && strcmp(argv[1], "target") == 0)
 		return target_main(argv[2]);
 	if (argc >= 2 && strcmp(argv[1], "exit7") == 0)
@@ -1062,7 +1286,9 @@ int main(int argc, char **argv)
 	check_sigaction();
 	check_mask_pending_suspend();
 	check_altstack_and_resethand();
+	check_altstack_minimum();
 	check_context_change();
+	check_fault_codes();
 	check_eintr_and_restart();
 	check_ppoll_mask();
 	check_ppoll_mask_when_another_thread_takes_it();
@@ -1076,6 +1302,7 @@ int main(int argc, char **argv)
 	check_action_change_during_delivery();
 	check_default_while_on_the_way();
 	check_execve_stand_in();
+	check_posix_spawn_signals();
 	if (failures == 0)
 		printf("muslsignals: all checks passed\n");
 	return failures == 0 ? 0 : 1;

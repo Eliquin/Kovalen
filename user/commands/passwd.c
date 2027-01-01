@@ -14,6 +14,7 @@
  */
 #include "command.h"
 #include "security.h"
+#include "lib/password_rule.h"     /* password_rule_met, PASSWORD_RULE_TEXT */
 
 static struct command c = {
     .name = "passwd",
@@ -45,14 +46,18 @@ static int selftest(void)
     return failures == 0 ? 0 : 1;
 }
 
-static bool account_exists(const char *name)
+/* 1: there is an account `name`; 0: there isn't; or the list's error
+ * (never folded into "no account": audit 16, L8). */
+static int account_exists(const char *name)
 {
     struct account_entry list[ACCOUNT_LIST_MAX];
     long n = account_list(list, ACCOUNT_LIST_MAX);
+    if (n < 0)
+        return (int)n;
     for (long i = 0; i < n; i++)
         if (strcmp(list[i].name, name) == 0)
-            return true;
-    return false;
+            return 1;
+    return 0;
 }
 
 static void changed(const char *name)
@@ -81,7 +86,12 @@ int main(int argc, char **argv)
     }
     const char *name = argc == 2 ? argv[1] : me.name;
     bool root = me.uid == 0;
-    if (!account_exists(name)) {
+    int there = account_exists(name);
+    if (there < 0) {
+        command_error(&c, there, "can't list the accounts: %s", error_name(there));
+        return command_end(&c);
+    }
+    if (there == 0) {
         command_error(&c, -ENOENT, "no account '%s'", name);
         return command_end(&c);
     }
@@ -128,6 +138,15 @@ int main(int argc, char **argv)
         command_wipe(current, sizeof current);
         return command_end(&c);
     }
+    /* K1481: the rule the kernel and accountk apply, checked before
+     * anything is sent (the kernel checks it again). */
+    if (!password_rule_met(fresh)) {
+        command_wipe(current, sizeof current);
+        command_wipe(fresh, sizeof fresh);
+        command_error(&c, -EINVAL, "that new password can't be used: %s; nothing was changed",
+                      PASSWORD_RULE_TEXT);
+        return command_end(&c);
+    }
     int err = root ? account_password_set(name, fresh) : login_password(current, fresh);
     command_wipe(current, sizeof current);
     command_wipe(fresh, sizeof fresh);
@@ -138,9 +157,8 @@ int main(int argc, char **argv)
     else if (err == -EAGAIN)
         command_error(&c, err, "too many wrong passwords; wait a little and try again");
     else if (err == -EINVAL)
-        command_error(&c, err, "that new password can't be used: at least %d characters, "
-                               "no control characters, and not the built-in one",
-                      LOGIN_NEW_PASSWORD_MIN);
+        command_error(&c, err, "that new password can't be used: %s, no control "
+                               "characters, and not the built-in one", PASSWORD_RULE_TEXT);
     else if (err == -EPERM)
         command_error(&c, err, "only the person logged in changes their own password here "
                                "(or root, anyone's)");

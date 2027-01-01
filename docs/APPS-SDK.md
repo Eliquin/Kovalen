@@ -53,14 +53,14 @@ their structs and the WM_MEDIA_* constants and rules; K1310 step 3), the
 secure-screen root prompt (LOGIN_SECURE_ROOT_INFO/ANSWER, struct
 login_root_ask and struct login_secure_root; K1400, K1401) and the lock
 screen's look (LOGIN_LOCK_LOOK, LOGIN_SECURE_LOOK, struct login_lock_look;
-K1420) (687 entries;
+K1420) (687 entries), and `v1.8.lock` audit 16's additions (Helium-855, 83 entries): SIGNAL_FAULT_* and `fault_flags` in signal_info (SEGV_ACCERR), AT_MINSIGSTKSZ, PROCESS_SPAWN_SIGNALS with `struct process_spawn_sig` (posix_spawn's mask and defaults), the resource groups' PROCESS_RGROUP_MORE_LIMITS and PROCESS_RGROUP_PASSED, DISK_SVC_IDENTITY with `struct block_identity`, AGENT_SERVICE_REFUSED with `struct agent_service_refusal` (services' refusals in an agent's record), the LOGIN_FLAG_DISK_* reasons, FILE_PRIVATE on SYS_DIR_CREATE and FILE_BENEATH_MKDIR, FILE_UNLINK_LINK, and the rest `check` lists (apps built for v1.8 are refused by older kernels, so none silently loses FILE_PRIVATE;
 kovalen.h's struct file_save grew uid and gid: rebuild apps that use it): every enum value and
 `#define`d number in the app-facing headers (hex and macros over several
 lines too), one-argument macros at sample arguments (`EXIT_SIGNALED`,
 `SIGNAL_BIT`), string macros (`WM_PORT_NAME`, as a hash of the text),
 and every structure's size, alignment, field offsets and field types (a
 hash of the type as the compiler spells it, so a same-size change of
-type is caught). The compiler reads them (`tools/app_interface.py`, via
+type is caught; members of an anonymous union or structure too, K1243). The compiler reads them (`tools/app_interface.py`, via
 clang), not a text search, so a value without an explicit `= n` is
 caught too. Every kernel build checks the headers against every lock.
 Adding an entry is fine, since apps built earlier never use it; the
@@ -69,8 +69,9 @@ them: `tools/app_interface.py freeze-additions` writes the next
 `v1.N.lock`, checked from then on like `v1.lock`, so what ships is
 always frozen. Changing or removing one fails
 the build and names the entry, because it would break the apps built for
-that version. One count may grow: `SYS_COUNT`, when system calls are
-added (an app never passes it). And one limit may be raised:
+that version. Counts may grow: `SYS_COUNT`, when system calls are
+added (an app never passes it), `PROCESS_SPAWN_ALL_FLAGS` with a new
+spawn flag, and `AGENT_LAST` with a new agent operation (K1433). And one limit may be raised:
 `WM_WINDOWS_PER_PROGRAM` (8 in version 1, 32 now: the owner's decision,
 25 December 2026). A program built for
 the lower number stays inside it - the window library it linked keeps a
@@ -96,7 +97,7 @@ SECURITY_STATUS, PLACES, CHECK_EXEC, REPORT, APP_LIST, APP_CHECK and
 RANDOM_FOLD, with their structures; Settings, the file chooser and the
 installer use them) and the agent calls (`agent.h`: an agent's own
 identity, grants and action records, docs/AGENTS.md) are part of it too;
-they are additions the next lock (v1.7) freezes. Only the service
+they are frozen in v1.7. Only the service
 channels (`accountservice.h`, `netservice.h`, `init.h`, and `security.h`'s
 root and service operations: ALLOW, DISALLOW, EVENTS, the app install
 steps, SERVICE_WAIT, DONE, LOG_ANCHORS) are not part of it: those
@@ -480,7 +481,9 @@ drop start it just as they start a system program, and so do the
 shells (K655): typed in the Terminal (`wordcraft-cli --version`, no
 `run` needed) or in kosh, with exactly `run`'s checks - the spawn's, so
 the hash rule, the file's permissions and the network line decide - and
-Tab completes the installed apps' names. An app's name must not be a
+Tab completes the installed apps' names (kosh keeps the list it
+fetched for 2 s, K1446: an app installed less than 2 s ago may not
+complete yet; it starts all the same, the kernel finds it). An app's name must not be a
 program in `/bin` nor one kosh keeps for itself (its built-ins `cd`,
 `exit`, `help`, `jobs`, `unset` and its words `install`, `uninstall`,
 `apps`, `search`, `hw`, `boot`: `src/security/shell_names.h`); the

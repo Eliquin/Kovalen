@@ -26,6 +26,9 @@
 #include "sched/thread.h"
 #include "proc/process.h"
 #include "lib/panic.h"
+#include "fs/vfs.h"
+#include "proc/accounts.h"
+#include "security/security.h"
 
 static int attentions;
 static input_attention_fn saved_handler;
@@ -329,6 +332,86 @@ static void crashing_secure_screen_body(struct ktest_context *ktest_ctx, struct 
     press(KEY_B);
     release(KEY_B);
     KCHECK_EQ(take(c->desktop, c->ev, 32), 2);
+}
+
+/* Audit 16, R2-3: the secure screen is the boot image's own program,
+ * judged on the file opened (SPAWN_BOOT_IMAGE) - not one of the same bytes
+ * somewhere a program may otherwise run from (an installed app's folder,
+ * a disk). Here: a copy of /bin/spin under /tmp, with the policy open so
+ * an ordinary start would run it. Locking can't start it: the session
+ * stays covered and ends (give_up), nothing was started. */
+#define SECURE_COPY_DIR "/tmp/ktsecure"
+#define SECURE_COPY     SECURE_COPY_DIR "/spin"
+
+static int copy_spin_for_secure(void)
+{
+    void *image;
+    size_t size;
+    int err = vfs_read_whole("/bin/spin", 4u << 20, &image, &size);
+    if (err < 0)
+        return err;
+    struct vfs_file *f;
+    err = vfs_open(SECURE_COPY, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err == 0) {
+        long n = vfs_write(f, image, size);
+        vfs_close(f);
+        err = n < 0 ? (int)n : (size_t)n == size ? 0 : -EIO;
+    }
+    kfree(image);
+    return err == 0 ? vfs_chmod(SECURE_COPY, 0755) : err;
+}
+
+static void secure_screen_from_elsewhere_body(struct ktest_context *ktest_ctx, struct clients *c)
+{
+    static const char *const elsewhere[] = { SECURE_COPY, "sleep" };
+    session_test_forget();
+    session_test_login("ktuser", (struct cred){ UID_USER, UID_USER, 0 });
+    /* It would run as an ordinary program. */
+    struct cred nobody = CRED_NOBODY;
+    struct process *plain = NULL;
+    KCHECK_EQ(process_spawn_as(SECURE_COPY, elsewhere, 2, NULL, "/", 0, &nobody, &plain), 0);
+    if (plain != NULL) {
+        process_kill(plain);
+        int code;
+        process_wait(plain, &code, false, WAIT_FOREVER);
+        process_release(plain);
+    }
+    session_secure_test_program(elsewhere, 2);
+    session_secure_start();
+    saved_handler = input_set_attention_handler(count_attention);
+    KCHECK_EQ(input_grab(c->desktop), 0);
+    int before = session_secure_test_starts();
+    session_secure_test_lock();
+    KCHECK(session_locked());
+    uint64_t end = timer_uptime_ms() + 5000;
+    while (!session_secure_test_gave_up() && timer_uptime_ms() < end) {
+        press(KEY_A);                   /* nobody may see these */
+        release(KEY_A);
+        thread_sleep_ms(50);
+    }
+    KCHECK(session_secure_test_gave_up());
+    KCHECK_EQ(session_secure_test_starts(), before);
+    KCHECK_EQ(session_secure_test_screen_pid(), 0);
+    KCHECK(session_locked());
+    KCHECK_EQ(take(c->desktop, c->ev, 32), 0);
+    session_test_forget();
+    end = timer_uptime_ms() + 5000;
+    while (session_locked() && timer_uptime_ms() < end)
+        thread_sleep_ms(20);
+    KCHECK(!session_locked());
+}
+
+KTEST(secure_screen_is_only_the_boot_images_login)
+{
+    exec_policy_test_open(true);
+    vfs_mkdir(SECURE_COPY_DIR);
+    KCHECK_EQ(copy_spin_for_secure(), 0);
+    with_clients(ktest_ctx, secure_screen_from_elsewhere_body);
+    session_secure_test_program(NULL, 0);
+    session_test_forget();
+    vfs_unlink(SECURE_COPY);
+    vfs_rmdir(SECURE_COPY_DIR);
+    exec_policy_test_open(false);
 }
 
 /* How many processes named `name` are listed (zombies included). */

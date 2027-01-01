@@ -75,9 +75,7 @@ void default_app_read(enum default_type t, struct default_choice *out)
     settings_close(s);
 }
 
-/* Does the file start like an ELF program? (drop.c's is_program_file;
- * here again so that a program using only the default apps - Settings -
- * doesn't pull drop.c and the listings in with it.) */
+/* Does the file start like an ELF program? (opens_as_program.) */
 static bool starts_like_program(const char *path)
 {
     int h = file_open(path, FILE_READ);
@@ -326,10 +324,24 @@ void default_choice_title(enum default_type t, const struct default_choice *c, c
     strlcpy(out, title, size);
 }
 
+bool opens_as_program(const char *path, enum item_kind kind)
+{
+    if (kind == KIND_PROGRAM)
+        return true;
+    /* A name that says what the file is decides (K1458): "holiday.jpg"
+     * opens as a picture even if it holds a program - the picture app
+     * then says it isn't one - so a download can't pass a program off as
+     * a photo to run on a double-click. Only a file whose name gives no
+     * type runs by its bytes (the kernel's exec checks still decide). */
+    if (kind != KIND_FILE || default_type_of(path, kind) != DT_OTHER)
+        return false;
+    return starts_like_program(path);
+}
+
 void open_command_for(const char *path, enum item_kind kind, struct open_command *out)
 {
     memset(out, 0, sizeof *out);
-    if (kind == KIND_PROGRAM || starts_like_program(path)) {
+    if (opens_as_program(path, kind)) {
         strlcpy(out->program, path, sizeof out->program);
         out->runs_itself = true;
         out->type = DT_COUNT;

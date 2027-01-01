@@ -44,6 +44,19 @@ static uint8_t *test_page(phys_addr_t *frame)
 
 #define MANY 200
 
+/* K1175: the pool's directory and first descriptor page are made at boot
+ * (compressed_init), so the first compression - when RAM is short -
+ * needs no RAM for its bookkeeping, and the first out-of-memory test of a
+ * run (running_out_of_ram_ends_the_biggest_program_instead, alone or with
+ * only src/proc's tests) no longer finds those two pages "leaked". */
+KTEST(compressed_pool_bookkeeping_is_made_at_boot)
+{
+    struct compressed_stats st;
+    compressed_get_stats(&st);
+    KCHECK(compressed_boot_pages_made_for_tests());
+    KCHECK(st.meta_pages >= 2);
+}
+
 KTEST(compressed_pool_stores_brings_back_and_gives_back_its_pages)
 {
     struct compressed_stats before, full, after;

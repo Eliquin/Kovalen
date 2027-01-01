@@ -399,7 +399,14 @@ int main(int argc, char **argv)
             failures++;
             continue;
         }
-        uint64_t content = font_golden_content(font), drawn = font_golden_drawn(font, pixels);
+        /* Without K1449's characters: December's font, glyph for glyph. */
+        static struct gfx_glyph table[GFX_FONT_PACK_MAX_GLYPHS];
+        struct gfx_font before;
+        uint64_t content = 0, drawn = 0;
+        if (font_before_k1449(font, table, GFX_FONT_PACK_MAX_GLYPHS, &before)) {
+            content = font_golden_content(&before);
+            drawn = font_golden_drawn(&before, pixels);
+        }
         if (content != font_golden[g].content || drawn != font_golden[g].drawn) {
             fprintf(stderr, "font_test: FAILED: font %d/%d differs from the compiled-in one "
                     "(content %s, drawing %s)\n", font_golden[g].style, font_golden[g].size,
@@ -407,6 +414,13 @@ int main(int argc, char **argv)
                     drawn == font_golden[g].drawn ? "same" : "DIFFERENT");
             failures++;
         }
+        /* Whole: as K1449 made it (the added letters are there). */
+        CHECK(font_golden_k1449[g].style == font_golden[g].style &&
+              font_golden_k1449[g].size == font_golden[g].size);
+        CHECK(font_golden_content(font) == font_golden_k1449[g].content);
+        CHECK(font_golden_drawn(font, pixels) == font_golden_k1449[g].drawn);
+        CHECK(gfx_font_glyph(font, 0x0105) != &font->glyphs[font->fallback]);   /* ą */
+        CHECK(gfx_font_glyph(font, 0x021B) != &font->glyphs[font->fallback]);   /* ț */
     }
 
     /* 2. The built-in fonts are the file's Sans 13 and Mono 14. */

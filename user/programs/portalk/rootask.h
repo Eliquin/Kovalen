@@ -154,6 +154,10 @@ struct rootask {
      * named for the dialog" and the refusal would be lost. May be NULL. */
     void (*refused)(struct rootask *r);
     bool refusal_told;
+    /* The dialog refused it itself, before any question (`refused` tells
+     * only these). Not set for the kernel's -EPERM after root's password:
+     * the kernel logged that one, with its own reason (audit 16, R2-2). */
+    bool refused_here;
     void *job;
 };
 

@@ -22,6 +22,9 @@
 #define LIB_SAFE_NAME_H
 
 #include <stddef.h>
+#include <stdbool.h>
+#include <stdarg.h>
+#include "lib/format.h"
 
 /* The most `out` needs for an input of `length` bytes, the '\0' included
  * (every byte may become a 4-byte \xHH; a C1 pair becomes 6 bytes). */
@@ -43,5 +46,32 @@ size_t safe_name(const char *in, char *out, size_t size);
  * Valid UTF-8 other than C1 is kept; the length never changes.
  */
 void safe_text_in_place(char *text);
+
+/*
+ * A MESSAGE made safe for the terminal (audit 16, L3; K1445): the same
+ * escapes as safe_name, except that line breaks, carriage returns and
+ * tabs stay (a message's own layout) and a backslash is kept single (a
+ * message is read, not typed back). The commands' output and error lines
+ * (user/lib/command.c) and kosh's messages go through it, so a hostile
+ * name inside any of them reaches the terminal as text.
+ */
+size_t safe_text(const char *in, char *out, size_t size);
+
+/*
+ * A message FORMATTED and made safe in one step (review of K1430, L1):
+ * the format's own text as safe_text (its line breaks, carriage returns
+ * and tabs stay - the command's layout), but every %s and %c argument -
+ * a name from a disk, a label, a job's text - with EVERY control byte
+ * escaped, \r, \n and \t too, so a name can't return to the start of
+ * the line and overwrite it, or forge extra lines. Backslashes stay
+ * single, as in safe_text. Cut at `size` (never half an escape, nothing
+ * after a cut); returns the length written, '\0'-terminated.
+ */
+size_t safe_vformat(char *out, size_t size, const char *format, va_list args);
+size_t safe_format(char *out, size_t size, const char *format, ...) KPRINTF_FORMAT(3, 4);
+
+/* Would safe_name leave `in` as it is (no control byte, no C1 control,
+ * valid UTF-8)? Backslashes count as plain. */
+bool safe_name_is_plain(const char *in);
 
 #endif

@@ -31,6 +31,13 @@
  * wrong number, and only that one: each statistic is worked out on its
  * own (stat_update).
  *
+ * MEDIAN AND QUARTILES (K1261) of the x values, as Casio's fx-991 class
+ * gives them: the values sorted; the median the middle one (or the mean of
+ * the two middle ones); Q1 and Q3 the medians of the lower and the upper
+ * half, the median itself in neither half when n is odd. One value has no
+ * halves: its quartiles are refused with the reason. min y and max y are
+ * given for pairs, beside min x and max x.
+ *
  * COST. The statistics are worked out once after each change of the data
  * or of the regression (stat_update) and kept: the dialog draws what is
  * kept, so nothing is recomputed per frame.
@@ -376,6 +383,61 @@ static enum kc_err deviation(const struct sci *s, struct kc_math *m, bool y, con
     return e;
 }
 
+/* The median of the sorted values v[order[from]] .. v[order[from + k - 1]]
+ * (k >= 1) into out: the middle one, or the mean of the two middle ones
+ * worked out as a/2 + b/2 (never beyond the range when a and b aren't). */
+static enum kc_err median_of(struct kc_math *m, const kc_num *v, const int *order, int from,
+                             int k, kc_num *out, kc_num *t)
+{
+    if (k % 2 == 1)
+        return kc_copy(out, &v[order[from + k / 2]]);
+    kc_num two;
+    kc_num_init(&two);
+    enum kc_err e = kc_set_si(&two, 2);
+    if (e == KC_OK)
+        e = kc_div(m, out, &v[order[from + k / 2 - 1]], &two);
+    if (e == KC_OK)
+        e = kc_div(m, t, &v[order[from + k / 2]], &two);
+    if (e == KC_OK)
+        e = kc_add(m, out, out, t);
+    kc_num_free(&two);
+    return e;
+}
+
+/* Q1, the median and Q3 of the x values (K1261). */
+static void keep_quartiles(struct sci *s, struct kc_math *m, kc_num *out, kc_num *t)
+{
+    int n = s->stat_count;
+    static int order[SCI_STAT_MAX];
+    /* insertion sort of the indexes: at most 200 values, once per change */
+    for (int i = 0; i < n; i++) {
+        int j = i;
+        while (j > 0) {
+            int c = 0;
+            if (kc_compare(m, &s->stat_x[order[j - 1]], &s->stat_x[i], &c) != KC_OK || c <= 0)
+                break;
+            order[j] = order[j - 1];
+            j--;
+        }
+        order[j] = i;
+    }
+    static const enum sci_stat which[3] = { STAT_Q1_X, STAT_MEDIAN_X, STAT_Q3_X };
+    int half = n / 2;                   /* each half; the middle one left out when odd */
+    int from[3] = { 0, 0, n - half }, count[3] = { half, n, half };
+    for (int q = 0; q < 3; q++) {
+        if (count[q] == 0) {
+            s->stat_value_why[which[q]] = "Quartiles need at least two values.";
+            continue;
+        }
+        m->why = NULL;
+        enum kc_err e = median_of(m, s->stat_x, order, from[q], count[q], out, t);
+        if (e == KC_OK)
+            keep(s, which[q], out);
+        else
+            s->stat_value_why[which[q]] = m->why != NULL ? m->why : kc_err_title(e);
+    }
+}
+
 /* Work every statistic out again and keep it (after any change). */
 static void stat_update(struct sci *s)
 {
@@ -414,7 +476,20 @@ static void stat_update(struct sci *s)
         }
         keep(s, STAT_MIN_X, &s->stat_x[lo]);
         keep(s, STAT_MAX_X, &s->stat_x[hi]);
+        if (s->stat_has_y) {
+            lo = hi = 0;
+            for (int i = 1; i < n; i++) {
+                int c = 0;
+                if (kc_compare(&m, &s->stat_y[i], &s->stat_y[lo], &c) == KC_OK && c < 0)
+                    lo = i;
+                if (kc_compare(&m, &s->stat_y[i], &s->stat_y[hi], &c) == KC_OK && c > 0)
+                    hi = i;
+            }
+            keep(s, STAT_MIN_Y, &s->stat_y[lo]);
+            keep(s, STAT_MAX_Y, &s->stat_y[hi]);
+        }
     }
+    keep_quartiles(s, &m, &v[SUM], &v[T]);
     bool have_n1 = n >= 2 && kc_set_si(&v[N1], n - 1) == KC_OK;
     for (int axis = 0; axis < (s->stat_has_y ? 2 : 1); axis++) {
         bool y = axis == 1;
@@ -591,8 +666,8 @@ const char *sci_stat_name(enum sci_stat which)
 {
     static const char *const names[STAT_COUNT] = {
         "n", "mean x", "\xCE\xA3x", "\xCE\xA3x\xC2\xB2", "sx", "\xCF\x83x", "min x",
-        "max x", "mean y", "\xCE\xA3y", "\xCE\xA3y\xC2\xB2", "\xCE\xA3xy", "sy",
-        "\xCF\x83y", "a", "b", "c", "r", "R\xC2\xB2",
+        "max x", "Q1 x", "median x", "Q3 x", "mean y", "\xCE\xA3y", "\xCE\xA3y\xC2\xB2",
+        "\xCE\xA3xy", "sy", "\xCF\x83y", "min y", "max y", "a", "b", "c", "r", "R\xC2\xB2",
     };
     return (unsigned)which < STAT_COUNT ? names[which] : "?";
 }

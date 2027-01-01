@@ -91,6 +91,9 @@ int  keepfiles_status(struct disk_keep_status *out, const struct cred *who);
 void keepfiles_recovery_key_delivered(const struct disk_keep_status *given);
 /* For tests: the status's recovery key ("" or NULL: none). */
 void keepfiles_test_set_recovery_key(const char *key);
+/* For tests (K1447): a setup that FINISHED with `key` never handed out;
+ * NULL: back to no setup (IDLE, nothing kept). */
+void keepfiles_test_set_finished(const char *key);
 
 /*
  * The setup itself, synchronously (the background thread, `homes stick

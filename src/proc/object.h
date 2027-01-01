@@ -98,9 +98,17 @@ struct handle_slot {
                                    same object" (handle_close_installed) */
 };
 
+struct rgroup;
 struct handle_table {
     struct spinlock    lock;
     struct handle_slot slots[HANDLE_TABLE_SIZE];
+    /* Only the first `usable` slots are handed out (HANDLE_TABLE_SIZE, or
+     * its resource group's handle limit, K1430: set when the process is
+     * made, before it runs); a refusal at that limit is noted in `group`
+     * (the process's, which it holds a reference to), which may end the
+     * group (sched/rgroup.h, END ON LIMIT). */
+    uint32_t           usable;
+    struct rgroup     *group;
     int64_t            owner_pid;   /* the program it is for; 0: none yet
                                        or the kernel (handle_closed_by)  */
 };
@@ -138,6 +146,13 @@ int  handle_close_if(struct handle_table *table, int h, const struct kobject *ex
  * handle_close_installed). */
 int  handle_install_tagged(struct handle_table *table, struct kobject *object,
                            uint32_t rights, uint32_t *generation);
+/* handle_install_tagged for a handle another program attached to a message
+ * this table's process receives: a refusal at its group's handle limit is
+ * NOT noted in the group (the receiver didn't cause it, so it can't end a
+ * group with END ON LIMIT; review of K1430, M1). -EMFILE all the same: the
+ * caller drops the object and the receiver sees NO_HANDLE. */
+int  handle_install_received(struct handle_table *table, struct kobject *object,
+                             uint32_t rights, uint32_t *generation);
 /* Undo a handle_install_tagged the program can't be told about (K889: the
  * PORT_RECEIVE info copy failed): close handle `h` through the normal
  * close path - handle_closed and handle_closed_by run, so a POSIX lock

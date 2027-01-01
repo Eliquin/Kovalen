@@ -174,6 +174,9 @@ void apps_detach(void);
 void apps_load_store(void);
 /* Is there a place for apps now? */
 bool apps_available(void);
+/* For the test runner (K1311): the place for apps (fs, dir[FILE_PATH_MAX])
+ * now; false if there is none. */
+bool apps_test_get(struct filesystem **fs_out, char *dir);
 
 /*
  * The hash rule (policy.c). apps_in_place: is this open file in the apps'

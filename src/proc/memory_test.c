@@ -476,7 +476,7 @@ KTEST(running_out_of_ram_ends_the_biggest_program_instead)
     KCHECK(ready);
     KCHECK_EQ(opened, 0);
     KCHECK_EQ(code, 0);                 /* the toucher went on */
-    KCHECK_EQ(big_code, EXIT_KILLED);   /* the biggest was ended */
+    KCHECK_EQ(big_code, EXIT_OUT_OF_MEMORY);    /* the biggest was ended, and says why */
     KCHECK_EQ(s1.out_of_memory, s0.out_of_memory + 1);
     KCHECK(mem_settle(before.threads, 10000, &after));
     mem_drop_caches();       /* maptest's own pages, now unused */

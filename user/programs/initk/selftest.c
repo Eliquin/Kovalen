@@ -976,6 +976,113 @@ static void test_backoff(void)
           "keeper: the 3rd failure within a minute gives up");
 }
 
+/* Audit 16 M5: a ready service with `watchdog = N` must say it is alive
+ * at least every N s; silent, it is ended and its restart policy decides
+ * (counted like a crash). Without a watchdog nothing waits. */
+static void test_watchdog(void)
+{
+    struct initk_service *s = one("watchdog = 2\n");
+    CHECK(s->watchdog_s == 2, "read: %u", s->watchdog_s);
+    start(s, 0);
+    CHECK(s->run.state == INITK_READY && s->run.deadline_ms == 2000, "armed when ready: %lu",
+          (unsigned long)s->run.deadline_ms);
+    CHECK(initk_next_deadline(&reg) == 2000, "its deadline wakes the loop");
+    CHECK(!initk_on_alive(s, 1500) && s->run.deadline_ms == 3500, "a ping: 2 s more");
+    CHECK(!initk_tick(s, 3400, &st) && s->run.state == INITK_READY, "not yet");
+    CHECK(initk_tick(s, 3600, &st) && s->run.state == INITK_STOPPING &&
+          st.action == INITK_ACTION_TERMINATE && s->run.stop_cause == INITK_STOP_WATCHDOG,
+          "silent: ended");
+    CHECK(strstr(st.line[0], "watchdog") != NULL, "%s", st.line[0]);
+    initk_on_exit(s, EXIT_KILLED, 3700, &st);
+    CHECK(s->run.state == INITK_WAITING && s->run.restart_count == 1,
+          "then restarted by its policy, counted: %d", (int)s->run.state);
+
+    s = one("ready = notify\nwatchdog = 5\nrestart = never\n");
+    start(s, 0);
+    CHECK(initk_on_ready(s, 100, &st) && s->run.deadline_ms == 5100, "armed at notify");
+    initk_tick(s, 5100, &st);
+    initk_on_exit(s, EXIT_KILLED, 5200, &st);
+    CHECK(s->run.state == INITK_FAILED, "restart = never: failed");
+
+    s = one("");
+    start(s, 0);
+    CHECK(s->run.state == INITK_READY && s->run.deadline_ms == 0 &&
+          initk_next_deadline(&reg) == UINT64_MAX, "no watchdog: nothing waits");
+    CHECK(!initk_tick(s, 100000000, &st) && s->run.state == INITK_READY, "never ended");
+
+    fresh();
+    add_with("big", "watchdog = 601\n");
+    CHECK(reg.problem_count > 0, "a watchdog past 600 s is refused");
+}
+
+/* K1430: a service's limits are read and checked, and a service the
+ * kernel ended at a limit is restarted by its rules with the limit named
+ * (a kill with code 0 or not: always a failure). */
+static void test_limits(void)
+{
+    struct initk_service *s = one("memory_max_mib = 64\nprocesses_max = 4\nfiles_max = 32\n"
+                                  "cpu_max_permille = 250\n");
+    CHECK(s->memory_max_mib == 64 && s->processes_max == 4 && s->files_max == 32 &&
+          s->cpu_max_permille == 250 && initk_has_limits(s), "read");
+    s = one("");
+    CHECK(!initk_has_limits(s), "none by default");
+    s = one("files_max = 0\n");
+    CHECK(!initk_has_limits(s), "0 is none");
+    fresh();
+    add_with("few", "files_max = 2\n");
+    CHECK(reg.problem_count > 0, "files_max 1 or 2 refused");
+    fresh();
+    add_with("many", "files_max = 129\n");
+    CHECK(reg.problem_count > 0, "files_max past the table refused");
+    fresh();
+    add_with("cpu", "cpu_max_permille = 1001\n");
+    CHECK(reg.problem_count > 0, "a cap past the machine refused");
+    fresh();
+    add_with("word", "memory_max_mib = \"64M\"\n");
+    CHECK(reg.problem_count > 0, "a word for a number refused");
+
+    s = one("memory_max_mib = 64\nprocesses_max = 4\nfiles_max = 32\n");
+    char text[160];
+    initk_limit_text(s, PROCESS_RGROUP_PASSED_MEMORY, text, sizeof text);
+    CHECK(strcmp(text, "passed its memory limit (64 MiB)") == 0, "%s", text);
+    initk_limit_text(s, PROCESS_RGROUP_PASSED_PROCESSES | PROCESS_RGROUP_PASSED_HANDLES, text,
+                     sizeof text);
+    CHECK(strcmp(text, "passed its process limit (4) and files limit (32 per process)") == 0,
+          "%s", text);
+    initk_limit_text(s, 7, text, sizeof text);
+    CHECK(strstr(text, "memory") && strstr(text, "process limit") && strstr(text, "files"),
+          "all three: %s", text);
+
+    start(s, 0);
+    initk_limit_text(s, PROCESS_RGROUP_PASSED_MEMORY, text, sizeof text);
+    CHECK(initk_on_exit_because(s, EXIT_KILLED, text, 100, &st) &&
+          s->run.state == INITK_WAITING && s->run.restart_count == 1,
+          "ended at a limit: restarted, counted");
+    CHECK(strstr(st.line[0], "passed its memory limit (64 MiB)") != NULL, "%s", st.line[0]);
+    s = one("memory_max_mib = 8\nrestart = \"on-failure\"\n");
+    start(s, 0);
+    CHECK(initk_on_exit_because(s, 0, "passed its memory limit (8 MiB)", 100, &st) &&
+          s->run.state == INITK_WAITING, "a limit is a failure even with code 0");
+    s = one("memory_max_mib = 8\nrestart = never\n");
+    start(s, 0);
+    initk_on_exit_because(s, EXIT_KILLED, "passed its memory limit (8 MiB)", 100, &st);
+    CHECK(s->run.state == INITK_FAILED, "restart = never: failed");
+}
+
+/* Audit 16 L1: a refused switch-off is tried again, then the rescue
+ * console - never a machine left with every service stopped. */
+static void test_power_refused(void)
+{
+    CHECK(initk_power_after(0, 1) == INITK_POWER_DONE, "taken");
+    CHECK(initk_power_after(-EBUSY, 1) == INITK_POWER_DONE, "a save on its way already");
+    CHECK(initk_power_after(-ENOMEM, 1) == INITK_POWER_AGAIN, "no thread now: again");
+    CHECK(initk_power_after(-ENOMEM, INITK_POWER_TRIES - 1) == INITK_POWER_AGAIN,
+          "up to the last try");
+    CHECK(initk_power_after(-ENOMEM, INITK_POWER_TRIES) == INITK_POWER_RESCUE,
+          "then the rescue console");
+    CHECK(initk_power_after(-EINVAL, INITK_POWER_TRIES) == INITK_POWER_RESCUE, "any refusal");
+}
+
 static void test_requests(void)
 {
     /* Stop. */
@@ -991,6 +1098,26 @@ static void test_requests(void)
           strcmp(st.line[0], "svc: stopping -> stopped (stopped (killed))") == 0,
           "stopped: %s", st.line[0]);
     CHECK(!initk_may_start(&reg, 0, 300), "and stays so");
+    /* Audit 16 L2: nothing changes now - the caller answers -EALREADY. */
+    CHECK(!initk_on_stop_request(s, "stop asked for by root", 400, &st) &&
+          s->run.state == INITK_STOPPED && !s->run.wanted && st.action == INITK_ACTION_NONE,
+          "a stop of a stopped service changes nothing (-EALREADY)");
+    s = one("restart_limit = 0\n");
+    start(s, 0);
+    initk_on_exit(s, 1, 10, &st);
+    CHECK(s->run.state == INITK_FAILED && !initk_on_stop_request(s, "stop", 20, &st),
+          "a stop of a failed service changes nothing (-EALREADY)");
+    s = one("");
+    start(s, 0);
+    CHECK(s->run.state == INITK_READY &&
+          !initk_on_start_request(s, "start asked for by root", 10, &st) &&
+          s->run.state == INITK_READY && st.action == INITK_ACTION_NONE,
+          "a start of a ready service changes nothing (-EALREADY)");
+    s = one("ready = notify\n");
+    start(s, 0);
+    CHECK(s->run.state == INITK_STARTING &&
+          !initk_on_start_request(s, "start asked for by root", 10, &st),
+          "nor of a starting one");
 
     /* Stop while waiting to restart. */
     s = one("restart = always\n");
@@ -1230,6 +1357,22 @@ static void test_overrides(void)
     CHECK(problem("services.conf", 3, "crit can't be turned off") &&
           problem("services.conf", 4, "acct needs it") &&
           problem("services.conf", 5, "no service 'ghost'"), "the same warnings as at boot");
+    /* K1432: both now left out and both still running - the one that
+     * needs the other is stopped first, whatever its exclusion (the plain
+     * may_stop skips services left out, so both would go at once). */
+    svc("net")->run.state = INITK_READY;
+    svc("web")->run.state = INITK_READY;
+    CHECK(!initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)),
+          "net waits: web, left out too, still needs it");
+    CHECK(initk_may_stop_leaving(&reg, (size_t)(svc("web") - reg.services)), "web goes first");
+    svc("web")->run.state = INITK_STOPPING;
+    CHECK(!initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)),
+          "net waits while web is ending");
+    svc("web")->run.state = INITK_STOPPED;
+    CHECK(initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)), "then net");
+    svc("net")->run.state = INITK_STOPPED;
+    CHECK(!initk_may_stop_leaving(&reg, (size_t)(svc("net") - reg.services)),
+          "nothing to stop once stopped");
     /* And nothing is turned back on by a later read. */
     initk_set_overrides(&reg, "services.conf", "", 0);
     initk_reread_overrides(&reg);
@@ -1260,6 +1403,9 @@ int initk_selftest(void)
     test_restart_kinds();
     test_backoff();
     test_requests();
+    test_power_refused();
+    test_watchdog();
+    test_limits();
     test_folder();
     test_overrides();
     printf("  %d checks, %d failed\n", checks, failed);

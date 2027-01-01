@@ -19,7 +19,7 @@
 static struct command c = {
     .name = "keymap",
     .usage = "keymap [NAME]",
-    .about = "Lists the keyboard layouts, or switches to one (us, uk, de, fr, es).",
+    .about = "Lists the keyboard layouts, or switches to one (us, uk, de, fr, es, pl, ro).",
     .options = COMMAND_JSON | COMMAND_PREVIEW,
 };
 

@@ -54,7 +54,10 @@
  *                                          is now deleted (docs/TRANSFERS.md C1:
  *                                          done, synced, verified, then the
  *                                          source goes, then this)
- *   end STATE                              the job ended (finished / cancelled)
+ *   end STATE [ERROR]                      the job ended: 1 finished, 2 cancelled,
+ *                                          3 failed with errno ERROR (K1455; a
+ *                                          journal with `end 3` is refused by
+ *                                          code older than K1455, never run)
  *   sum ID HEX                             a file's BLAKE2b-512 (128 hex digits):
  *                                          as the job read it when it placed the
  *                                          file; in an undo job (TJ_UNDO), what
@@ -71,6 +74,9 @@
  *                                          the end of the queue (the Transfers
  *                                          window's Last, K816): it runs once
  *                                          nothing else can, also after a restart
+ *   unskip ID                              the person took back their Skip of
+ *                                          this file (done SKIPPED|BY_YOU, not a
+ *                                          folder): it waits again (tj_unskip)
  *   left ID REASON ERROR                   an undo job left this item as it is
  *                                          (changed since, gone, its old name
  *                                          taken, an error): done, skipped, and
@@ -207,7 +213,7 @@ enum tj_decision {
     TJ_DECIDE_MAX = 5,
 };
 
-enum tj_end { TJ_END_FINISHED = 1, TJ_END_CANCELLED = 2 };
+enum tj_end { TJ_END_FINISHED = 1, TJ_END_CANCELLED = 2, TJ_END_FAILED = 3 };
 
 struct tj_item {
     uint32_t parent;                    /* TJ_NONE for a top item           */
@@ -277,6 +283,7 @@ struct tj_job {
     uint32_t pool_size, pool_capacity;
     bool     walked;
     uint8_t  ended;                     /* enum tj_end, or 0                */
+    int16_t  end_error;                 /* TJ_END_FAILED: the errno (K1455) */
     bool     recording;                 /* changes go to `out` as records   */
     bool     cut;                       /* tj_replay: the last line was cut
                                          * (a power cut): write it whole
@@ -347,6 +354,10 @@ int  tj_unskip(struct tj_job *j, uint32_t id);
  * calls it; te_open sends every such file to the end again. */
 int  tj_set_later(struct tj_job *j, uint32_t id);
 int  tj_set_end(struct tj_job *j, enum tj_end end);
+/* The job failed with errno `error` (1..4095): it ends (K1455), so a
+ * restart lists it as failed instead of running it again. -EINVAL if it
+ * has ended already or the error is out of range. */
+int  tj_set_failed(struct tj_job *j, int error);
 /* A file's checksum (TR5): once per item, a file only. */
 int  tj_set_sum(struct tj_job *j, uint32_t id, const uint8_t sum[TJ_SUM_SIZE]);
 /* Its checksum, or NULL. */

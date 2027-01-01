@@ -195,12 +195,21 @@ def current():
 
         def fields(record):
             out = []
+            # The members of an anonymous union or structure inside it
+            # (clang lists them as IndirectFieldDecl): their types are
+            # locked too (K1243: a field moved into a union keeps its
+            # type's entry, so the move is seen as the addition it is).
+            inside = {}
+            for child in record.get("inner", []):
+                if child.get("kind") == "RecordDecl" and not child.get("name"):
+                    for name, qual in fields(child):
+                        inside.setdefault(name, qual)
             for child in record.get("inner", []):
                 if child.get("kind") == "FieldDecl" and child.get("name") and not child.get("isBitfield"):
                     ty = child.get("type", {})
                     out.append((child["name"], ty.get("desugaredQualType", ty.get("qualType"))))
                 elif child.get("kind") == "IndirectFieldDecl" and child.get("name"):
-                    out.append((child["name"], None))
+                    out.append((child["name"], inside.get(child["name"])))
             return out
 
         walk(ast)
@@ -373,8 +382,10 @@ def newest_minor(versions, newest):
 # went from 8 to 32 by the owner's decision (25 December 2026).
 # PROCESS_SPAWN_ALL_FLAGS is "every flag this kernel knows" (K1066): each
 # new flag raises it; an app passes the flags it means, never the mask.
+# AGENT_LAST is the last agent operation of SYS_SECURITY (K1433 added
+# AGENT_SERVICE_REFUSED after AGENT_STOP_KEY): a count like SYS_COUNT.
 GROWS = {"syscall.h:SYS_COUNT", "protocol.h:WM_WINDOWS_PER_PROGRAM",
-         "process.h:PROCESS_SPAWN_ALL_FLAGS"}
+         "process.h:PROCESS_SPAWN_ALL_FLAGS", "agent.h:AGENT_LAST"}
 
 # Structures that grow by the hwinfo rule (abi/hwinfo.h, "GROWING WITHOUT
 # BREAKING"; docs/APPS-SDK.md section 1, "Structures that grow"): fields

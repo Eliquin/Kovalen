@@ -636,7 +636,7 @@ static void do_control(struct tc_client *client, const char *action, uint64_t jo
     const char *done = type == TX_PAUSE ? "Paused" : type == TX_RESUME ? "Resumed"
                        : type == TX_ALLOW ? "Allowed" : type == TX_DENY ? "Denied" : "Cancelled";
     if (c.preview) {
-        command_print(&c, "Would %s job %llu%s.\n", action, (unsigned long long)job,
+        command_would(&c, "Would %s job %llu%s.", action, (unsigned long long)job,
                       opt.remove ? " and then undo what it made" : "");
         return;
     }
@@ -717,7 +717,7 @@ static bool follow_undo(struct tc_client *client, uint64_t job, uint64_t *ids, u
 static void do_undo(struct tc_client *client, uint64_t job)
 {
     if (c.preview) {
-        command_print(&c, "Would undo job %llu.\n", (unsigned long long)job);
+        command_would(&c, "Would undo job %llu.", (unsigned long long)job);
         return;
     }
     struct tx_reply r;
@@ -837,7 +837,7 @@ static void do_check(struct tc_client *client, const char *list_word, const char
         return;
     }
     if (c.preview) {
-        command_print(&c, "Would check %s against %s.\n", folder, list);
+        command_would(&c, "Would check %s against %s.", folder, list);
         return;
     }
     const char *src[] = { folder };
@@ -922,7 +922,7 @@ static void do_check(struct tc_client *client, const char *list_word, const char
 /* An ended job's checksums as a b2sum list, on standard output. */
 static void do_sums(struct tc_client *client, uint64_t job)
 {
-    uint32_t from = 0, lines = 0;
+    uint32_t from = 0, lines = 0, left_out = 0;
     if (c.json)
         json_array(&c, "sums");
     do {
@@ -939,8 +939,13 @@ static void do_sums(struct tc_client *client, uint64_t job)
         for (uint32_t i = 0; i < count; i++) {
             char line[TL_LINE_MAX];
             int n = tl_line(sums[i].sum, sums[i].path, line, sizeof line);
-            if (n < 0)
-                continue;               /* (a path transferk can't send) */
+            if (n < 0) {
+                /* No b2sum line for it (an empty path: transferk's bug):
+                 * counted and said below, never a shorter list that looks
+                 * whole (audit 16, L14). */
+                left_out++;
+                continue;
+            }
             if (c.json) {
                 char hex[2 * TJ_SUM_SIZE + 1];
                 for (int b = 0; b < TJ_SUM_SIZE; b++)
@@ -951,7 +956,7 @@ static void do_sums(struct tc_client *client, uint64_t job)
                 json_string(&c, "blake2b", hex);
                 json_end_object(&c);
             } else {
-                command_print(&c, "%s", line);
+                command_print_text(&c, line);     /* its own line, ended; names escaped by tl_line */
             }
             lines++;
         }
@@ -960,7 +965,12 @@ static void do_sums(struct tc_client *client, uint64_t job)
     } while (from != 0);
     if (c.json)
         json_end_array(&c);
-    else if (lines == 0 && c.status == 0)
+    if (left_out > 0)
+        command_error(&c, -EINVAL, "%u checksum%s of job %llu left out: no b2sum line can "
+                      "name %s (an empty path from transferk), so the list is not whole",
+                      left_out, left_out == 1 ? "" : "s", (unsigned long long)job,
+                      left_out == 1 ? "it" : "them");
+    else if (!c.json && lines == 0 && c.status == 0)
         command_error(&c, -ENOENT, "job %llu has no checksums (a delete, or a move by "
                                    "renaming, reads no file)", (unsigned long long)job);
 }
@@ -1549,6 +1559,15 @@ static int selftest(void)
     COMMAND_CHECK(failures, command_run_capture(preview, 5, out, sizeof out) == 0 &&
                             command_contains(out, "Would copy 1 item to ") && !exists(path),
                   "--preview does nothing");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj_pause[] = { "transfer", "--preview", "--json", "pause", "5" };
+    COMMAND_CHECK(failures, command_run_capture(pj_pause, 5, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":"),
+                  "--preview --json pause");
+    const char *pj_undo[] = { "transfer", "--preview", "--json", "undo", "5" };
+    COMMAND_CHECK(failures, command_run_capture(pj_undo, 5, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":"),
+                  "--preview --json undo");
 
     /* No transferk: said, exit 1. */
     const char *nobody[] = { "transfer", "--service=transfer-selftest-nobody", "copy", a, dst };

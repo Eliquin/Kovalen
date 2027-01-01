@@ -332,8 +332,14 @@ int  tree_count(const char *path, struct tree_count *out, struct op_context *ctx
  * nothing is ever overwritten). Folders are copied with everything in
  * them. Carries on after a failure (one unreadable file doesn't stop the
  * rest) and records it; a file that failed half-way is removed, so no
- * truncated copy is left looking like a good one. Returns 0 if
- * everything was copied, else the first error. */
+ * truncated copy is left looking like a good one. Permissions are kept
+ * (audit 16): each file is made private (0600) in the step that creates
+ * it and gets the source's permission bits once its data is in; each
+ * folder is private (0700) while it fills and gets the source folder's
+ * mode after its contents - a copy is never readable by more accounts
+ * than the original, at any moment. (FAT and exFAT keep no modes.)
+ * Links in the source are never followed. Returns 0 if everything was
+ * copied, else the first error. */
 int  copy_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
 
 /* Delete a file, or a folder with everything in it (deepest first).
@@ -369,7 +375,10 @@ int  tree_remove(const char *path, struct tree_remove *t);
 
 /* Move `from` to the new name `to`: a rename when both are on the same
  * volume (instant, nothing copied); otherwise a copy, and the original
- * is deleted ONLY if every single file was copied. 0 or an error. */
+ * is deleted ONLY if every single file was copied (and synced: on the
+ * disk, not in a cache). A copy that didn't complete is removed again
+ * (only what this move made), so the original is the one thing left.
+ * 0 or an error. */
 int  move_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx);
 
 /* Can new things be put into folder `dir`? NULL if so, else why not:
@@ -586,9 +595,14 @@ struct open_command {
     bool              fell_back;                /* the person's choice couldn't
                                                    be used: the built-in one */
 };
+/* Does the file at `path` of `kind` run as a program when opened? In
+ * /bin (KIND_PROGRAM), or a plain file whose name gives no type and that
+ * starts like an ELF file; a name with a type ("holiday.jpg") opens by
+ * that type whatever the bytes (K1458). Reads the file's first bytes. */
+bool opens_as_program(const char *path, enum item_kind kind);
 /* How to open the file at `path` of `kind` (not a folder): the file
- * itself when it is a program (in /bin, or it starts like an ELF file),
- * else the person's default app for its type, else the built-in one. */
+ * itself when it is a program (opens_as_program), else the person's
+ * default app for its type, else the built-in one. */
 void open_command_for(const char *path, enum item_kind kind, struct open_command *out);
 /* The type of a file for "open it with" (DT_COUNT for a folder, a
  * shortcut or a program). */
@@ -621,8 +635,6 @@ int  default_apps_reset(void);
 /* For the self-tests: keep the domain in `folder` instead of /config
  * (NULL: /config again). */
 void default_apps_test_folder(const char *folder);
-/* Does the file start like an ELF program? */
-bool is_program_file(const char *path);
 /* The picture Files shows for an item of this kind, by its name in /res
  * ("folder" for /res/folder.bmp; "image", "app", "file"). */
 const char *kind_icon_name(enum item_kind kind);

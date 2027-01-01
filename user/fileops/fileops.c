@@ -14,6 +14,9 @@
  *   - Never stop silently. One failure doesn't stop the rest (copying 40
  *     files when one is unreadable still copies 39), and each failure is
  *     written into the op_report as a sentence for the user.
+ *   - Never widen. A copy keeps the source's permissions, and is
+ *     private (0600 files, 0700 folders) until its data is in, so no
+ *     other account can open it on the way (audit 16, r3 M1/M2/L3).
  *   - Never act on a volume. "/" and the folders right under it are mount
  *     points: deleting /tmp recursively would empty it before the kernel
  *     refused to remove the mount point itself. They are refused up front.
@@ -172,21 +175,91 @@ static int write_all(int handle, const uint8_t *data, size_t size)
     return 0;
 }
 
-static int copy_file(const char *from, const char *to, struct op_report *r,
-                     struct op_context *ctx)
+/* What copy_level is asked to do beyond copying. */
+#define COPY_SYNC  1u                   /* each file on the disk before it counts
+                                         * as copied: a move deletes the original
+                                         * next, so a power cut must not find the
+                                         * copy only in a cache                   */
+#define COPY_DEFAULT_MODES 2u           /* the source keeps no modes (FAT, exFAT,
+                                         * NTFS: every file there says 0755 or
+                                         * 0444, from where it is): copies get the
+                                         * ordinary 0644 / 0755, not those        */
+
+/* Does the volume `path` is on keep a mode per file? */
+static bool keeps_modes(const char *path)
 {
-    int in = file_open(from, FILE_READ);
+    struct fs_info fs;
+    if (fs_info(path, &fs) < 0)
+        return true;                    /* can't tell: its modes, as before */
+    char type[sizeof fs.type + 1];
+    snprintf(type, sizeof type, "%.*s", (int)sizeof fs.type, fs.type);
+    return strncmp(type, "fat", 3) != 0 && strcmp(type, "exfat") != 0 &&
+           strcmp(type, "ntfs") != 0;
+}
+
+/*
+ * The mode `path` (just made by this copy) keeps, in one call beneath its
+ * folder: the last part is never followed, so a link put at that name
+ * meanwhile is refused (-ELOOP), never changed through. `held` >= 0: the
+ * open handle of the file this copy wrote - the mode is set only while
+ * the name is still that very file (FILE_BENEATH_RIGHTS: -ESTALE else),
+ * as file_save does for its temporary. A volume that keeps no modes (FAT,
+ * exFAT: -ENOSYS) is not an error.
+ */
+static int settle_mode(const char *path, int held, uint32_t mode)
+{
+    char parent[FILE_PATH_MAX];
+    path_parent(path, parent);
+    int base = file_open(parent, FILE_READ | FILE_DIRECTORY);
+    if (base < 0)
+        return base;
+    int err;
+    if (held >= 0) {
+        struct file_rights rights = { mode, FILE_RIGHTS_KEEP, FILE_RIGHTS_KEEP, 0 };
+        err = file_rights_beneath(base, path_name(path), held, &rights);
+    } else {
+        err = file_chmod_beneath(base, path_name(path), mode);
+    }
+    handle_close(base);
+    return err == -ENOSYS ? 0 : err;
+}
+
+/*
+ * One file. The copy is made PRIVATE (FILE_PRIVATE: 0600 in the step
+ * that creates it, audit 16 r3 M1/M2) so no other account can open it
+ * while the data goes in, and gets the source's permission bits only
+ * once the data is written (a 0600 file stays 0600; a 0644 one widens to
+ * 0644 at the end). The source is opened without following a link (r3
+ * L13: copy_level's lstat saw a file; a link swapped in since is refused,
+ * -ELOOP), and its mode is read from the open file itself.
+ */
+static int copy_file(const char *from, const char *to, struct op_report *r,
+                     struct op_context *ctx, unsigned flags, bool *made)
+{
+    int in = file_open(from, FILE_READ | FILE_NOFOLLOW);
     if (in < 0) {
         report_failure(r, "read", from, in);
         return in;
     }
+    struct file_info source;
+    int err = file_fstat(in, &source);
+    if (err == 0 && source.type != FILE_TYPE_FILE)
+        err = -EINVAL;          /* swapped for something else since the lstat */
+    if (err < 0) {
+        handle_close(in);
+        report_failure(r, "read", from, err);
+        return err;
+    }
     /* EXCLUSIVE: if `to` exists after all, fail rather than replace it. */
-    int out = file_open(to, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    int out = file_open(to, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW |
+                                FILE_PRIVATE);
     if (out < 0) {
         handle_close(in);
         report_failure(r, "create", to, out);
         return out;
     }
+    if (made != NULL)
+        *made = true;
     /* A buffer per copy, not one for the program: the desktop copies on
      * a thread while its main loop may move something to the Trash. */
     uint8_t *copy_buffer = malloc(COPY_CHUNK);
@@ -197,7 +270,6 @@ static int copy_file(const char *from, const char *to, struct op_report *r,
         report_failure(r, "copy", from, -ENOMEM);
         return -ENOMEM;
     }
-    int err = 0;
     const char *failed_verb = "read";
     const char *failed_path = from;
     progress(ctx, r, "Copying", from, true);
@@ -223,6 +295,22 @@ static int copy_file(const char *from, const char *to, struct op_report *r,
     }
     free(copy_buffer);
     handle_close(in);
+    if (err == 0 && (flags & COPY_SYNC)) {
+        err = file_sync(out);
+        if (err < 0) {
+            failed_verb = "write";
+            failed_path = to;
+        }
+    }
+    /* The source's permissions, through the open handle, now that the
+     * data is in: never wider than the source at any moment. */
+    if (err == 0) {
+        err = settle_mode(to, out, (flags & COPY_DEFAULT_MODES) ? 0644u : source.mode & 0777u);
+        if (err < 0) {
+            failed_verb = "set the permissions of";
+            failed_path = to;
+        }
+    }
     /* Closing writes what the filesystem still caches: its error counts. */
     int close_err = handle_close(out);
     if (err == 0 && close_err < 0) {
@@ -242,7 +330,7 @@ static int copy_file(const char *from, const char *to, struct op_report *r,
 }
 
 /* The link `from` made again at `to` (never what it points to). */
-static int copy_link(const char *from, const char *to, struct op_report *r)
+static int copy_link(const char *from, const char *to, struct op_report *r, bool *made)
 {
     char target[FILE_PATH_MAX];
     long n = file_readlink(from, target, sizeof target);
@@ -261,12 +349,26 @@ static int copy_link(const char *from, const char *to, struct op_report *r)
         report_failure(r, "copy the link", from, err);
         return err;
     }
+    if (made != NULL)
+        *made = true;
     r->files++;
     return 0;
 }
 
+/*
+ * `from` copied to `to` (a file, a link, or a folder with everything in
+ * it). *made (when not NULL): set once `to` itself was created by this
+ * call, so a move that gives up removes only what it made, never a
+ * thing someone else put at that name.
+ *
+ * A folder is made private (0700, in the call that creates it) before
+ * anything goes into it, and gets the source folder's mode after its
+ * contents (audit 16, r3 M2 and L3):
+ * a 0700 folder stays 0700, and a read-only (0500) folder can still be
+ * filled. Its mode is set beneath its parent, never through a link.
+ */
 static int copy_level(const char *from, const char *to, struct op_report *r,
-                      struct op_context *ctx, int depth)
+                      struct op_context *ctx, int depth, unsigned flags, bool *made)
 {
     if (!progress(ctx, r, "Copying", from, false))
         return -EINTR;
@@ -281,15 +383,20 @@ static int copy_level(const char *from, const char *to, struct op_report *r,
         return err;
     }
     if (info.type == FILE_TYPE_LINK)
-        return copy_link(from, to, r);
+        return copy_link(from, to, r, made);
     if (info.type != FILE_TYPE_DIR)
-        return copy_file(from, to, r, ctx);
+        return copy_file(from, to, r, ctx, flags, made);
 
-    err = dir_create(to);
+    /* Private while it fills: 0700 from the create on, in the same call
+     * (K1459; a chmod after it left a moment at the default mode, in
+     * which a program could open the folder and later list its names). */
+    err = dir_create_private(to);
     if (err < 0) {
         report_failure(r, "create the folder", to, err);
         return err;
     }
+    if (made != NULL)
+        *made = true;
     r->folders++;
     struct listing l;
     err = listing_load(&l, from);
@@ -310,12 +417,21 @@ static int copy_level(const char *from, const char *to, struct op_report *r,
             report_failure(r, "copy", name, err);
         }
         if (err == 0)
-            err = copy_level(child_from, child_to, r, ctx, depth + 1);
+            err = copy_level(child_from, child_to, r, ctx, depth + 1, flags, NULL);
         if (err < 0 && result == 0)
             result = err;
     }
     listing_free(&l);
-    return r->cancelled ? -EINTR : result;
+    if (r->cancelled)
+        return -EINTR;
+    /* The source folder's mode, once its contents are in. */
+    err = settle_mode(to, -1, (flags & COPY_DEFAULT_MODES) ? 0755u : info.mode & FILE_MODE_BITS);
+    if (err < 0) {
+        report_failure(r, "set the permissions of", to, err);
+        if (result == 0)
+            result = err;
+    }
+    return result;
 }
 
 int copy_tree(const char *from, const char *to, struct op_report *r, struct op_context *ctx)
@@ -331,7 +447,7 @@ int copy_tree(const char *from, const char *to, struct op_report *r, struct op_c
         report_note(r, line);
         return -EINVAL;
     }
-    int err = copy_level(a, b, r, ctx, 0);
+    int err = copy_level(a, b, r, ctx, 0, keeps_modes(a) ? 0 : COPY_DEFAULT_MODES, NULL);
     if (err == 0)
         r->items++;
     return err;
@@ -634,8 +750,26 @@ int move_tree(const char *from, const char *to, struct op_report *r, struct op_c
     /* Another volume: copy everything, then delete the original - but
      * only if the copy is complete. */
     unsigned failures_before = r->failures;
-    err = copy_level(a, b, r, ctx, 0);
+    bool made = false;
+    err = copy_level(a, b, r, ctx, 0, COPY_SYNC | (keeps_modes(a) ? 0 : COPY_DEFAULT_MODES),
+                     &made);
     if (err < 0 || r->failures != failures_before || r->cancelled) {
+        /* The original stays whole, so the part-copy goes (audit 16, r3
+         * L11): left behind, it looked like the moved thing (and in the
+         * Trash, a note made it an item to restore, incomplete). Only what
+         * this move made - a thing someone else put at `b` is never
+         * touched. Its own failures are said, but don't change the answer:
+         * the original is kept either way. */
+        if (made) {
+            struct op_report cleanup;
+            report_init(&cleanup);
+            if (delete_tree(b, &cleanup, NULL) < 0) {
+                char line[REPORT_LINE_MAX];
+                snprintf(line, sizeof line, "The incomplete copy %s couldn't be removed.",
+                         b);
+                report_note(r, line);
+            }
+        }
         char line[REPORT_LINE_MAX];
         snprintf(line, sizeof line, "%s was kept: it wasn't completely copied.", a);
         report_note(r, line);

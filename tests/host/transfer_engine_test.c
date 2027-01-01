@@ -74,6 +74,9 @@ struct handle {
     bool     media;
     int      cursor;
     uint64_t serial;    /* the file it was opened on (K811)             */
+    bool     stale;     /* opened on a disk that went away (audit 16):
+                         * every call through it fails, even once the
+                         * disk is back - as the kernel's handles do   */
 };
 
 struct volume_conf {
@@ -109,6 +112,12 @@ static unsigned journal_syncs, trashed;
 static bool corrupt_media;          /* reads FROM_MEDIA see a flipped byte */
 static const char *grows_on_read;   /* a file that grows each time it is read */
 static uint64_t next_serial;
+static const char *gone_prefix;     /* audit 16: a disk pulled out: every path
+                                     * below it fails -ENODEV (disk_gone)   */
+static const char *mode_watch;      /* audit 16: a folder whose mode is noted */
+static uint32_t mode_seen;          /* ... as a file is created inside it    */
+static bool made_open;              /* K1459: it, or a folder in it, was made
+                                     * at the default mode (a plain mkdir)  */
 static bool swap_before_verify;     /* K811: the copy's temporary name gets an
                                      * identical file of someone else's just
                                      * before the verify reads it back */
@@ -119,6 +128,10 @@ static const char *edit_before_act; /* K820: this file is written (the same
                                      * size, a new time) just before the
                                      * next unlink or rename of it */
 static int known_calls;             /* unlink_known/rename_known made */
+static const char *swap_link_before_act;    /* K1453: this link becomes a
+                                     * file (someone who writes the folder
+                                     * swaps it) just before the next
+                                     * unlink of it                         */
 static const char *edit_on_open;    /* K820: ... or just before it is opened
                                      * to be read (not from the disk) */
 
@@ -143,6 +156,11 @@ static void fs_reset(void)
     touch_after_media_read = NULL;
     edit_before_act = NULL;
     edit_on_open = NULL;
+    mode_watch = NULL;
+    mode_seen = 0;
+    swap_link_before_act = NULL;
+    made_open = false;
+    gone_prefix = NULL;
     known_calls = 0;
 }
 
@@ -194,8 +212,16 @@ static struct volume_conf *volume_of(const char *path)
     return best;
 }
 
+static bool below(const char *path, const char *prefix)
+{
+    size_t n = strlen(prefix);
+    return strncmp(path, prefix, n) == 0 && (path[n] == '\0' || path[n] == '/');
+}
+
 static int fault(enum op op, const char *path)
 {
+    if (gone_prefix != NULL && below(path, gone_prefix))
+        return -ENODEV;
     for (int i = 0; i < FAULTS; i++) {
         struct fault *f = &faults[i];
         if (f->op != op || f->times == 0 || (f->match != NULL && strstr(path, f->match) == NULL))
@@ -209,6 +235,18 @@ static int fault(enum op op, const char *path)
         return f->err;
     }
     return 0;
+}
+
+/* The disk under `prefix` pulled out (NULL: put back): its paths fail
+ * -ENODEV, and every handle opened on it stays dead for good. */
+__attribute__((unused)) static void disk_gone(const char *prefix)
+{
+    pthread_mutex_lock(&fs_mutex);
+    gone_prefix = prefix;
+    for (int i = 0; prefix != NULL && i < HANDLES; i++)
+        if (handles[i].used && below(handles[i].path, prefix))
+            handles[i].stale = true;
+    pthread_mutex_unlock(&fs_mutex);
 }
 
 static void add_fault(enum op op, const char *match, int err, int skip, int times)
@@ -336,6 +374,8 @@ static int full(int base, const char *rel, char *out)
 {
     if (base < 0 || base >= HANDLES || !handles[base].used || handles[base].kind == H_FILE)
         return -EBADF;
+    if (handles[base].stale)
+        return -ENODEV;
     if (rel == NULL || rel[0] == '\0') {
         snprintf(out, TJ_PATH_MAX, "%s", handles[base].path);
         return 0;
@@ -528,11 +568,16 @@ static int m_create_(int base, const char *rel, int *out)
         return err;
     if (find(p) != NULL)
         return -EEXIST;
+    /* Audit 16: the mode the watched folder has as a file is made in it. */
+    if (mode_watch != NULL && find(mode_watch) != NULL &&
+        strncmp(p, mode_watch, strlen(mode_watch)) == 0 && p[strlen(mode_watch)] == '/')
+        mode_seen = find(mode_watch)->mode;
     struct node *n = make(p, TJ_FILE);
     if (n == NULL)
         return -ENOENT;
     n->mtime = 1;
     n->ns = 0;
+    n->mode = 0600;                     /* te_fs.create: private (audit 16) */
     int h = new_handle(H_FILE, p);
     if (h < 0)
         return h;
@@ -586,6 +631,8 @@ static int m_read_dir(void *c, int d, char *n) { (void)c; return LOCKED(m_read_d
 static long m_read_(int handle, uint64_t offset, void *buffer, size_t size)
 {
     struct handle *h = &handles[handle];
+    if (h->stale)
+        return -ENODEV;
     int err = fault(F_READ, h->path);
     if (err < 0)
         return err;
@@ -609,6 +656,8 @@ static long m_read(void *c, int h, uint64_t o, void *b, size_t s) { (void)c; ret
 static long m_write_(int handle, uint64_t offset, const void *data, size_t size)
 {
     struct handle *h = &handles[handle];
+    if (h->stale)
+        return -ENODEV;
     int err = fault(F_WRITE, h->path);
     if (err < 0)
         return err;
@@ -637,6 +686,8 @@ static long m_write(void *c, int h, uint64_t o, const void *d, size_t s) { (void
 static int m_sync(void *ctx, int handle)
 {
     (void)ctx;
+    if (handles[handle].stale)
+        return -ENODEV;
     return LOCKED(fault(handles[handle].kind == H_DIR ? F_SYNC_DIR : F_SYNC,
                         handles[handle].path));
 }
@@ -675,7 +726,9 @@ static int m_close(void *ctx, int handle)
     return err;
 }
 
-static int m_mkdir_(int base, const char *rel)
+/* private: 0700 in the same step (the kernel's FILE_PRIVATE, K1459),
+ * else the default 0755, as ext4. */
+static int m_mkdir_(int base, const char *rel, bool private)
 {
     char p[TJ_PATH_MAX];
     int err = full(base, rel, p);
@@ -685,9 +738,21 @@ static int m_mkdir_(int base, const char *rel)
         return err;
     if (find(p) != NULL)
         return -EEXIST;
-    return make(p, TJ_DIR) != NULL ? 0 : -ENOENT;
+    struct node *n = make(p, TJ_DIR);
+    if (n == NULL)
+        return -ENOENT;
+    n->mode = private ? 0700 : 0755;
+    size_t w = mode_watch != NULL ? strlen(mode_watch) : 0;
+    if (!private && w > 0 && strncmp(p, mode_watch, w) == 0 && (p[w] == '\0' || p[w] == '/'))
+        made_open = true;
+    return 0;
 }
-static int m_mkdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_mkdir_(b, r)); }
+static int m_mkdir(void *c, int b, const char *r) { (void)c; return LOCKED(m_mkdir_(b, r, false)); }
+static int m_mkdir_private(void *c, int b, const char *r)
+{
+    (void)c;
+    return LOCKED(m_mkdir_(b, r, true));
+}
 
 /* Rename a node and everything below it. */
 static void move_tree(const char *from_path, const char *to)
@@ -793,6 +858,18 @@ static int m_replace(void *c, int b, const char *f, const char *t, const struct 
 static struct te_engine *stop_on_unlink;
 static const char *stop_on_unlink_path;
 
+/* K1453: the link at `path`, asked for, swapped for a file "swapped". */
+static void swap_if_asked(const char *path)
+{
+    struct node *n;
+    if (swap_link_before_act == NULL || strcmp(path, swap_link_before_act) != 0 ||
+        (n = find(path)) == NULL || n->kind != TJ_LINK)
+        return;
+    swap_link_before_act = NULL;
+    drop(n);
+    put_file(path, "swapped", 1650000000);
+}
+
 static int m_unlink_(int base, const char *rel)
 {
     char p[TJ_PATH_MAX];
@@ -808,6 +885,7 @@ static int m_unlink_(int base, const char *rel)
     if (err < 0)
         return err;
     edit_if_asked(p);
+    swap_if_asked(p);
     struct node *n = find(p);
     if (n == NULL)
         return -ENOENT;
@@ -827,9 +905,13 @@ static int m_unlink_known_(int base, const char *rel, const struct te_stat *x)
         return err;
     known_calls++;
     edit_if_asked(p);
+    swap_if_asked(p);
     struct node *n = find(p);
     if (n == NULL)
         return -ESTALE;
+    /* K1453: a link expected - only a link with that target's size. */
+    if (x->kind == TJ_LINK)
+        return n->kind == TJ_LINK && n->size == x->size ? m_unlink_(base, rel) : -ESTALE;
     if (n->kind == TJ_LINK)
         return -ELOOP;
     if (n->kind == TJ_DIR)
@@ -922,6 +1004,8 @@ static int m_volume_(int base, struct te_volume *out)
 {
     if (base < 0 || base >= HANDLES || !handles[base].used)
         return -EBADF;
+    if (handles[base].stale)
+        return -ENODEV;
     int err = fault(F_VOLUME, handles[base].path);
     if (err < 0)
         return err;
@@ -1138,7 +1222,7 @@ static struct te_fs memfs = {
     .open_read_same = m_open_read_same,
     .open_dir = m_open_dir, .read_dir = m_read_dir, .read = m_read, .write = m_write,
     .sync = m_sync, .fstat = m_fstat, .set_mtime = m_set_mtime, .close = m_close,
-    .mkdir = m_mkdir, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
+    .mkdir = m_mkdir, .mkdir_private = m_mkdir_private, .rename = m_rename, .replace = m_replace, .unlink = m_unlink,
     .unlink_known = m_unlink_known, .rename_known = m_rename_known,
     .rmdir = m_rmdir, .symlink = m_symlink, .readlink = m_readlink, .chmod = m_chmod,
     .volume = m_volume, .trash = m_trash, .trash_note = m_trash_note,
@@ -1305,6 +1389,33 @@ static void test_conflicts(void)
     CHECK(te_run(&r.e) == TE_FINISHED);
     CHECK(strcmp(text_of("/dst/x.txt"), "x-text") == 0 && trashed == 0);
     finish(&r);
+
+    /* A link where the file goes (K1453; audit 16, r3 L2): replaced, never
+     * through - removed while it is still the link looked at, then the
+     * file renamed into its place. A file swapped in for the link between
+     * the look and the removal is never removed: the item waits, the file
+     * is left as it is. */
+    for (int swap = 0; swap < 2; swap++) {
+        world(true);
+        put_link("/dst/x.txt", "elsewhere");
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, one, &memfs) == 0);
+        CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);      /* a link: the person decides */
+        CHECK(tj_set_decision(&r.job, 0, TJ_DECIDE_REPLACE) == 0);
+        if (!swap) {
+            CHECK(te_run(&r.e) == TE_FINISHED);
+            CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->kind == TJ_FILE &&
+                  strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+            finish(&r);
+            continue;
+        }
+        swap_link_before_act = "/dst/x.txt";
+        CHECK(te_run(&r.e) != TE_FINISHED || r.job.items[0].done != TJ_DONE_REPLACED);
+        CHECK(swap_link_before_act == NULL);            /* the swap was made */
+        const char *now = find("/dst/x.txt") != NULL ? text_of("/dst/x.txt") : NULL;
+        CHECK(now != NULL && strcmp(now, "swapped") == 0);
+        CHECK(count_temp() == 0);
+        finish(&r);
+    }
 
     /* Rules: keep both, replace older (newer kept), skip. */
     world(true);
@@ -1839,6 +1950,67 @@ static void test_crash_everywhere(void)
 }
 
 /*
+ * K1455: memory short at any journal write pauses the job (ENOMEM, the
+ * person resumes), never fails it for good - the last write (the `end`
+ * record) included, which resumes to the finished job. With `lost`, the
+ * record that met the shortage is taken as lost in memory
+ * (j->out.failed): the resume writes the journal whole, so what is on
+ * disk reads back as the same finished job.
+ */
+static void memory_case(enum tj_op op, bool lost, int times, unsigned *pauses)
+{
+    for (int n = 1; n < 400; n++) {
+        world(true);
+        struct run r;
+        add_fault(F_JOURNAL_WRITE, NULL, -ENOMEM, n, times);
+        if (start(&r, op, TJ_ASK, 0, both, &memfs) != 0) {
+            finish(&r);
+            continue;
+        }
+        enum te_result res = te_run(&r.e);
+        if (res == TE_FINISHED) {
+            finish(&r);
+            break;                      /* past the last write: done */
+        }
+        CHECK(res == TE_PAUSED && r.e.pause_error == ENOMEM);
+        CHECK(strstr(r.e.pause_text, "memory") != NULL);
+        (*pauses)++;
+        memset(faults, 0, sizeof faults);
+        if (lost)
+            r.job.out.failed = true;
+        res = te_run(&r.e);
+        if (res != TE_FINISHED)
+            fprintf(stderr, "  memory short at journal write %d (op %d, lost %d): %d\n", n, op,
+                    lost, res);
+        CHECK(res == TE_FINISHED && r.job.ended == TJ_END_FINISHED);
+        if (op == TJ_MOVE)
+            CHECK(!exists("/src/photos") && !exists("/src/x.txt"));
+        CHECK(text_of("/dst/photos/sub/b.jpg") &&
+              strcmp(text_of("/dst/photos/sub/b.jpg"), "BBBBBBBB") == 0);
+        CHECK(text_of("/dst/x.txt") && strcmp(text_of("/dst/x.txt"), "x-text") == 0);
+        CHECK(count_temp() == 0);
+        struct tj_job back;
+        CHECK(replay(&back, journal_size) == 0);
+        CHECK(back.ended == TJ_END_FINISHED && back.done == back.count);
+        tj_free(&back);
+        finish(&r);
+    }
+}
+
+static void test_memory_short_pauses(void)
+{
+    unsigned pauses = 0;
+    memory_case(TJ_COPY, false, 1, &pauses);
+    memory_case(TJ_MOVE, false, 1, &pauses);
+    memory_case(TJ_COPY, true, 1, &pauses);
+    /* Twice: the pause's own flush fails too, so the resume writes what
+     * the pause couldn't (the `end` record included). */
+    memory_case(TJ_COPY, false, 2, &pauses);
+    memory_case(TJ_MOVE, true, 2, &pauses);
+    CHECK(pauses > 12);
+}
+
+/*
  * The resume that matters: a copy stopped in the middle (a paused job's
  * journal, replayed into a new engine as after a reboot) finishes with
  * every file once; a file the job tried and placed before the crash is
@@ -1889,6 +2061,29 @@ static void test_resume(void)
     CHECK(!j.items[0].tried);
     CHECK(te_open(&e, &j, &memfs) == 0);
     CHECK(te_run(&e) == TE_WAITING_FOR_YOU && j.items[0].reason == TJ_REASON_CONFLICT);
+    te_close(&e);
+    tj_free(&j);
+
+    /* K1454: a link the job tried, `done` lost, and then its source is
+     * gone and someone's other link holds the name: a copy can't tell it
+     * from its own (nothing to compare the target with), so it is not
+     * taken as the job's: the name is taken, the person is asked. */
+    world(true);
+    const char *const ln[] = { "/src/photos/link", NULL };
+    CHECK(start(&r, TJ_COPY, TJ_ASK, 0, ln, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    finish(&r);
+    cut = strstr(journal, "\ndone 0");
+    CHECK(cut != NULL);
+    CHECK(replay(&j, cut != NULL ? (size_t)(cut - journal) + 1 : 0) == 0);
+    CHECK(j.items[0].tried && j.items[0].kind == TJ_LINK);
+    drop(find("/src/photos/link"));
+    snprintf(find("/dst/link")->target, sizeof find("/dst/link")->target, "%s", "elsewhere");
+    CHECK(te_open(&e, &j, &memfs) == 0);
+    te_run(&e);
+    CHECK(j.items[0].done != TJ_DONE_FOUND);
+    CHECK(j.items[0].state == TJ_ASIDE && j.items[0].reason == TJ_REASON_CONFLICT);
+    CHECK(strcmp(find("/dst/link")->target, "elsewhere") == 0);
     te_close(&e);
     tj_free(&j);
 
@@ -2043,6 +2238,18 @@ static void test_trash_only_takes_hidden_names(void)
     CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
     CHECK(strcmp(text_of("/dst/x.txt"), "old") == 0 && !exists("/dst/.kt-77-0.old"));
     finish(&r);
+    /* K1451: the new file's rename fails: the old file is back in its
+     * place, and never in the Trash without its `old` record. */
+    world(true);
+    put_file("/dst/x.txt", "old", 1600000000);
+    add_fault(F_RENAME, "/dst/x.txt", -EACCES, 0, 1);   /* the rename in, once */
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, one, &memfs) == 0);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(exists("/dst/x.txt") && strcmp(text_of("/dst/x.txt"), "old") == 0 &&
+          !exists("/dst/.kt-77-0.old"));
+    CHECK(trashed == 0 && !exists("/trash/0"));
+    CHECK(count_temp() == 0);
+    finish(&r);
 }
 
 /* I-2: a link replacing a file decided on, which changed since: asked
@@ -2092,6 +2299,111 @@ static void test_move_folder_sync_fails(void)
 }
 
 /* I-4: a delete job keeps a folder that holds what the person skipped. */
+/* Audit 16, r3 M3: a delete job whose folder removal meets a passing
+ * error (EBUSY: a program has it open) tries it again on time and
+ * finishes - it used to end "waiting for you" with nothing to decide. */
+static void test_delete_folder_retried(void)
+{
+    world(false);
+    struct run r;
+    memset(&r, 0, sizeof r);
+    CHECK(tj_init(&r.job, TJ_DELETE, TJ_ASK, 0, 5, "/", true) == 0);
+    CHECK(tj_add_source(&r.job, "/src/photos") == 0);
+    CHECK(te_open(&r.e, &r.job, &memfs) == 0);
+    r.e.retry_base_ms = 1000;
+    add_fault(F_RMDIR, "/src/photos/sub", -EBUSY, 0, 1);
+    CHECK(te_run(&r.e) == TE_FINISHED);
+    CHECK(!exists("/src/photos") && exists("/src/x.txt"));
+    CHECK(r.job.aside == 0 && r.job.waiting == 0 && r.job.ended == TJ_END_FINISHED);
+    CHECK(slept_ms >= 1000);            /* it waited for the retry time */
+    finish(&r);
+    /* A folder that stays busy: set aside after its tries, with its reason
+     * - something for the person to decide. */
+    world(false);
+    memset(&r, 0, sizeof r);
+    CHECK(tj_init(&r.job, TJ_DELETE, TJ_ASK, 0, 5, "/", true) == 0);
+    CHECK(tj_add_source(&r.job, "/src/photos") == 0);
+    CHECK(te_open(&r.e, &r.job, &memfs) == 0);
+    r.e.retry_base_ms = 1000;
+    add_fault(F_RMDIR, "/src/photos/sub", -EBUSY, 0, -1);
+    CHECK(te_run(&r.e) == TE_WAITING_FOR_YOU);
+    CHECK(r.job.aside >= 1);
+    finish(&r);
+}
+
+/* Audit 16, r3 L3 (and M1's rule for folders): a folder the job makes is
+ * private (0700) while its contents go in, then gets its source folder's
+ * mode; a move settles it before the source folder goes. A folder that
+ * was there already (merged) keeps its own mode. K1459: private from the
+ * create on (mkdir_private), never made at the default and narrowed. */
+static void test_folder_modes(const struct te_fs *fs)
+{
+    for (int move = 0; move < 2; move++) {
+        world(true);
+        find("/src/photos")->mode = 0750;
+        find("/src/photos/sub")->mode = 0700;
+        mode_watch = "/dst/photos";
+        struct run r;
+        CHECK(start(&r, move ? TJ_MOVE : TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED);
+        CHECK(mode_seen == 0700);       /* private while a file went in */
+        CHECK(!made_open);              /* ... and from its create on (K1459) */
+        CHECK(find("/dst/photos") != NULL && find("/dst/photos")->mode == 0750);
+        CHECK(find("/dst/photos/sub") != NULL && find("/dst/photos/sub")->mode == 0700);
+        CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->mode == 0600);
+        CHECK(move ? !exists("/src/photos") : exists("/src/photos"));
+        finish(&r);
+    }
+    /* From a volume that keeps no modes (FAT: every file says 0755): the
+     * ordinary 0644 and 0755, not those. */
+    world(true);
+    for (int i = 0; i < VOLUMES; i++)
+        if (strcmp(volumes[i].prefix, "/src") == 0)
+            volumes[i].v.modes = false;
+    find("/src/x.txt")->mode = 0755;
+    find("/src/photos")->mode = 0700;
+    {
+        struct run r;
+        CHECK(start(&r, TJ_COPY, TJ_ASK, 0, both, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED);
+        CHECK(find("/dst/x.txt") != NULL && find("/dst/x.txt")->mode == 0644);
+        CHECK(find("/dst/photos") != NULL && find("/dst/photos")->mode == 0755);
+        finish(&r);
+    }
+    /* Merged into a folder that was there: its mode stays. */
+    world(true);
+    put_dir("/dst/photos");
+    find("/dst/photos")->mode = 0777;
+    struct run r;
+    CHECK(start(&r, TJ_COPY, TJ_REPLACE, 0, both, fs) == 0);
+    enum te_result res = te_run(&r.e);
+    CHECK(res == TE_FINISHED || res == TE_WAITING_FOR_YOU);
+    CHECK(find("/dst/photos")->mode == 0777);
+    finish(&r);
+}
+
+/* Audit 16, r3 M5: a volume with a serial number is the same volume
+ * under another device name; an id recorded before (with the name) still
+ * matches; without a serial (or with different ones) they stay apart. */
+static void test_volume_match(void)
+{
+    CHECK(te_volume_match("A", "A") && !te_volume_match("A", "B"));
+    CHECK(te_volume_match("usb0:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:1000:1a2b3c4d"));
+    CHECK(te_volume_match("usb0:fat32:STICK:1000:1a2b3c4d", "usb1:fat32:STICK:1000:1a2b3c4d"));
+    CHECK(te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:1000:1a2b3c4d"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:1000:1a2b3c4e"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:OTHER:1000:1a2b3c4d"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:exfat:STICK:1000:1a2b3c4d"));
+    CHECK(!te_volume_match("*:fat32:STICK:1000:1a2b3c4d", "*:fat32:STICK:2000:1a2b3c4d"));
+    /* No serial: the device decides. */
+    CHECK(!te_volume_match("usb0:fat32:STICK:1000:00000000", "usb1:fat32:STICK:1000:00000000"));
+    CHECK(te_volume_match("usb0:fat32:STICK:1000:00000000", "usb0:fat32:STICK:1000:00000000"));
+    CHECK(!te_volume_match("usb0:fat32:STICK:1000:1a2b3c4d", "usb1:fat32:STICK:1000:00000000"));
+    /* Not a serial at all: compared whole. */
+    CHECK(!te_volume_match("a:x:y:1:zzzzzzzz", "b:x:y:1:zzzzzzzz"));
+    CHECK(!te_volume_match("a:1a2b3c4d", "b:1a2b3c4"));
+}
+
 static void test_delete_keeps_skipped(void)
 {
     world(false);
@@ -3111,6 +3423,38 @@ static void test_history(const struct te_fs *fs)
     finish(&u);
     finish(&r);
 
+    /* K1456: the folder the items came from was deleted since: the
+     * undo makes it again (the person asked for it) and moves them back.
+     * On another volume than they came from, nothing is made. */
+    for (int other = 0; other < 2; other++) {
+        world(other);
+        put_dir("/src/deep");
+        put_dir("/src/deep/er");
+        put_file("/src/deep/er/f.txt", "ffff", 1700000400);
+        const char *const deep[] = { "/src/deep/er/f.txt", NULL };
+        CHECK(start(&r, TJ_MOVE, TJ_ASK, 0, deep, fs) == 0);
+        CHECK(te_run(&r.e) == TE_FINISHED && text_is("/dst/f.txt", "ffff"));
+        drop(find("/src/deep/er"));
+        drop(find("/src/deep"));
+        CHECK(!exists("/src/deep"));
+        CHECK(start_undo(&u, &r.job, "/src", fs) == 0);
+        CHECK(strcmp(u.job.dest_volume, "A") == 0);
+        CHECK(te_run(&u.e) == TE_FINISHED);
+        CHECK(text_is("/src/deep/er/f.txt", "ffff") && !exists("/dst/f.txt"));
+        finish(&u);
+        drop(find("/src/deep/er/f.txt"));
+        drop(find("/src/deep/er"));
+        drop(find("/src/deep"));
+        put_file("/dst/f.txt", "ffff", 1700000400);
+        for (int i = 0; i < VOLUMES; i++)
+            if (strcmp(volumes[i].prefix, "/src") == 0)
+                snprintf(volumes[i].v.id, sizeof volumes[i].v.id, "Z");
+        CHECK(start_undo(&u, &r.job, "/src", fs) == -ENODEV);
+        CHECK(!exists("/src/deep") && text_is("/dst/f.txt", "ffff"));
+        tj_free(&u.job);
+        finish(&r);
+    }
+
     /* The fresh review (TR5, finding 2): a folder moved whole by one
      * rename is moved back file by file, each checked: one changed
      * inside it, and one put in since, stay where they are (the folder
@@ -3743,6 +4087,7 @@ int main(void)
     test_wrong_volume();
     test_resume();
     test_crash_everywhere();
+    test_memory_short_pauses();
     test_many();
     test_changed_source_kept();
     test_job_never_replaces_its_own();
@@ -3772,6 +4117,10 @@ int main(void)
     test_check(&memfs_threads);
     test_counts_while_a_big_file_copies(&memfs);
     test_counts_while_a_big_file_copies(&memfs_threads);
+    test_delete_folder_retried();
+    test_volume_match();
+    test_folder_modes(&memfs);
+    test_folder_modes(&memfs_threads);
     fs_reset();
     if (failures != 0) {
         printf("transfer engine (runs on an in-memory disk): %d of %d checks FAILED\n",

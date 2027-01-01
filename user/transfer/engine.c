@@ -285,14 +285,70 @@ static enum step journal_ok(struct te_engine *e, int err)
     return STEP_FAIL;
 }
 
+/* Records still in memory written, or - when one was lost to memory
+ * (j->out.failed) - the whole journal written again from the job by safe
+ * saving, so what is on disk never has a hole (K1455). STEP_ON, or a
+ * pause (memory still short, the disk full or gone). */
+static enum step journal_whole(struct te_engine *e)
+{
+    struct tj_job *j = e->job;
+    if (!j->out.failed)
+        return flush_or_pause(e, true);
+    int err = tj_write_all(j);
+    if (err == 0)
+        err = e->fs->journal_replace(e->fs->ctx, j->out.data, j->out.size);
+    if (err < 0) {
+        tj_out_clear(j);                /* written whole next time */
+        j->out.failed = true;
+        return pause_for(e, -err, err == -ENOMEM ? NULL
+                                  : "The job's record can't be written (its disk is full or "
+                                    "gone). The job goes on when it can be.");
+    }
+    tj_out_clear(j);
+    e->unsynced = 0;
+    e->last_sync_ms = now(e);
+    return STEP_ON;
+}
+
 /* ------------------------------------------------------------ volumes -- */
+
+/* Does the id end in a real serial number (after its last ':'): 8 hex
+ * digits, not all 0? */
+static bool real_serial(const char *id)
+{
+    const char *colon = strrchr(id, ':');
+    if (colon == NULL || strlen(colon + 1) != 8)
+        return false;
+    bool nonzero = false;
+    for (const char *c = colon + 1; *c != '\0'; c++) {
+        bool hex = (*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f');
+        if (!hex)
+            return false;
+        nonzero |= *c != '0';
+    }
+    return nonzero;
+}
+
+bool te_volume_match(const char *recorded, const char *now_id)
+{
+    if (strcmp(recorded, now_id) == 0)
+        return true;
+    /* Both with a serial number: the place part (before the first ':')
+     * isn't compared (audit 16, r3 M5: a stick can come back under
+     * another device name, usb1 for usb0). An id recorded before that
+     * rule still holds the device name there; one made now holds "*". */
+    if (!real_serial(recorded) || !real_serial(now_id))
+        return false;
+    const char *a = strchr(recorded, ':'), *b = strchr(now_id, ':');
+    return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
 
 static int volume_check(struct te_engine *e, int base, const char *recorded, struct te_volume *v)
 {
     int err = e->fs->volume(e->fs->ctx, base, v);
     if (err < 0)
         return err;
-    return recorded[0] != '\0' && strcmp(recorded, v->id) != 0 ? -ENODEV : 0;
+    return recorded[0] != '\0' && !te_volume_match(recorded, v->id) ? -ENODEV : 0;
 }
 
 /* A root just opened: its volume, recorded the first time; a different
@@ -311,7 +367,7 @@ static int open_volume(struct te_engine *e, int base, uint32_t index, const char
     v->id[TJ_VOLUME_MAX - 1] = '\0';
     if (recorded[0] == '\0')
         return tj_set_volume(e->job, index, v->id);
-    if (strcmp(recorded, v->id) != 0)
+    if (!te_volume_match(recorded, v->id))
         e->wrong_volume = true;
     return 0;
 }
@@ -626,9 +682,14 @@ void te_close(struct te_engine *e)
 }
 
 /* Make `path` and every folder above it that is missing (a Restore's
- * destination). From the deepest folder there, one level at a time; one
- * made meanwhile by someone else is fine. 0, or the first error. */
-static int make_folders(const struct te_fs *fs, const char *path)
+ * destination, an undo's move back: K1456). From the deepest folder
+ * there, one level at a time; one made meanwhile by someone else is
+ * fine. With a recorded `volume`, the folder found must be on it:
+ * otherwise nothing is made and the answer is -ENODEV (the disk the
+ * folders were on is not there - never make them on another). 0, or the
+ * first error. Every mkdir goes through the job's own file access, so it
+ * stays inside the same confinement as the job's other writes. */
+static int make_folders(const struct te_fs *fs, const char *path, const char *volume)
 {
     char at[TJ_PATH_MAX];
     copy_text(at, sizeof at, path);
@@ -643,6 +704,19 @@ static int make_folders(const struct te_fs *fs, const char *path)
     if (strcmp(at, path) == 0) {
         fs->close(fs->ctx, base);
         return 0;                       /* there already                    */
+    }
+    if (volume != NULL && volume[0] != '\0') {
+        struct te_volume v;
+        err = fs->volume(fs->ctx, base, &v);
+        if (err == 0) {
+            v.id[TJ_VOLUME_MAX - 1] = '\0';
+            if (!te_volume_match(volume, v.id))
+                err = -ENODEV;
+        }
+        if (err < 0) {
+            fs->close(fs->ctx, base);
+            return err;
+        }
     }
     char rel[TJ_PATH_MAX];
     copy_text(rel, sizeof rel, path + (strcmp(at, "/") == 0 ? 1 : strlen(at) + 1));
@@ -741,9 +815,13 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
             e->move_to[i][0] = '\0';
     }
     /* A Restore goes back where the items came from, even if that
-     * folder has gone since: it is made again (docs/TRANSFERS.md 14). */
-    if (err == 0 && (job->flags & TJ_RESTORE))
-        err = make_folders(fs, job->dest);
+     * folder has gone since: it is made again (docs/TRANSFERS.md 14).
+     * So does an undo's move back (K1456): the person asked for the
+     * undo (agents can't: agent_may_send), and the folders are made on
+     * the volume the items came from or not at all. */
+    if (err == 0 && ((job->flags & TJ_RESTORE) ||
+                     ((job->flags & TJ_UNDO) && job->op == TJ_MOVE)))
+        err = make_folders(fs, job->dest, job->dest_volume);
     if (err == 0 && job->op != TJ_DELETE) {
         /* A check's `dest` is its list: the folder it is in is opened. */
         char at[TJ_PATH_MAX];
@@ -784,7 +862,7 @@ int te_open(struct te_engine *e, struct tj_job *job, const struct te_fs *fs)
             memcpy(e->move_to[i], e->move_to[k], TJ_PATH_MAX);
             if (job->source_volumes[i][0] == '\0')
                 err = tj_set_volume(job, i, e->src_vol[i].id);
-            else if (strcmp(job->source_volumes[i], e->src_vol[i].id) != 0)
+            else if (!te_volume_match(job->source_volumes[i], e->src_vol[i].id))
                 e->wrong_volume = true;
             continue;
         }
@@ -1333,10 +1411,11 @@ static int hash_open(struct te_engine *e, int h, uint8_t out[TE_HASH_SIZE], uint
  * (.kt-JOB-ITEM.old), and checked there to be the very file decided on;
  * only that name goes to the Trash (which works by path), so whatever
  * happens to the folders meanwhile, the Trash only ever takes a file
- * this job named. Then the new file takes the name. A Trash on another
- * volume (-EXDEV) is not used: the old file is removed after the new one
- * is in place, as a plain Replace. A power cut in the middle leaves the
- * old file under the hidden name, never lost.
+ * this job named - after the new file took the name (K1451), so a failed
+ * rename never leaves the old file in the Trash unrecorded. A Trash on
+ * another volume (-EXDEV) is not used: the old file is removed after the
+ * new one is in place, as a plain Replace. A power cut in the middle
+ * leaves the old file under the hidden name, never lost.
  */
 static int replace_to_trash(struct te_engine *e, uint32_t id, int base, const char *trel,
                             const char *brel, const char *drel, const struct te_stat *was)
@@ -1371,24 +1450,33 @@ static int replace_to_trash(struct te_engine *e, uint32_t id, int base, const ch
             e->warnings++;
         return err < 0 ? err : -ESTALE;
     }
-    err = fs->trash(fs->ctx, e->dest_base, hidden, drel, e->replaced_name);
-    bool trashed = err == 0;
-    if (!trashed)
-        e->replaced_name[0] = '\0';
-    if (err < 0 && err != -EXDEV && err != -ENOSYS) {
+    /* The new file takes the name before the old one goes to the Trash
+     * (K1451): a failed rename then only puts the old file back, and
+     * nothing is in the Trash without the `old` record that undo and
+     * put-back need (history() writes it once the item is done). */
+    err = fs->rename(fs->ctx, base, trel, brel);
+    if (err < 0) {
         if (fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
             e->warnings++;
         return err;
     }
-    err = fs->rename(fs->ctx, base, trel, brel);
-    if (err < 0) {
-        if (!trashed && fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
+    err = fs->trash(fs->ctx, e->dest_base, hidden, drel, e->replaced_name);
+    if (err == 0)
+        return 0;
+    e->replaced_name[0] = '\0';
+    if (err == -EXDEV || err == -ENOSYS) {
+        /* No Trash on this volume: a plain Replace. */
+        if (fs->unlink(fs->ctx, e->dest_base, hidden) < 0)
             e->warnings++;
-        return err;
+        return 0;
     }
-    if (!trashed && fs->unlink(fs->ctx, e->dest_base, hidden) < 0)
+    /* The Trash refused: everything back as it was - the new file to its
+     * temp name, the old one to its own (either failing leaves the old
+     * file under the hidden name, never lost; counted). */
+    if (fs->rename(fs->ctx, base, brel, trel) < 0 ||
+        fs->rename(fs->ctx, e->dest_base, hidden, drel) < 0)
         e->warnings++;
-    return 0;
+    return err;
 }
 
 /* `trel` and `brel` are relative to `base` (the destination base for a
@@ -1428,8 +1516,12 @@ static int place(struct te_engine *e, uint32_t id, int base, const char *trel, c
             return replace_to_trash(e, id, base, trel, brel, drel, &now_there);
         if (now_there.kind == TJ_LINK) {
             /* A link is never replaced through (I5): removed, then the
-             * new file renamed into its place. */
-            err = fs->unlink(fs->ctx, e->dest_base, drel);
+             * new file renamed into its place (never replacing: a name
+             * taken in between is -EEXIST). Removed only while it is
+             * still the link looked at, judged with the removal (K1453;
+             * audit 16, r3 L2): a file someone who writes the folder
+             * swapped in after the look is never removed (-ESTALE). */
+            err = fs->unlink_known(fs->ctx, e->dest_base, drel, &now_there);
             return err < 0 ? err : fs->rename(fs->ctx, base, trel, brel);
         }
         return fs->replace(fs->ctx, base, trel, brel, &now_there);
@@ -1765,7 +1857,11 @@ static enum step copy_file(struct te_engine *e, uint32_t id, enum tp_action acti
             err = -EAGAIN;              /* it changed while it was copied (I7) */
     }
     fs->close(fs->ctx, in);
-    if (err == 0 && e->dest_vol.modes && fs->chmod(fs->ctx, e->dest_base, trel, before.mode) < 0)
+    /* The source's mode - where its volume keeps one: from FAT, exFAT or
+     * NTFS every file says 0755 or 0444 from where it is, and the copy
+     * gets the ordinary 0644 instead (audit 16). Until this, private. */
+    uint32_t mode = e->src_vol[it->top].modes ? before.mode : 0644u;
+    if (err == 0 && e->dest_vol.modes && fs->chmod(fs->ctx, e->dest_base, trel, mode) < 0)
         e->warnings++;
     uint8_t want[TE_HASH_SIZE];
     if (err == 0)
@@ -2032,13 +2128,19 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
             return s;
     }
     /* A link the job tried, there with the same target: its own (C2;
-     * a new link's time is its own, so tp_conflict can't tell). */
+     * a new link's time is its own, so tp_conflict can't tell). Its
+     * source gone counts only for a move on one volume, whose rename took
+     * it (K1454): for a copy, or a move across volumes (which removes the
+     * source only after `done`), a gone source means someone else's link
+     * may hold the name - nothing to compare it with, so the item goes on
+     * as usual (a name taken: the person is asked). */
     if (it->kind == TJ_LINK && it->tried && seen.kind == TJ_LINK) {
         char srel[TJ_PATH_MAX], a[TJ_PATH_MAX], b[TJ_PATH_MAX];
         long la = rel_path(j, id, false, srel, sizeof srel) == 0
                       ? e->fs->readlink(e->fs->ctx, e->src_base[it->top], srel, a, sizeof a) : -1;
         long lb = e->fs->readlink(e->fs->ctx, e->dest_base, drel, b, sizeof b);
-        if (lb >= 0 && (la == -ENOENT || (la >= 0 && strcmp(a, b) == 0))) {
+        bool renamed = la == -ENOENT && j->op == TJ_MOVE && e->same_volume[it->top];
+        if (lb >= 0 && (renamed || (la >= 0 && strcmp(a, b) == 0))) {
             if ((err = tj_set_done(j, id, TJ_DONE_FOUND)) < 0)
                 return journal_ok(e, err);
             if (j->op == TJ_MOVE) {
@@ -2181,7 +2283,13 @@ static enum step transfer_item(struct te_engine *e, uint32_t id)
             return s;
     }
     if (it->kind == TJ_DIR) {
-        err = e->fs->mkdir(e->fs->ctx, e->dest_base, drel);
+        /* Private while it fills (audit 16, r3 L3): its contents' names
+         * are no one else's to list before the source folder's own mode
+         * is given to it, after them (settle_folder). 0700 from the create
+         * on, in the same call (K1459: a chmod after it left a moment at
+         * the default mode, in which a program could open the folder and
+         * list the names put in it later). */
+        err = e->fs->mkdir_private(e->fs->ctx, e->dest_base, drel);
         if (err == -EEXIST)
             return set_aside_conflict(e, id, drel);
         if (err < 0)
@@ -2310,9 +2418,53 @@ static uint32_t count_not_later(struct te_engine *e)
 
 /* ------------------------------------------------------------ folders -- */
 
+/* A folder this job made (TJ_DONE_CREATED, not merged into one that was
+ * there) gets its source folder's mode, now that its contents are in
+ * (audit 16, r3 L3: it was left at the default, so a 0700 folder's names
+ * could be listed by every account). Only where the destination keeps
+ * modes. A source folder gone already (a move that removed it in an
+ * earlier run) leaves the copy private (0700): never wider. A failure is
+ * a warning, the folder staying private. */
+static void settle_folder(struct te_engine *e, uint32_t id)
+{
+    const struct tj_job *j = e->job;
+    const struct tj_item *it = &j->items[id];
+    if (!e->dest_vol.modes || it->kind != TJ_DIR || it->state != TJ_DONE ||
+        !(it->done & TJ_DONE_CREATED) || e->src_base[it->top] < 0)
+        return;
+    char srel[TJ_PATH_MAX], drel[TJ_PATH_MAX];
+    struct te_stat st;
+    if (rel_path(j, id, false, srel, sizeof srel) < 0 ||
+        rel_path(j, id, true, drel, sizeof drel) < 0)
+        return;
+    int err = e->fs->lstat(e->fs->ctx, e->src_base[it->top], srel, &st);
+    if (err == -ENOENT)
+        return;
+    if (err == 0 && st.kind != TJ_DIR)
+        return;                         /* replaced since: nothing to copy */
+    if (err == 0)
+        err = e->fs->chmod(e->fs->ctx, e->dest_base, drel,
+                           e->src_vol[it->top].modes ? st.mode : 0755u);
+    if (err < 0)
+        e->warnings++;
+}
+
+/* Every folder the job made and still has its source: settle_folder, at
+ * the end of each run (the deepest first; a move's folders whose source
+ * went were settled just before it went). */
+static void settle_folders(struct te_engine *e)
+{
+    const struct tj_job *j = e->job;
+    if (j->op != TJ_COPY && j->op != TJ_MOVE)
+        return;
+    for (uint32_t id = j->count; id-- > 0;)
+        if (!(j->items[id].done & TJ_DONE_MOVED))
+            settle_folder(e, id);
+}
+
 /* Last: the source folders a move emptied, and a delete job's folders,
  * deepest first. A folder with anything left in it stays. */
-static enum step remove_folders(struct te_engine *e)
+static enum step remove_folders(struct te_engine *e, uint64_t *next)
 {
     struct tj_job *j = e->job;
     if (j->op == TJ_COPY)
@@ -2364,8 +2516,20 @@ static enum step remove_folders(struct te_engine *e)
                                            !(it->done & TJ_DONE_SKIPPED) && !it->keep &&
                                            e->retry_at[id] != UINT64_MAX
                                      : it->state == TJ_WAITING && e->retry_at[id] <= now(e);
-        if (!want)
+        if (!want) {
+            /* A delete's folder that failed with a passing error waits for
+             * its retry time: the run must wake for it (audit 16, r3 M3:
+             * without this the job ended "waiting for you" with nothing to
+             * decide, for ever). */
+            if (j->op == TJ_DELETE && it->state == TJ_WAITING && e->retry_at[id] > now(e) &&
+                e->retry_at[id] < *next)
+                *next = e->retry_at[id];
             continue;
+        }
+        /* A move: the folder made at the destination gets this one's mode
+         * before this one goes (its mode is read from here). */
+        if (j->op == TJ_MOVE)
+            settle_folder(e, id);
         char rel[TJ_PATH_MAX];
         int err = rel_path(j, id, false, rel, sizeof rel);
         if (err == 0)
@@ -2386,6 +2550,9 @@ static enum step remove_folders(struct te_engine *e)
                 open[it->parent]--;
         } else if (j->op == TJ_DELETE) {
             s = item_failed(e, id, err, true);
+            /* Tried again later (a passing error): wake for it. */
+            if (s == STEP_ON && it->state == TJ_WAITING && e->retry_at[id] < *next)
+                *next = e->retry_at[id];
         } else {
             e->kept_sources++;          /* something new is in it: kept, */
             e->retry_at[id] = UINT64_MAX;       /* and counted once */
@@ -2423,18 +2590,47 @@ static void trash_notes_after(struct te_engine *e)
         e->fs->trash_tidy(e->fs->ctx);
 }
 
+static enum te_result end_result(const struct tj_job *j)
+{
+    return j->ended == TJ_END_FINISHED ? TE_FINISHED
+         : j->ended == TJ_END_CANCELLED ? TE_CANCELLED : TE_FAILED;
+}
+
 static enum te_result stopped(struct te_engine *e, enum step s)
 {
-    flush(e, true);
+    int flushed = flush(e, true);
     tell(e);
+    /* The job had ended and only its last records were short of a write
+     * (memory, a full disk): written now, it is the end it reached. */
+    if (e->job->ended != 0 && s != STEP_CANCEL && flushed == 0) {
+        e->error = 0;
+        e->pause_error = 0;
+        e->pause_text[0] = '\0';
+        return end_result(e->job);
+    }
     if (s == STEP_CANCEL) {
         trash_notes_after(e);
         tj_set_end(e->job, TJ_END_CANCELLED);
         flush(e, true);
         return TE_CANCELLED;
     }
-    if (s == STEP_FAIL)
+    if (s == STEP_FAIL && e->error == ENOMEM) {
+        /* Memory short is passing (K1455): a pause the person (or the
+         * next start) resumes, never a job ended for good. A record lost
+         * on the way (j->out.failed) is made good on resume, when the
+         * journal is written whole (journal_whole). */
+        e->error = 0;
+        s = pause_for(e, ENOMEM, NULL);
+    } else if (s == STEP_FAIL) {
+        /* The end, recorded (K1455): without it the job would come back
+         * at the next start as if it had never stopped. A journal that
+         * can't take it leaves the job to come back - never worse than
+         * before. */
+        int error = e->error > 0 && e->error <= 4095 ? e->error : EIO;
+        if (e->job->ended == 0 && tj_set_failed(e->job, error) == 0)
+            flush(e, true);
         return TE_FAILED;
+    }
     /* A pause asked for, met in the middle of a file (-EINTR): taken. */
     __atomic_store_n(&e->pause_request, 0, __ATOMIC_RELEASE);
     if (e->pause_text[0] == '\0')
@@ -2479,6 +2675,15 @@ enum te_result te_run(struct te_engine *e)
     e->pause_text[0] = '\0';
     e->error = 0;
     if (j->ended != 0) {
+        /* Its `end` written at last (a pause met the flush after the end
+         * was set): the result it ended with. Else an ended job stays
+         * ended. */
+        if (j->out.size > 0 || j->out.failed || e->unsynced > 0) {
+            enum step w = journal_whole(e);
+            if (w != STEP_ON)
+                return stopped(e, w);
+            return end_result(j);
+        }
         e->error = EINVAL;
         return TE_FAILED;
     }
@@ -2488,9 +2693,13 @@ enum te_result te_run(struct te_engine *e)
     enum step s = take_request(e);
     if (s != STEP_ON)
         return stopped(e, s);
+    /* A record lost to memory before a pause (K1455): the whole journal
+     * written again from the job, so nothing goes on past a hole. */
+    if (j->out.failed && (s = journal_whole(e)) != STEP_ON)
+        return stopped(e, s);
     if (ensure_retry(e) < 0) {
         e->error = ENOMEM;
-        return TE_FAILED;
+        return stopped(e, STEP_FAIL);
     }
     if (!j->walked) {
         s = walk(e);
@@ -2498,12 +2707,12 @@ enum te_result te_run(struct te_engine *e)
             return stopped(e, s);
         if (ensure_retry(e) < 0) {
             e->error = ENOMEM;
-            return TE_FAILED;
+            return stopped(e, STEP_FAIL);
         }
     }
     if (index_build(e) < 0) {
         e->error = ENOMEM;
-        return TE_FAILED;
+        return stopped(e, STEP_FAIL);
     }
     /* Everything still to copy must fit (section 10, pre-checks). */
     if (j->op != TJ_DELETE) {
@@ -2523,7 +2732,7 @@ enum te_result te_run(struct te_engine *e)
             char text[160];
             uint64_t more = need - v.free_bytes;
             snprintf(text, sizeof text, "The destination is %lu MB too small for what is "
-                                        "left. Free some space, then resume.",
+                                        "left. Free some space: the job goes on then.",
                      (unsigned long)((more + 999999) / 1000000));
             return stopped(e, pause_for(e, ENOSPC, text));
         }
@@ -2624,7 +2833,7 @@ enum te_result te_run(struct te_engine *e)
         }
         if (j->op == TJ_MOVE || j->op == TJ_DELETE) {
             uint32_t was_done = j->done, was_aside = j->aside;
-            s = remove_folders(e);
+            s = remove_folders(e, &next);
             if (s != STEP_ON)
                 return stopped(e, s);
             if (j->done != was_done || j->aside != was_aside)
@@ -2642,6 +2851,7 @@ enum te_result te_run(struct te_engine *e)
     }
     e->progress.current = TJ_NONE;
     e->progress.current_size = e->progress.current_base = 0;
+    settle_folders(e);
     s = flush_or_pause(e, true);
     if (s != STEP_ON)
         return stopped(e, s);

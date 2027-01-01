@@ -21,6 +21,7 @@
  * program has the keyboard (run.c).
  */
 #include "kosh.h"
+#include "command.h"          /* command_run_capture (the selftest) */
 #include "security/shell_names.h"
 #include "lib/line_edit.h"
 
@@ -30,18 +31,20 @@ struct kosh kosh;
 
 void kosh_error(const char *format, ...)
 {
-    char text[512];
+    /* A name inside the message is shown as text (K1445, audit 16 L3): no
+     * control byte of a hostile name reaches the terminal - nor, inside a
+     * %s, a carriage return or line break that would overwrite the line
+     * or forge another (review of K1430, L1). */
+    char safe[SAFE_NAME_SIZE(512)];
     va_list args;
     va_start(args, format);
-    size_t n = vsnprintf(text, sizeof text - 1, format, args);
+    size_t n = safe_vformat(safe, sizeof safe - 1, format, args);
     va_end(args);
-    if (n > sizeof text - 2)
-        n = sizeof text - 2;
-    text[n++] = '\n';
+    safe[n++] = '\n';
     /* Handle 2 when it was redirected (abi/pipe.h): the errors go where
      * whoever started kosh asked. Otherwise the console, like the rest. */
-    if (file_write(2, text, n) < 0)
-        console_write(text, n);
+    if (file_write(2, safe, n) < 0)
+        console_write(safe, n);
 }
 
 void kosh_refresh_cwd(void)
@@ -53,7 +56,8 @@ void kosh_refresh_cwd(void)
 /* ------------------------------------------------------------ prompt -- */
 
 /* The folder for the Terminal's codes: ' ', '%' and control bytes as %XX
- * in the URL; control bytes as '?' in the title (they would end it). */
+ * in the URL; control bytes, C1 controls and bytes that aren't UTF-8 as
+ * '?' in the title (they would end it, or start another code: K1445). */
 static void tell_terminal_where(void)
 {
     char url[FILE_PATH_MAX * 3 + 1], title[FILE_PATH_MAX];
@@ -73,6 +77,7 @@ static void tell_terminal_where(void)
     }
     url[n] = '\0';
     title[t] = '\0';
+    safe_text_in_place(title);          /* the C1 controls too (K1445) */
     printf("\x1b]7;file://kovalen%s\x07\x1b]0;%s\x07", url, title);
 }
 
@@ -81,8 +86,12 @@ static void prompt(void)
     if (kosh.in_terminal)
         tell_terminal_where();
     bool root = kosh.me.uid == 0;
+    /* The folder's name as text (K1445): a folder named with terminal
+     * codes would otherwise run them at every prompt. */
+    static char cwd[SAFE_NAME_SIZE(FILE_PATH_MAX)];
+    safe_name(kosh.cwd, cwd, sizeof cwd);
     printf("%s%s@kovalen:%s%s \x1b[97m", root ? "\x1b[91m" : "\x1b[92m", kosh.me.name,
-           kosh.cwd, root ? "#" : ">");
+           cwd, root ? "#" : ">");
 }
 
 static void prompt_again(void *context)
@@ -125,6 +134,11 @@ static void offer_folder(struct line_completion *c, const char *word, size_t nam
             continue;                   /* hidden unless asked for */
         bool folder = entry.type == FILE_TYPE_DIR;
         if (programs_only && folder)
+            continue;
+        /* A name with terminal codes in it is never typed into the line
+         * (the editor would echo its bytes raw; K1445): type it by hand
+         * if it is really wanted - `ls` shows it escaped. */
+        if (!safe_name_is_plain(entry.name))
             continue;
         if (snprintf(text, sizeof text, "%.*s%s", (int)name_from, word, entry.name) >=
             sizeof text)
@@ -212,14 +226,15 @@ static bool read_typed_line(char *line, size_t capacity)
 }
 
 /* One line from a pipe or a file. 1: a line; 0: the end; -1: a line too
- * long (skipped, reported). */
+ * long, -2: a line holding a NUL byte (skipped, reported: as a C string
+ * it would run cut short - "rm a\0 b" as "rm a"; audit 16, L7). */
 static int read_piped_line(char *line, size_t capacity)
 {
     static char buffer[4096];
     static size_t have, at;
     static bool ended;
     size_t length = 0;
-    bool too_long = false;
+    bool too_long = false, nul = false;
     for (;;) {
         if (at == have) {
             if (ended)
@@ -237,20 +252,34 @@ static int read_piped_line(char *line, size_t capacity)
         char c = buffer[at++];
         if (c == '\n') {
             line[length] = '\0';
-            return too_long ? -1 : 1;
+            return too_long ? -1 : nul ? -2 : 1;
         }
+        if (c == '\0')
+            nul = true;
         if (length + 1 < capacity)
             line[length++] = c;
         else
             too_long = true;
     }
-    if (length == 0 && !too_long)
+    if (length == 0 && !too_long && !nul)
         return 0;
     line[length] = '\0';                /* a last line without '\n' */
-    return too_long ? -1 : 1;
+    return too_long ? -1 : nul ? -2 : 1;
 }
 
 /* --------------------------------------------------------- self test -- */
+
+/* How many running processes are named `name`. */
+static size_t processes_named(const char *name)
+{
+    static struct process_entry list[PROCESS_LIST_MAX];
+    long n = process_list(list, PROCESS_LIST_MAX);
+    size_t found = 0;
+    for (long i = 0; i < n; i++)
+        if (list[i].state == PROCESS_ENTRY_RUNNING && strcmp(list[i].name, name) == 0)
+            found++;
+    return found;
+}
 
 /* Does the file hold `text` (somewhere in its first 4 KiB)? */
 static bool file_says(const char *path, const char *text)
@@ -323,6 +352,16 @@ static int selftest(void)
     CHECK(run_line("cd -") == 0 && strcmp(kosh.cwd, start) == 0);
     CHECK(run_line("cd /bin/kosh") == 1 && strcmp(kosh.cwd, start) == 0);
     CHECK(run_line("cd /kosh-nowhere") == 1);
+    /* K1445 (audit 16, L3): a name in kosh's own message is text - the
+     * terminal never gets its codes (ESC, BEL, a C1 CSI). */
+    {
+        static char out[1024];
+        const char *argv[] = { "kosh", "-c", "cd '/kosh-\x1b]0;kt\x07\xc2\x9b" "2J'" };
+        CHECK(command_run_capture(argv, 3, out, sizeof out) == 1);
+        CHECK(strchr(out, 0x1b) == NULL && strchr(out, 0x07) == NULL &&
+              strstr(out, "\xc2\x9b") == NULL);
+        CHECK(strstr(out, "cd: /kosh-\\x1b]0;kt\\x07\\u009b2J: there is no such folder") != NULL);
+    }
     /* Redirection: into a file, then from it (kosh itself reads it). */
     CHECK(run_line("kosh -c 'KOSH_G=1' > /tmp/kosh-selftest.out") == 0);
     CHECK(run_line("kosh < /tmp/kosh-selftest.out") == 0);
@@ -330,6 +369,16 @@ static int selftest(void)
     CHECK(run_line("kosh -c 'exit 7' || kosh -c 'exit 3'") == 3);
     CHECK(run_line("kosh -c 'exit 300'") == 2);
     file_delete("/tmp/kosh-selftest.out");
+    /* Audit 16, L7: a piped line with a NUL byte is skipped and said, not
+     * run cut short ("exit 3\0..." would end it with 3). */
+    static const char nul_lines[] = "KOSH_N=1\nexit 3\0 more\n";
+    CHECK(file_save_atomic("/tmp/kosh-selftest.in", nul_lines, sizeof nul_lines - 1) == 0);
+    CHECK(run_line("kosh < /tmp/kosh-selftest.in") == 2);
+    file_delete("/tmp/kosh-selftest.in");
+    /* Audit 16, L1: `kosh -c` ends its background jobs as it ends. */
+    size_t sleeping = processes_named("sleep");
+    CHECK(run_line("kosh -c 'sleep 300 &'") == 0);
+    CHECK(processes_named("sleep") == sleeping);
     /* The kernel's job-control rules (abi/syscall.h, SYS_CONSOLE_MODE):
      * nobody to give the keyboard to, a signal to a foreground kosh never
      * handed over, a signal that is not allowed, a handle given. */
@@ -398,7 +447,12 @@ int main(int argc, char **argv)
         return selftest();
     if (argc == 3 && strcmp(argv[1], "-c") == 0) {
         kosh.interactive = false;
-        return run_line(argv[2]);
+        int code = run_line(argv[2]);
+        /* Its background jobs end with it, as the other two ways' do
+         * (run.c): a `kosh -c 'x &'` left x running, adopted by process 1
+         * and seen by no `jobs` (audit 16, L1). */
+        jobs_stop_all();
+        return code;
     }
     if (argc != 1) {
         kosh_error("Usage: kosh [-c 'LINE' | --selftest]   (no arguments: read lines)");
@@ -415,6 +469,11 @@ int main(int argc, char **argv)
         /* Lines from a pipe or a file: each run in turn, no prompt. */
         int r;
         while (!kosh.ended && (r = read_piped_line(line, sizeof line)) != 0) {
+            if (r == -2) {
+                kosh_error("kosh: a line holding a NUL byte was skipped");
+                kosh.last_code = 2;
+                continue;
+            }
             if (r < 0) {
                 kosh_error("kosh: a line longer than %d bytes was skipped", KOSH_LINE_MAX);
                 kosh.last_code = 2;

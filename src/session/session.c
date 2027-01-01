@@ -33,6 +33,7 @@
 #include "lib/string.h"
 #include "lib/sha256.h"
 #include "proc/accounts.h"
+#include "fs/storage.h"
 #include "proc/clipboard.h"
 #include "proc/uaccess.h"
 #include "mm/kheap.h"
@@ -46,6 +47,7 @@
 #include "fs/vfs.h"
 #include "fs/tree.h"
 #include "security/security.h"
+#include "lib/password_rule.h"         /* PASSWORD_RULE_TEXT (K1435) */
 
 #define DESKTOP_PROGRAM "desktop"
 #define LOGIN_PROGRAM   "login"
@@ -203,8 +205,21 @@ uint32_t session_login_root_flags(bool may_know, bool is_default, bool must_chan
     return (is_default ? LOGIN_FLAG_DEFAULT_ROOT : 0) | (must_change ? LOGIN_FLAG_MUST_CHANGE : 0);
 }
 
+/* LOGIN_FLAG_DISK_*: why the accounts are in memory (K1412 L4), from the
+ * system disk rule's refusals this boot (fs/storage.c, WHY NOT). Nothing
+ * secret: which disks were refused is the login screen's to say. */
+uint32_t session_login_disk_flags(uint32_t refusals)
+{
+    return (refusals & STORAGE_REFUSED_TWINS ? LOGIN_FLAG_DISK_TWINS : 0) |
+           (refusals & STORAGE_REFUSED_SWAPPED ? LOGIN_FLAG_DISK_SWAPPED : 0) |
+           (refusals & STORAGE_REFUSED_UNKNOWN ? LOGIN_FLAG_DISK_UNKNOWN : 0) |
+           (refusals & STORAGE_REFUSED_ELSEWHERE ? LOGIN_FLAG_DISK_ELSEWHERE : 0) |
+           (refusals & STORAGE_REFUSED_OUTSIDE ? LOGIN_FLAG_DISK_OUTSIDE : 0);
+}
+
 uint32_t session_login_flags(const struct cred *caller, int64_t pid)
 {
+    bool in_memory = !accounts_persistent() && !vault_present();
     /* Root still on its built-in password: the store marks root both
      * DEFAULT_PASSWORD and MUST_CHANGE, so both flags tell it, and both
      * go only to who may know (K889 review: MUST_CHANGE alone told every
@@ -213,7 +228,8 @@ uint32_t session_login_flags(const struct cred *caller, int64_t pid)
     return session_login_root_flags(session_may_know_root_default(caller, pid),
                                     account_root_password_is_default(),
                                     account_must_change_password("root")) |
-           (accounts_persistent() || vault_present() ? 0 : LOGIN_FLAG_IN_MEMORY) |
+           (in_memory ? LOGIN_FLAG_IN_MEMORY |
+                            session_login_disk_flags(storage_system_disk_refusals()) : 0) |
            (vault_root_password_is_recovery_key() ? LOGIN_FLAG_RECOVERY_KEY : 0) |
            (homes_config_missing() ? LOGIN_FLAG_NO_SETTINGS : 0);
 }
@@ -476,7 +492,7 @@ static bool console_forced_change(const char *name, const char *old_password)
 {
     char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
     kprintf("\n%s still has the built-in password. Choose a new one now\n"
-            "(at least %d characters, not the built-in one).\n", name, LOGIN_NEW_PASSWORD_MIN);
+            "(%s; not the built-in one).\n", name, PASSWORD_RULE_TEXT);
     for (int tries = 0; tries < 5; tries++) {
         kprintf("New password: ");
         enum shell_secret first = shell_read_secret(fresh, sizeof fresh);
@@ -493,8 +509,8 @@ static bool console_forced_change(const char *name, const char *old_password)
         if (!same) {
             kprintf("The two don't match.\n");
         } else if (!account_new_password_acceptable(fresh)) {
-            kprintf("Not that one: at least %d characters, no control characters, and not "
-                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+            kprintf("Not that one - %s; no control characters, and not the built-in "
+                    "password.\n", PASSWORD_RULE_TEXT);
         } else {
             int err = account_change_password(name, old_password, fresh);
             secure_zero(fresh, sizeof fresh);
@@ -672,9 +688,9 @@ static bool rescue_recovery(struct cred *who)
     if (!session_rescue_active() || vault_known() || account_store_locked() == 0)
         return false;
     char fresh[ACCOUNT_PASSWORD_MAX + 1], again[ACCOUNT_PASSWORD_MAX + 1];
-    kprintf("\nRecovery: choose root's new password (at least %d characters, not the\n"
-            "built-in one). The people whose lines in the damaged file are whole get their\n"
-            "accounts back; a new accounts file is written.\n", LOGIN_NEW_PASSWORD_MIN);
+    kprintf("\nRecovery: choose root's new password (%s;\n"
+            "not the built-in one). The people whose lines in the damaged file are whole get\n"
+            "their accounts back; a new accounts file is written.\n", PASSWORD_RULE_TEXT);
     for (int tries = 0; tries < 5; tries++) {
         kprintf("New password for root: ");
         enum shell_secret first = shell_read_secret(fresh, sizeof fresh);
@@ -691,8 +707,8 @@ static bool rescue_recovery(struct cred *who)
         if (!same) {
             kprintf("The two don't match.\n");
         } else if (!account_new_password_acceptable(fresh)) {
-            kprintf("Not that one: at least %d characters, no control characters, and not "
-                    "the built-in password.\n", LOGIN_NEW_PASSWORD_MIN);
+            kprintf("Not that one - %s; no control characters, and not the built-in "
+                    "password.\n", PASSWORD_RULE_TEXT);
         } else {
             int err = account_recover_root(fresh, ACCOUNT_REQ_BY_RESCUE);
             int checked = err == 0 ? account_check_password("root", fresh, who) : err;

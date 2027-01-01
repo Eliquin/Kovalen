@@ -28,6 +28,15 @@
  *
  * The tables follow the Windows layouts of the same names, as VMware's
  * users will expect what their host does.
+ *
+ * POLISH AND ROMANIAN (K1449) are the "Programmers" layouts, the ones most
+ * people there use: the US keyboard, with the national letters on AltGr
+ * (Polish: AltGr+a ą, c ć, e ę, l ł, n ń, o ó, s ś, x ź, z ż, u €;
+ * Romanian: AltGr+a ă, q â, i î, s ș, t ț - the comma-below letters, not
+ * the cedilla ones), Shift+AltGr for the capitals. Caps Lock works on
+ * those AltGr letters too, as on Windows. Windows' Polish (Programmers)
+ * also makes ~ a dead key for the same letters; here ~ types ~ (AltGr is
+ * the way in).
  */
 #include "input/keymap.h"
 #include "abi/input.h"
@@ -55,6 +64,7 @@ struct keymap {
     const char *name;
     const char *description;
     bool        altgr;              /* right Alt = AltGr                    */
+    bool        caps_altgr;         /* Caps Lock shifts AltGr letters too   */
     uint32_t    keypad_decimal;     /* what keypad "." types with Num Lock  */
     struct keymap_entry keys[KEY_COUNT];   /* the media keys type nothing (K541) */
 };
@@ -209,6 +219,60 @@ static const struct keymap layouts[] = {
             K(KEY_SLASH, '-', '_', 0, 0),
         },
     },
+    /* ---------------------------------------- Polish (Programmers) -- */
+    {
+        .name = "pl", .description = "Polish (Programmers)",
+        .altgr = true, .caps_altgr = true, .keypad_decimal = ',',
+        .keys = {
+            US_LETTERS,
+            K(KEY_A, 'a', 'A', 0x105, 0x104), K(KEY_C, 'c', 'C', 0x107, 0x106),
+            K(KEY_E, 'e', 'E', 0x119, 0x118), K(KEY_L, 'l', 'L', 0x142, 0x141),
+            K(KEY_N, 'n', 'N', 0x144, 0x143), K(KEY_O, 'o', 'O', 0xF3, 0xD3),
+            K(KEY_S, 's', 'S', 0x15B, 0x15A), K(KEY_X, 'x', 'X', 0x17A, 0x179),
+            K(KEY_Z, 'z', 'Z', 0x17C, 0x17B), K(KEY_U, 'u', 'U', EURO, 0),
+            K(KEY_1, '1', '!', 0, 0), K(KEY_2, '2', '@', 0, 0),
+            K(KEY_3, '3', '#', 0, 0), K(KEY_4, '4', '$', 0, 0),
+            K(KEY_5, '5', '%', 0, 0), K(KEY_6, '6', '^', 0, 0),
+            K(KEY_7, '7', '&', 0, 0), K(KEY_8, '8', '*', 0, 0),
+            K(KEY_9, '9', '(', 0, 0), K(KEY_0, '0', ')', 0, 0),
+            K(KEY_MINUS, '-', '_', 0, 0), K(KEY_EQUAL, '=', '+', 0, 0),
+            K(KEY_LEFT_BRACKET, '[', '{', 0, 0),
+            K(KEY_RIGHT_BRACKET, ']', '}', 0, 0),
+            K(KEY_BACKSLASH, '\\', '|', 0, 0),
+            K(KEY_SEMICOLON, ';', ':', 0, 0),
+            K(KEY_APOSTROPHE, '\'', '"', 0, 0),
+            K(KEY_GRAVE, '`', '~', 0, 0),
+            K(KEY_COMMA, ',', '<', 0, 0), K(KEY_PERIOD, '.', '>', 0, 0),
+            K(KEY_SLASH, '/', '?', 0, 0),
+            K(KEY_102ND, '\\', '|', 0, 0),
+        },
+    },
+    /* -------------------------------------- Romanian (Programmers) -- */
+    {
+        .name = "ro", .description = "Romanian (Programmers)",
+        .altgr = true, .caps_altgr = true, .keypad_decimal = ',',
+        .keys = {
+            US_LETTERS,
+            K(KEY_A, 'a', 'A', 0x103, 0x102), K(KEY_Q, 'q', 'Q', 0xE2, 0xC2),
+            K(KEY_I, 'i', 'I', 0xEE, 0xCE), K(KEY_S, 's', 'S', 0x219, 0x218),
+            K(KEY_T, 't', 'T', 0x21B, 0x21A),
+            K(KEY_1, '1', '!', 0, 0), K(KEY_2, '2', '@', 0, 0),
+            K(KEY_3, '3', '#', 0, 0), K(KEY_4, '4', '$', 0, 0),
+            K(KEY_5, '5', '%', 0, 0), K(KEY_6, '6', '^', 0, 0),
+            K(KEY_7, '7', '&', 0, 0), K(KEY_8, '8', '*', 0, 0),
+            K(KEY_9, '9', '(', 0, 0), K(KEY_0, '0', ')', 0, 0),
+            K(KEY_MINUS, '-', '_', 0, 0), K(KEY_EQUAL, '=', '+', 0, 0),
+            K(KEY_LEFT_BRACKET, '[', '{', 0, 0),
+            K(KEY_RIGHT_BRACKET, ']', '}', 0, 0),
+            K(KEY_BACKSLASH, '\\', '|', 0, 0),
+            K(KEY_SEMICOLON, ';', ':', 0, 0),
+            K(KEY_APOSTROPHE, '\'', '"', 0, 0),
+            K(KEY_GRAVE, '`', '~', 0, 0),
+            K(KEY_COMMA, ',', '<', 0, 0), K(KEY_PERIOD, '.', '>', 0, 0),
+            K(KEY_SLASH, '/', '?', 0, 0),
+            K(KEY_102ND, '\\', '|', 0, 0),
+        },
+    },
 };
 
 #pragma GCC diagnostic pop
@@ -254,6 +318,16 @@ uint32_t keymap_upper(uint32_t c)
      * have no single-character capital in Latin-1. */
     if (c >= 0xE0 && c <= 0xFE && c != 0xF7)
         return c - 0x20;
+    /* Latin Extended-A (K1449): pairs, the capital first - at even code
+     * points in U+0100..0137 and U+014A..0177, at odd ones in
+     * U+0139..0148 and U+0179..017E. (ı U+0131, ĸ U+0138, ŉ U+0149 and
+     * ſ U+017F have no capital of their own here.) Romanian's ș ț:
+     * U+0218..021B, the capital first. */
+    if (((c >= 0x100 && c <= 0x137) || (c >= 0x14A && c <= 0x177) ||
+         (c >= 0x218 && c <= 0x21B)) && (c & 1) && c != 0x131)
+        return c - 1;
+    if (((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)) && !(c & 1))
+        return c - 1;
     return c;
 }
 
@@ -356,7 +430,14 @@ void keymap_translate(const struct keymap *map, struct keymap_state *state,
     const uint32_t *levels = map->keys[key].level;
     uint32_t c;
     if (altgr) {
-        c = levels[shift ? 3 : 2];
+        /* Caps Lock acts as Shift on an AltGr letter whose Shift+AltGr
+         * character is its capital, in the layouts that say so (Polish
+         * and Romanian, K1449; the others as before: Windows differs by
+         * layout). */
+        bool caps = map->caps_altgr && (modifiers & MOD_CAPS_LOCK) != 0 && levels[2] != 0 &&
+                    !IS_DEAD(levels[2]) && levels[3] == keymap_upper(levels[2]) &&
+                    levels[3] != levels[2];
+        c = levels[(shift != caps) ? 3 : 2];
     } else {
         /* Caps Lock acts as Shift for keys whose Shift character is the
          * capital of their plain one. */

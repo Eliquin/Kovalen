@@ -10,13 +10,15 @@
  * byte, so no sequence a terminal could act on survives.
  */
 #include "lib/safe_name.h"
+#include "lib/format.h"
 #include <stdint.h>
 #include <stdbool.h>
 
 static const char hex[] = "0123456789abcdef";
 
-/* The length of the valid UTF-8 sequence at `p` (2-4), or 0. */
-static size_t utf8_length(const uint8_t *p)
+/* The length of the valid UTF-8 sequence at `p` (2-4), or 0. Reads at
+ * most `left` bytes (a sequence cut by the end of a piece is not valid). */
+static size_t utf8_length_in(const uint8_t *p, size_t left)
 {
     uint8_t b = p[0];
     size_t n;
@@ -38,6 +40,8 @@ static size_t utf8_length(const uint8_t *p)
     } else {
         return 0;
     }
+    if (n > left)
+        return 0;
     if (p[1] < low || p[1] > high)
         return 0;
     for (size_t i = 2; i < n; i++)
@@ -46,46 +50,106 @@ static size_t utf8_length(const uint8_t *p)
     return n;
 }
 
-size_t safe_name(const char *in, char *out, size_t size)
+/* A '\0'-terminated string: a '\0' inside a sequence makes it invalid. */
+static size_t utf8_length(const uint8_t *p)
 {
-    size_t used = 0;
+    return utf8_length_in(p, 4);
+}
+
+/* What make_safe keeps as it is. */
+enum safe_mode {
+    MODE_NAME,      /* safe_name: every control escaped, '\\' doubled   */
+    MODE_TEXT,      /* safe_text: line breaks, CR and tab kept           */
+    MODE_INLINE,    /* a name inside a message (safe_vformat): every
+                     * control escaped, '\\' single                     */
+};
+
+/* Append `in` (`length` bytes, or up to a '\0') made safe to out[*used],
+ * `size` bytes in all. false once a piece didn't fit (nothing more
+ * should be appended then: an escape is never cut in half, and no later
+ * piece lands after a gap). */
+static bool append_safe(const char *in, size_t length, char *out, size_t size, size_t *used,
+                        enum safe_mode mode)
+{
     const uint8_t *p = (const uint8_t *)in;
-    if (size == 0)
-        return 0;
-    while (*p != '\0') {
+    size_t left = length;               /* SIZE_MAX: up to the '\0' */
+    while (left > 0 && *p != '\0') {
         char piece[8];
-        size_t length = 0, take = 1;
-        size_t n = utf8_length(p);
+        size_t plen = 0, take = 1;
+        size_t n = utf8_length_in(p, left);
         if (n == 2 && p[0] == 0xC2 && p[1] <= 0x9F) {
             /* A C1 control written in UTF-8. */
             piece[0] = '\\'; piece[1] = 'u'; piece[2] = '0'; piece[3] = '0';
             piece[4] = hex[p[1] >> 4]; piece[5] = hex[p[1] & 15];
-            length = 6;
+            plen = 6;
             take = 2;
         } else if (n > 0) {
             for (size_t i = 0; i < n; i++)
                 piece[i] = (char)p[i];
-            length = n;
+            plen = n;
             take = n;
+        } else if (mode == MODE_TEXT && (*p == '\n' || *p == '\r' || *p == '\t')) {
+            piece[0] = (char)*p;
+            plen = 1;
         } else if (*p < 0x20 || *p == 0x7F || *p >= 0x80) {
             piece[0] = '\\'; piece[1] = 'x';
             piece[2] = hex[*p >> 4]; piece[3] = hex[*p & 15];
-            length = 4;
-        } else if (*p == '\\') {
+            plen = 4;
+        } else if (*p == '\\' && mode == MODE_NAME) {
             piece[0] = piece[1] = '\\';
-            length = 2;
+            plen = 2;
         } else {
             piece[0] = (char)*p;
-            length = 1;
+            plen = 1;
         }
-        if (used + length + 1 > size)
-            break;                      /* never half an escape */
-        for (size_t i = 0; i < length; i++)
-            out[used++] = piece[i];
+        if (*used + plen + 1 > size)
+            return false;               /* never half an escape */
+        for (size_t i = 0; i < plen; i++)
+            out[(*used)++] = piece[i];
         p += take;
+        left -= take;
     }
+    return true;
+}
+
+/* safe_name and safe_text: `text` keeps line breaks and tabs, and
+ * leaves backslashes as they are (a message, not a name to retype). */
+static size_t make_safe(const char *in, char *out, size_t size, bool text)
+{
+    if (size == 0)
+        return 0;
+    size_t used = 0;
+    append_safe(in, SIZE_MAX, out, size, &used, text ? MODE_TEXT : MODE_NAME);
     out[used] = '\0';
     return used;
+}
+
+size_t safe_name(const char *in, char *out, size_t size)
+{
+    return make_safe(in, out, size, false);
+}
+
+size_t safe_text(const char *in, char *out, size_t size)
+{
+    return make_safe(in, out, size, true);
+}
+
+bool safe_name_is_plain(const char *in)
+{
+    const uint8_t *p = (const uint8_t *)in;
+    while (*p != '\0') {
+        size_t n = utf8_length(p);
+        if (n == 2 && p[0] == 0xC2 && p[1] <= 0x9F)
+            return false;               /* a C1 control */
+        if (n > 0) {
+            p += n;
+            continue;
+        }
+        if (*p < 0x20 || *p == 0x7F || *p >= 0x80)
+            return false;
+        p++;
+    }
+    return true;
 }
 
 void safe_text_in_place(char *text)
@@ -104,4 +168,46 @@ void safe_text_in_place(char *text)
             p++;
         }
     }
+}
+
+/* ------------------------------------------------------- safe_vformat -- */
+
+struct vformat_out {
+    char  *out;
+    size_t size;
+    size_t used;
+    bool   full;
+};
+
+static void literal_run(const char *text, size_t length, void *context)
+{
+    struct vformat_out *o = context;
+    if (!o->full)
+        o->full = !append_safe(text, length, o->out, o->size, &o->used, MODE_TEXT);
+}
+
+static void argument_run(const char *text, size_t length, void *context)
+{
+    struct vformat_out *o = context;
+    if (!o->full)
+        o->full = !append_safe(text, length, o->out, o->size, &o->used, MODE_INLINE);
+}
+
+size_t safe_vformat(char *out, size_t size, const char *format, va_list args)
+{
+    if (size == 0)
+        return 0;
+    struct vformat_out o = { .out = out, .size = size, .used = 0, .full = false };
+    kvformat_args(literal_run, argument_run, &o, format, args);
+    out[o.used] = '\0';
+    return o.used;
+}
+
+size_t safe_format(char *out, size_t size, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    size_t n = safe_vformat(out, size, format, args);
+    va_end(args);
+    return n;
 }

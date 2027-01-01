@@ -912,10 +912,17 @@ static void test_boot_security(void)
     boot_options_text(&sy, options, sizeof options);
     CHECK(strcmp(options, "safe mode; writing to USB disks; writing to NVMe disks "
                  "(msi=off intremap=off nvme=rw usbdisk=rw)") == 0, "every option: %s", options);
+    /* K1432: the old names of the security switch mean nothing any more
+     * (initk dropped them): shown as words, never as "the security
+     * service off". */
     snprintf(sy.boot_options, sizeof sy.boot_options, "securityk=off securityd=off quiet");
     boot_options_text(&sy, options, sizeof options);
-    CHECK(strcmp(options, "the security service off (securityk=off securityd=off quiet)") == 0,
-          "one meaning once, unknown words only shown: %s", options);
+    CHECK(strcmp(options, "securityk=off securityd=off quiet") == 0,
+          "old names are only words: %s", options);
+    snprintf(sy.boot_options, sizeof sy.boot_options, "service.securityk=off quiet");
+    boot_options_text(&sy, options, sizeof options);
+    CHECK(strcmp(options, "the security service off (service.securityk=off quiet)") == 0,
+          "unknown words only shown: %s", options);
     char tiny[8];
     boot_options_text(&sy, tiny, sizeof tiny);
     CHECK(strlen(tiny) == sizeof tiny - 1, "cut, never past the buffer: %s", tiny);

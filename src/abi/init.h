@@ -8,14 +8,26 @@
  * so whoever answers there IS process 1). A request that wants an answer
  * attaches a port of the asker's (RIGHT_SEND|RIGHT_TRANSFER) to the
  * message; the answer, one struct init_reply, comes back on it. initk
- * learns who asks from the kernel (port_message_info.sender_pid), never
- * from the message, and checks that asker's account and foreground state
- * itself.
+ * learns who asks from the kernel (SYS_PORT_RECEIVE_WHO: the sender's
+ * pid, and its account and agent as the kernel stamped them when it
+ * sent), never from the message, and checks that asker's account and
+ * foreground state itself. Any message size is read (up to
+ * PORT_MESSAGE_MAX); one that is not a struct init_request is -EINVAL.
+ * An AGENT's program (sender_agent not 0) may only LIST and STATUS:
+ * everything else is -EACCES, logged with the rule (audit 16), whoever
+ * the agent works for.
  *
  * OPERATIONS
  *   INIT_MSG_READY      "I am ready": from any process of a starting
  *                       `ready = notify` service's group. No answer
  *                       needed (one is sent if a port is attached).
+ *   INIT_MSG_ALIVE      "I am still alive": from any process of a ready
+ *                       service's group (audit 16). A service with
+ *                       `watchdog = N` in its file must send it at least
+ *                       every N s once ready, or initk ends it (SIGTERM,
+ *                       then SIGKILL) and its restart policy decides, as
+ *                       after a crash. Harmless for one without. No
+ *                       answer needed.
  *   INIT_MSG_LIST       anyone: the services from index `arg` on, as many
  *                       as fit (reply.count of reply.total).
  *   INIT_MSG_STATUS     anyone: service `name` in detail (state, pid,
@@ -63,9 +75,11 @@
  *                       read when they open (a boot's first login): then
  *                       initk reads it again and stops what it turns off.
  *
- * reply.result is 0 or a negative error: -EPERM (not allowed), -ENOENT (no
+ * reply.result is 0 or a negative error: -EPERM (not allowed), -EACCES (an
+ * agent's program, see above), -ENOENT (no
  * such service), -EINVAL (a bad request), -EBUSY (shutting down already),
- * -EALREADY (START of a running service, STOP of a stopped one).
+ * -EALREADY (START of a starting or running service, STOP of a stopped
+ * or failed one: nothing changed).
  */
 #ifndef ABI_INIT_H
 #define ABI_INIT_H
@@ -84,6 +98,7 @@
 #define INIT_MSG_LOG            8u
 #define INIT_MSG_ENABLE         9u
 #define INIT_MSG_DISABLE        10u
+#define INIT_MSG_ALIVE          11u
 
 /* INIT_MSG_POWER's `arg`: or-ed onto POWER_OFF / POWER_RESTART by the
  * kernel for a shutdown that can't wait (shell/power.h, audit 13). */

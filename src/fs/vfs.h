@@ -345,10 +345,17 @@ int  vfs_unlink_beneath(struct vfs_file *base, const char *path);
  * for a link, -EISDIR for a folder, and nothing changes. */
 int  vfs_unlink_beneath_known(struct vfs_file *base, const char *path,
                               const struct file_replace_expect *expect);
+/* K1453: remove `path` only if it is still a symbolic link (never
+ * followed) whose target is expect->size bytes long, judged under the
+ * volume's lock with the removal (the other fields are not compared, but
+ * reserved must be 0 and the nanoseconds in range: -EINVAL); -ESTALE for
+ * anything else or gone, and nothing changes. */
+int  vfs_unlink_beneath_link(struct vfs_file *base, const char *path,
+                             const struct file_replace_expect *expect);
 int  vfs_rmdir_beneath(struct vfs_file *base, const char *path);
-/* A folder made below `base` (K3), as vfs_mkdir does (the last part is
- * never followed: a link there is -EEXIST). */
-int  vfs_mkdir_beneath(struct vfs_file *base, const char *path);
+/* A folder made below `base` (K3), as vfs_mkdir_flags does (the last
+ * part is never followed: a link there is -EEXIST). */
+int  vfs_mkdir_beneath(struct vfs_file *base, const char *path, unsigned flags);
 /* A rename (replace false) or vfs_replace_ex (replace true) with both
  * names below `base`, the places decided as for vfs_open_beneath and
  * neither last part followed: for a replace, a link as `to` is -ELOOP
@@ -504,6 +511,10 @@ int  vfs_stat_as(const struct cred *cred, const char *path, struct file_info *ou
  * -ENOENT, -ENOTDIR, -EACCES, -ELOOP, ... */
 int  vfs_work_folder(const struct cred *cred, const char *path, char *out);
 int  vfs_mkdir(const char *path);
+/* vfs_mkdir with `flags` 0 or FILE_PRIVATE: made 0700 under the volume's
+ * lock, before anyone can open it (K1459; a volume without modes makes
+ * it as always). Other bits: -EINVAL. */
+int  vfs_mkdir_flags(const char *path, unsigned flags);
 int  vfs_unlink(const char *path);
 int  vfs_rmdir(const char *path);
 int  vfs_rename(const char *from, const char *to);

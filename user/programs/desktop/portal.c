@@ -420,17 +420,12 @@ void portal_choose(struct client *c, const void *data, size_t size)
         answer_app(c->pid, m->request, -EAGAIN, m->mode, NULL, -1, 0);
         return;
     }
-    if (root && m->action == WM_ROOT_INSTALL_APP) {
-        /* Root reads the file: it must be one the person could read
-         * themselves, or an app could have root install what the person
-         * may not even see. */
-        int h = file_open(start, FILE_READ);
-        if (h < 0) {
-            answer_app(c->pid, m->request, h, m->mode, NULL, -1, 0);
-            return;
-        }
-        handle_close(h);
-    }
+    /* An install's package is not opened here (K1363): the dialog
+     * (portalk, the person's own rights) reads it whole, shows what is in
+     * it, and the request names exactly those bytes by SHA-256 (K487), so
+     * root never installs what the person couldn't read. A package that
+     * can't be read is refused in the dialog with its reason; an open here
+     * on a slow or dying disk would hold the screen. */
     /* The portal: what to ask comes in its argv (each string checked
      * above; the kernel copies them). Who asks is the program's window
      * title, or its program's name - the person sees for whom. */

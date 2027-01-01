@@ -70,6 +70,22 @@ enum sessionk_verdict sessionk_desktop_ended(struct sessionk_desktop *d,
         say(why, why_size, "was ended by process %ld; starting it again", (long)e->ended_by);
         return SESSIONK_RESTART;
     }
+    /*
+     * Ended by the kernel for lack of memory (audit 16): it chose the
+     * desktop as the biggest program to free RAM, or the desktop's own
+     * page could not be given any. Nobody asked for it - least of all the
+     * person, whose other programs (with their unsaved work) a logout
+     * would end. Started again like after a crash, and counted like one.
+     */
+    if (e->exit_code == EXIT_OUT_OF_MEMORY) {
+        if (too_many(d->crash_times, &d->crash_count, e->now)) {
+            say(why, why_size, "was ended by the kernel for lack of memory %d times within "
+                "%d s; not starting it again", d->crash_count, SESSIONK_CRASH_WINDOW_MS / 1000);
+            return SESSIONK_GAVE_UP;
+        }
+        say(why, why_size, "was ended by the kernel: out of memory; starting it again");
+        return SESSIONK_RESTART;
+    }
     if (e->exit_code == 0 || e->exit_code == EXIT_KILLED) {
         say(why, why_size, "closed (%s)", e->exit_code == 0 ? "by the person" : "stopped");
         return SESSIONK_LOGOUT;

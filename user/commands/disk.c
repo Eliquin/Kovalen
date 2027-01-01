@@ -66,6 +66,21 @@ static struct command c = {
 #define say(...)  command_print(&c, __VA_ARGS__)
 #define fail(...) command_error(&c, -EINVAL, __VA_ARGS__)
 
+/* The disk service's running job (0: none) into *job, or its error, said:
+ * a failed DISK_STATUS used to leave stack garbage as the job's id - a
+ * false "another job runs", a cancel of a random job (audit 16, L12). */
+static int current_job(uint64_t *job)
+{
+    struct disk_status status;
+    memset(&status, 0, sizeof status);
+    int err = disk_status(&status);
+    *job = err < 0 ? 0 : status.job;
+    if (err < 0)
+        command_error(&c, err, "can't ask the disk service for its jobs: %s",
+                      error_name(err));
+    return err;
+}
+
 static volatile bool interrupted;   /* Ctrl+C while a job is followed */
 
 static void on_interrupt(int signal, struct signal_info *info, struct signal_context *context)
@@ -451,11 +466,11 @@ static bool writable(const struct disk_layout *l)
                 "('disk jobs').", d->name);
         return false;
     }
-    struct disk_status status;
-    disk_status(&status);
-    if (status.job != 0) {
-        fail("another disk job (%lu) is still running; 'disk jobs' shows it.",
-                status.job);
+    uint64_t running;
+    if (current_job(&running) < 0)
+        return false;                   /* not known: no new job (said) */
+    if (running != 0) {
+        fail("another disk job (%lu) is still running; 'disk jobs' shows it.", running);
         return false;
     }
     return true;
@@ -510,8 +525,8 @@ static bool typed_back(const char *question, const char *name)
         return false;
     }
     char prompt[160];
-    snprintf(prompt, sizeof prompt, "%s (%s) to continue, anything else to cancel: ", question,
-             name);
+    safe_format(prompt, sizeof prompt, "%s (%s) to continue, anything else to cancel: ",
+                question, name);
     return command_confirm(&c, prompt, name);
 }
 
@@ -566,9 +581,9 @@ static void print_job(const struct disk_job *j)
 static int disk_cancel_job(uint64_t id)
 {
     if (id == 0) {
-        struct disk_status status;
-        disk_status(&status);
-        id = status.job;
+        int err = current_job(&id);
+        if (err < 0)
+            return err;
         if (id == 0) {
             say("No disk job is running.\n");
             return -ENOENT;
@@ -771,10 +786,9 @@ static void show_disk(const char *name)
 
 static void show_jobs(void)
 {
-    struct disk_status status;
-    disk_status(&status);
-    if (status.job > newest_job)
-        newest_job = status.job;
+    uint64_t running;
+    if (current_job(&running) == 0 && running > newest_job)
+        newest_job = running;           /* failing: said; the jobs known are shown */
     /* Jobs the Disks app started after the last we saw: look further. */
     struct disk_job job;
     for (uint64_t id = newest_job + 1; id < newest_job + 4096; id++)
@@ -850,6 +864,21 @@ static void do_create(const char *name, const char *size_word, const char *kind,
     uint64_t sectors = 0;
     if (!all && !disk_parse_size(size_word, &sectors)) {
         fail("'%s' isn't a size; say e.g. 512M, 2G or all", size_word);
+        return;
+    }
+    /* The kinds `disk format` knows are never a label here: 'create usb0
+     * 1G ext4' made a FAT32 volume called "ext4" (audit 16, L13). */
+    if (kind != NULL && (same_word(kind, "exfat") || same_word(kind, "ext4") ||
+                         same_word(kind, "ntfs"))) {
+        fail("create makes FAT32 or raw partitions; for %s, create it raw and then "
+             "'disk format PARTITION %s'", kind, kind);
+        return;
+    }
+    /* A label is the third word, or the fourth after fat32: never both,
+     * never one after raw - a word not used is refused, not dropped. */
+    bool kind_is_label = kind != NULL && !same_word(kind, "fat32") && !same_word(kind, "raw");
+    if (label != NULL && kind != NULL && (kind_is_label || same_word(kind, "raw"))) {
+        fail("'%s' isn't used: 'disk create DISK SIZE [fat32 [LABEL] | raw | LABEL]'", label);
         return;
     }
     struct disk_layout *l = layout_of(name);
@@ -1119,9 +1148,9 @@ static void do_set(enum disk_subcommand sub, const char *word, const char *value
     } else if (sub == DISK_SUB_NAME) {
         r.flags |= DISK_REQ_SET_NAME;
         ok = gpt && strlen(value) <= 36;
-        if (!ok)
-            say(gpt ? "disk: a partition name has at most 36 characters\n"
-                        : "disk: only GPT partitions have names\n");
+        if (!ok)                        /* a refusal: exit 1 (audit 16, L11) */
+            fail(gpt ? "a partition name has at most 36 characters"
+                     : "only GPT partitions have names");
         strlcpy(r.name, value, sizeof r.name);
     } else {
         r.flags |= DISK_REQ_SET_TYPE;
@@ -1183,10 +1212,8 @@ static void do_repair_table(const char *name)
     if (d->table != DISK_TABLE_GPT ||
         (d->state != DISK_STATE_PRIMARY_BAD && d->state != DISK_STATE_BACKUP_BAD)) {
         fail("%s needs no repair: only a GPT with one damaged copy is repaired "
-                "this way%s%s", d->name, d->note[0] ? " (it says: " : "", d->note[0] ?
-                d->note : "");
-        if (d->note[0])
-            say(")\n");
+                "this way%s%s%s", d->name, d->note[0] ? " (it says: " : "", d->note[0] ?
+                d->note : "", d->note[0] ? ")" : "");   /* one message (L11) */
         free(l);
         return;
     }
@@ -1318,9 +1345,9 @@ static void json_show(const char *name)
 
 static void json_jobs(void)
 {
-    struct disk_status status;
-    disk_status(&status);
-    uint64_t newest = status.job;
+    uint64_t newest;
+    if (current_job(&newest) < 0)
+        newest = 0;                     /* said; the scan still runs */
     struct disk_job job;
     for (uint64_t id = newest + 1; id < newest + 4096; id++)
         if (disk_job(id, &job) == 0)
@@ -1391,6 +1418,17 @@ static int selftest(void)
     const char *none[] = { "disk", "show", "nosuchdisk9" };
     COMMAND_CHECK(failures, command_run_capture(none, 3, out, sizeof out) == 1 &&
                             command_contains(out, "no disk 'nosuchdisk9'"), "an unknown disk");
+    /* Audit 16, L13: a kind `create` doesn't make is refused by name, and
+     * a word it wouldn't use too - before the disk is looked at (with
+     * --preview: no root needed, nothing done either way). */
+    const char *ext4[] = { "disk", "--preview", "create", "nosuchdisk9", "1G", "ext4" };
+    COMMAND_CHECK(failures, command_run_capture(ext4, 6, out, sizeof out) == 1 &&
+                            command_contains(out, "create makes FAT32 or raw"),
+                  "create: ext4 isn't a label");
+    const char *two[] = { "disk", "--preview", "create", "nosuchdisk9", "1G", "PHOTOS", "MORE" };
+    COMMAND_CHECK(failures, command_run_capture(two, 7, out, sizeof out) == 1 &&
+                            command_contains(out, "'MORE' isn't used"),
+                  "create: a word not used is refused");
     const char *gone[] = { "disk", "delete", "nosuchdisk9p1" };
     COMMAND_CHECK(failures, command_run_capture(gone, 3, out, sizeof out) == 1,
                   "delete: an unknown partition, refused before asking");

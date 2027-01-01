@@ -48,6 +48,7 @@
 #include "session/session.h"
 #include "session/homes.h"
 #include "session/secure.h"
+#include "proc/syscall_test_fault.h"
 
 static bool port_attached_info_copy_disarm(void)
 {
@@ -83,6 +84,7 @@ static const struct {
     { "memory_test_agent_map_hook",          memory_test_agent_map_hook_disarm },
     { "process_test_std_hook",               process_test_std_hook_disarm },
     { "process_init_test_hook",              process_init_test_hook_disarm },
+    { "process_orphans_test_hook",           process_orphans_test_hook_disarm },
     { "display_test_present_fault_hook",     display_test_present_fault_hook_disarm },
     { "session_secure_test_stop_hook",       session_secure_test_stop_hook_disarm },
     { "session_test_delete_hook",            session_test_delete_hook_disarm },
@@ -101,6 +103,7 @@ static const struct {
     { "shell_test_rescue",                   shell_test_rescue_disarm },
     { "dma_set_test_hook",                   dma_hook_disarm },
     { "vfs_beneath_set_test_hook",           vfs_beneath_test_hook_disarm },
+    { "syscall_test_fault_arm",              syscall_test_fault_disarm },
 };
 
 size_t ktest_knobs_disarm(char *names, size_t size)

@@ -11,7 +11,8 @@
  *                       in the three themes
  *     shell-media-open[-light|-contrast]  opened under the pointer: the
  *                       big cover, the title, artist and album, the line
- *                       with its times, previous / pause / next
+ *                       with its times, previous / pause / next and the
+ *                       program's volume slider at 60 % (K1371)
  *     shell-media-paused   compact and paused (the play mark)
  *     shell-media-long     a title longer than the island (cut with "…")
  *     shell-media-noart    no cover: the session's icon in its place
@@ -31,7 +32,10 @@
  *     to the session (shown or not), Stop as a pause for a player without
  *     a stop; the one that last started playing is shown; "Show what is
  *     playing" off hides it, Do Not Disturb doesn't; a double-click opens
- *     the sender's window; the program gone, its island goes.
+ *     the sender's window; the program gone, its island goes; the volume
+ *     slider (K1371) reads and sets the program's own volume as the sound
+ *     flyout's row, clamped, a move unmuting, greyed and inert without a
+ *     sound stream.
  *   THE LIMITS (review 3, K1377; limits()) the rate across a CLEAR, a
  *     CLEAR/SET loop and starts counted against the program's budget
  *     (neither the island nor the keys taken past it), the X kept with
@@ -180,6 +184,18 @@ static struct client other = { .used = true, .pid = 402, .program = "bin:player"
 static struct client radio = { .used = true, .pid = 404, .program = "path:/tmp/radio" };
 static struct client helper = { .used = true, .pid = 405, .program = "bin:helper" };
 
+/* The sound flyout's programs while the scene runs (volume_use_fixed):
+ * Music's stream at 60 %; the others have none (K1371). */
+static struct audio_info sound;
+static const struct audio_program sound_music = {
+    .pid = 401, .volume = 60, .flags = AUDIO_PROGRAM_PLAYING, .streams = 1, .name = "music",
+};
+
+static void sound_use(const struct audio_program *list, int count)
+{
+    volume_use_fixed(&sound, list, count);
+}
+
 #define ALL_CONTROLS (WM_MEDIA_CAN_PREVIOUS | WM_MEDIA_CAN_PLAY_PAUSE | WM_MEDIA_CAN_NEXT | \
                       WM_MEDIA_CAN_SEEK)
 
@@ -297,8 +313,8 @@ static int pictures(struct gfx_surface *screen)
                                            "shell-media-open-contrast" };
     static const uint64_t compact_hash[3] = { 0xdc7c9a07dc1622f4ull, 0x7f1bfc0491bea328ull,
                                               0x7634fd5d820c5b72ull };
-    static const uint64_t open_hash[3] = { 0x71aef5d3ceb87adeull, 0xe3275de7dca251b3ull,
-                                           0x2270a5e22a5eba20ull };
+    static const uint64_t open_hash[3] = { 0x2e82f4b674b7d32aull, 0x966a6f5ce6eebeb7ull,
+                                           0xa348ac31f162f178ull };
     for (int theme = 0; theme <= 2; theme++) {
         desktop.choices.dark = theme != 1;
         desktop.choices.high_contrast = theme == 2;
@@ -544,6 +560,59 @@ static int behaviour(void)
     uint32_t to = heard_seek(&music);
     MCHECK(to != UINT32_MAX && to > 214000 / 2 - 1500 && to < 214000 / 2 + 1500,
            "the seek: %u ms of 214000", to);
+
+    /* K1371: the volume slider is the program's own volume (the flyout's
+     * row for pid 401): read; a press at a quarter sets 25 %; a drag past
+     * the end 100 %, let go in the middle 50 %; no media event for it */
+    unsigned level = 0;
+    bool silent = false;
+    MCHECK(strstr(line_with("island slot=", "kind=media"), " volume=60 ") != NULL &&
+           strstr(line_with("island slot=", "kind=media"), ", Volume\"") != NULL,
+           "the volume and its action: %s", said);
+    heard_count = 0;
+    struct gfx_rect vt = media_scene_part(7);
+    int32_t vy = vt.y + vt.h / 2;
+    MCHECK(vt.w > 60 && vt.x > prev.x + prev.w && vt.x + vt.w <= media_scene_part(0).x + 440,
+           "the volume track: %d,%d %dx%d", vt.x, vt.y, vt.w, vt.h);
+    pointer(vt.x + vt.w / 4, vy, BUTTON_LEFT, BUTTON_LEFT);
+    MCHECK(volume_program_get(401, &level, &silent) && level == 25 && !silent,
+           "a press at a quarter: %u", level);
+    pointer(vt.x + vt.w + 80, vy + 30, BUTTON_LEFT, 0);
+    MCHECK(volume_program_get(401, &level, &silent) && level == 100,
+           "a drag past the end: %u", level);
+    pointer(vt.x + vt.w / 2, vy, BUTTON_LEFT, 0);
+    pointer(vt.x + vt.w / 2, vy, 0, BUTTON_LEFT);
+    MCHECK(volume_program_get(401, &level, &silent) && level == 50 &&
+           strstr(line_with("island slot=", "kind=media"), " volume=50 ") != NULL,
+           "let go in the middle: %u %s", level, said);
+    MCHECK(heard_count == 0, "the volume sent %d media events", heard_count);
+    pointer(vt.x + 4, vy, BUTTON_LEFT, BUTTON_LEFT);    /* to the start: 0 */
+    pointer(vt.x - 40, vy, 0, BUTTON_LEFT);
+    MCHECK(volume_program_get(401, &level, &silent) && level == 0, "to the start: %u", level);
+    /* muted: said, and a move unmutes at the place pressed */
+    struct audio_program muted_music = sound_music;
+    muted_music.volume = 40;
+    muted_music.flags |= AUDIO_PROGRAM_MUTED;
+    sound_use(&muted_music, 1);
+    open_it();
+    MCHECK(strstr(line_with("island slot=", "kind=media"), " volume=40 muted=yes") != NULL,
+           "muted: %s", said);
+    vt = media_scene_part(7);
+    click(vt.x + vt.w * 3 / 4, vt.y + vt.h / 2);
+    MCHECK(volume_program_get(401, &level, &silent) && level == 75 && !silent,
+           "a press on a muted slider: %u %d", level, silent);
+    /* no sound stream of the program: greyed, no action, a press does nothing */
+    sound_use(&sound_music, 0);       /* none */
+    open_it();
+    MCHECK(strstr(line_with("island slot=", "kind=media"), " volume=none") != NULL &&
+           strstr(line_with("island slot=", "kind=media"), "Volume\"") == NULL,
+           "no stream: %s", said);
+    heard_count = 0;
+    vt = media_scene_part(7);
+    click(vt.x + vt.w / 2, vt.y + vt.h / 2);
+    MCHECK(!volume_program_get(401, &level, &silent) && heard_count == 0,
+           "a press on a slider without a stream did something");
+    sound_use(&sound_music, 1);
 
     /* only the controls it offers: play/pause alone (a program with no
      * app: the presses on the other places are the body's, and a
@@ -1037,10 +1106,18 @@ int media_scene(struct gfx_surface *screen, const char *folder)
     media_scene_events(hear);
     notify_scene_reset();
     micpill_scene(NULL, 0, NULL, 0);
+    /* the sound flyout's programs: the scene's own, the ones before put
+     * back after it (K1371) */
+    static struct audio_program before[AUDIO_PROGRAMS_MAX];
+    int before_count = 0;
+    volume_fixed_get(&sound, before, &before_count);
+    struct audio_info before_info = sound;
+    sound_use(&sound_music, 1);
     failures += pictures(screen);
     failures += refusals();
     failures += behaviour();
     failures += limits(screen, switches);
+    volume_use_fixed(&before_info, before, before_count);
     media_scene_reset();
     media_scene_events(NULL);
     notify_scene_events(NULL, NULL);

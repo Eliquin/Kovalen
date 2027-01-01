@@ -372,18 +372,24 @@ static int64_t begin_locked(struct process *me, const struct login_root_ask *ask
 /* What the dialog `dialog` gets for a request with `hash` while one is
  * on (prompt_lock held). *done: the state was used up or ended. */
 static int64_t collect_locked(int64_t dialog, const uint8_t hash[SHA256_SIZE], bool *done,
-                              int64_t *asker, int64_t *desktop, char *fresh, size_t fresh_size)
+                              int64_t *asker, int64_t *desktop, char *fresh, size_t fresh_size,
+                              bool *changed, uint32_t *uid)
 {
     *done = false;
+    *changed = false;
     *asker = st.asker;
     *desktop = st.desktop;
+    *uid = st.uid;                      /* before any reset: the log's who */
     if (st.phase == ROOTPROMPT_NONE || st.dialog != dialog)
         return -ENOENT;                 /* not this dialog's: the caller decides */
     if (memcmp(st.hash, hash, SHA256_SIZE) != 0) {
         /* The bytes changed between two calls: what the person saw (or
-         * would see) is not what would run. Ended, never started. */
+         * would see) is not what would run. Ended, never started - and
+         * logged by the caller (changed_logged), as only a bug or
+         * tampering gets here (audit 16, R2-7). */
         reset_locked();
         *done = true;
+        *changed = true;
         return -EINVAL;
     }
     switch (st.phase) {
@@ -433,6 +439,15 @@ static int64_t still_wanted(int64_t dialog, uint32_t uid, int64_t asker, int64_t
     return err;
 }
 
+/* The request's bytes changed while it was asked (collect_locked): the
+ * security log says so, with the rule (prompt_lock NOT held). */
+static void changed_logged(uint32_t uid, int64_t dialog)
+{
+    security_event(SECURITY_EVENT_ROOT_DIALOG, uid, dialog, "root",
+                   "root's request was ended, nothing started: the request changed while it "
+                   "was asked (its SHA-256 is not the one shown on the secure screen)");
+}
+
 int64_t rootprompt_gate(struct process *me, const struct login_root_ask *ask,
                         const struct rootprompt_job *job)
 {
@@ -441,14 +456,16 @@ int64_t rootprompt_gate(struct process *me, const struct login_root_ask *ask,
         return -EINVAL;
     uint8_t hash[SHA256_SIZE];
     sha256(job->request, job->size, hash);
-    bool done;
+    bool done, changed;
     int64_t asker, desktop;
+    uint32_t uid;
     uint64_t f = spin_lock_irqsave(&prompt_lock);
     int64_t result = collect_locked(process_pid(me), hash, &done, &asker, &desktop,
-                                    job->new_password, job->new_password_size);
+                                    job->new_password, job->new_password_size, &changed, &uid);
     bool other = result == -ENOENT && st.phase != ROOTPROMPT_NONE;
-    uint32_t uid = st.uid;
     spin_unlock_irqrestore(&prompt_lock, f);
+    if (changed)
+        changed_logged(uid, process_pid(me));
     if (result == 0) {
         int64_t err = still_wanted(process_pid(me), uid, asker, desktop);
         if (err < 0 && job->new_password != NULL)
@@ -740,8 +757,8 @@ int64_t rootprompt_answer(int64_t pid, const char *user_password, uint64_t reque
 /* A new account's password as typed twice on the screen (K1401): the
  * kernel's rules, before root's password is looked at. 0, -EINVAL (not
  * ended inside its field, or not the same twice), -ERANGE (fewer than
- * LOGIN_NEW_PASSWORD_MIN characters, a control byte, or root's built-in
- * password: account_new_password_acceptable). */
+ * PASSWORD_MIN_CHARACTERS characters, a most common one, a control byte,
+ * or root's built-in password: account_new_password_acceptable). */
 int rootprompt_new_password_ok(const struct login_root_new_password *n)
 {
     if (memchr(n->password, '\0', sizeof n->password) == NULL ||
@@ -750,15 +767,12 @@ int rootprompt_new_password_ok(const struct login_root_new_password *n)
     if (strcmp(n->password, n->again) != 0)
         return -EINVAL;
     /* The accounts' own rule (no control byte - a newline would cut the
-     * line `settings --create-account` reads - and not root's built-in
-     * password), and the minimum in characters, not bytes (second review
-     * N6): refused here, before root's grant is spent on a job that would
-     * fail. */
-    size_t characters = 0;
-    for (const char *c = n->password; *c != '\0'; c++)
-        if (((unsigned char)*c & 0xC0) != 0x80)
-            characters++;
-    if (characters < LOGIN_NEW_PASSWORD_MIN || !account_new_password_acceptable(n->password))
+     * line `settings --create-account` reads - not root's built-in
+     * password, and the rule for new passwords: the minimum in
+     * characters, not bytes (second review N6), and not a most common
+     * one, K1435): refused here, before root's grant is spent on a job
+     * that would fail. */
+    if (!account_new_password_acceptable(n->password))
         return -ERANGE;
     return 0;
 }
@@ -890,13 +904,15 @@ int64_t rootprompt_test_collect(int64_t dialog, const struct rootprompt_job *job
 {
     uint8_t hash[SHA256_SIZE];
     sha256(job->request, job->size, hash);
-    bool done;
+    bool done, changed;
     int64_t asker, desktop;
+    uint32_t uid;
     uint64_t f = spin_lock_irqsave(&prompt_lock);
     int64_t r = collect_locked(dialog, hash, &done, &asker, &desktop, job->new_password,
-                               job->new_password_size);
-    uint32_t uid = st.uid;
+                               job->new_password_size, &changed, &uid);
     spin_unlock_irqrestore(&prompt_lock, f);
+    if (changed)
+        changed_logged(uid, dialog);
     return r == 0 ? still_wanted(dialog, uid, asker, desktop) : r;
 }
 

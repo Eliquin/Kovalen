@@ -37,6 +37,7 @@
 #define USER_COMMAND_H
 
 #include "kovalen.h"
+#include "lib/safe_name.h"   /* safe_format (review of K1430, L1) */
 
 #define COMMAND_JSON       (1u << 0)    /* takes --json                     */
 #define COMMAND_PREVIEW    (1u << 1)    /* takes --preview                  */
@@ -68,6 +69,8 @@ struct command {
     char   out[COMMAND_OUT_SIZE];
     size_t used;
     bool   out_failed;                  /* standard output went away         */
+    int    out_error;                   /* ...with this error (not -EPIPE):
+                                         * command_end fails (audit 16 M1)   */
     /* The JSON writer. */
     unsigned depth;
     bool     comma[COMMAND_JSON_DEPTH];
@@ -123,9 +126,19 @@ int  command_path(struct command *c, const char *typed, char *out);
 /* Copy the file `from` to `to` safely (file_save: a new file next to
  * `to`, synced, then put in its place in one step): a failure or a power
  * cut leaves `to` as it was, and `from` can't be emptied even when the
- * two names are one file. `copied` gets the bytes; `reading` is set when
- * the error came from reading `from`. 0 or the error. */
+ * two names are one file. A new `to` gets `from`'s permission bits (it
+ * is private until then); an existing one keeps its own (audit 16).
+ * `copied` gets the bytes; `reading` is set when the error came from
+ * reading `from`. 0 or the error. */
 int  command_copy_file(const char *from, const char *to, uint64_t *copied, bool *reading);
+/* The same, stopped before the last step: the copy is whole and synced
+ * beside `to` (in *staged, sealed: file_save_seal), not yet in its place.
+ * The caller ends it with file_save_put_in_place (and, if that fails, the
+ * copy is still at staged->temp) or file_save_abort. mv across volumes
+ * deletes the original in between, so a failed delete never costs the
+ * file that was at `to` (audit 16, H1). */
+int  command_copy_file_staged(const char *from, const char *to, struct file_save *staged,
+                              uint64_t *copied, bool *reading);
 
 /* Where `from` goes when the person typed `typed_to`: that path, or,
  * when it is a folder, the same name inside it ("cp a.txt docs" means
@@ -136,7 +149,21 @@ int  command_destination(struct command *c, const char *from, const char *typed_
 /* ------------------------------------------------------------ output -- */
 
 void command_write(struct command *c, const void *data, size_t size);
+/* A line for the screen (or the pipe). Control bytes are escaped
+ * (lib/safe_name.h); the format's own line breaks stay, but a carriage
+ * return, line break or tab inside a %s or %c argument is escaped too, so
+ * a name can't overwrite its line or forge another (review of K1430, L1).
+ * A line past 1024 bytes is cut. */
 void command_print(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
+/* The command's own multi-line text (its help, a report the kernel
+ * wrote): safe_text, its line breaks and tabs kept - never for a name. */
+void command_print_text(struct command *c, const char *text);
+/* What --preview would do ("Would remove the folder x"): the line, ended
+ * here, on the screen; with --json part of the JSON - {"would": TEXT} in
+ * the array being written, or the key "would" of the object. Every
+ * command's preview goes through it, so --preview --json is JSON (audit
+ * 16, M4). */
+void command_would(struct command *c, const char *format, ...) PRINTF_FORMAT(2, 3);
 void command_flush(struct command *c);
 /* A secret for the person at the screen (review r3, finding 2: the
  * recovery key): standard output flushed, then `text` with
@@ -253,5 +280,9 @@ void command_scratch_remove(const char *path);
 
 /* Is `needle` in `haystack`? (For self-tests reading output.) */
 bool command_contains(const char *haystack, const char *needle);
+/* Is `text` one whole JSON value and nothing else (RFC 8259's grammar,
+ * strictly: no raw control characters in strings, nesting to 64)? For
+ * self-tests checking --json output (audit 16, M4). */
+bool command_json_whole(const char *text);
 
 #endif

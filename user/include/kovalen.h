@@ -283,6 +283,11 @@ static inline int file_stat(const char *path, struct file_info *out)
 { return (int)syscall2(SYS_FILE_STAT, path, out); }
 static inline int dir_create(const char *path)
 { return (int)syscall1(SYS_DIR_CREATE, path); }
+/* A folder that is 0700 from the first moment (FILE_PRIVATE, K1459): no
+ * one else can list it before its owner widens it. A volume that keeps
+ * no modes (FAT, exFAT) makes it as dir_create does. */
+static inline int dir_create_private(const char *path)
+{ return (int)syscall2(SYS_DIR_CREATE, path, FILE_PRIVATE); }
 static inline int file_delete(const char *path)
 { return (int)syscall1(SYS_FILE_DELETE, path); }
 static inline int dir_delete(const char *path)
@@ -317,6 +322,8 @@ static inline int file_details_beneath(int base, const char *path, bool follow,
 { return KV_BENEATH(FILE_BENEATH_DETAILS, base, path, (uintptr_t)out, follow ? 1 : 0); }
 static inline int dir_create_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, 0, 0); }
+static inline int dir_create_beneath_private(int base, const char *path)
+{ return KV_BENEATH(FILE_BENEATH_MKDIR, base, path, FILE_PRIVATE, 0); }
 static inline int file_delete_beneath(int base, const char *path)
 { return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, 0); }
 static inline int dir_delete_beneath(int base, const char *path)
@@ -328,6 +335,11 @@ static inline int file_rename_beneath(int base, const char *from, const char *to
 static inline int file_delete_beneath_known(int base, const char *path,
                                             const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, 0, (uintptr_t)expect); }
+/* K1453: remove `path` only while it is still a link whose target is
+ * expect->size bytes long (-ESTALE for anything else, or gone). */
+static inline int file_delete_beneath_link(int base, const char *path,
+                                           const struct file_replace_expect *expect)
+{ return KV_BENEATH(FILE_BENEATH_UNLINK, base, path, FILE_UNLINK_LINK, (uintptr_t)expect); }
 static inline int file_rename_beneath_known(int base, const char *from, const char *to,
                                             const struct file_replace_expect *expect)
 { return KV_BENEATH(FILE_BENEATH_RENAME, base, from, (uintptr_t)to, (uintptr_t)expect); }
@@ -417,6 +429,15 @@ int  file_save_write(struct file_save *s, const void *data, size_t size);
 int  file_save_commit(struct file_save *s);
 /* Give up: the new file goes, the old one stays. */
 void file_save_abort(struct file_save *s);
+/* file_save_commit in two halves, for a caller that must do something
+ * between "the new file is whole on the disk" and "it has the name" (mv
+ * across volumes deletes the original there: audit 16, H1). seal: sync,
+ * rights, close - an error deletes the new file (`s` finished). Then
+ * put_in_place: the new file takes PATH's place (0, `s` finished), or an
+ * error with the whole new file still at s->temp - kept, for the caller
+ * to name or file_save_abort. */
+int  file_save_seal(struct file_save *s);
+int  file_save_put_in_place(struct file_save *s);
 /* The whole job for content in memory. */
 int  file_save_atomic(const char *path, const void *data, size_t size);
 /* Self-tests: make the next commit fail at a step (FILE_SAVE_FAIL_SYNC,
@@ -628,6 +649,9 @@ static inline int disk_service_mount(const struct disk_svc_mount *in, char *path
 { return (int)syscall3(SYS_VOLUME, DISK_SVC_MOUNT, in, path_out); }
 static inline long disk_service_rules(char *out, size_t max)
 { return syscall3(SYS_VOLUME, DISK_SVC_RULES, out, max); }
+/* Who a volume's disk is (K1436): fill io->device and io->plug first. */
+static inline int disk_service_identity(struct disk_svc_identity *io)
+{ return (int)syscall3(SYS_VOLUME, DISK_SVC_IDENTITY, io, 0); }
 
 /* Disks (abi/disk.h): the description (anyone), jobs (root). */
 static inline int disk_status(struct disk_status *out)
@@ -1493,6 +1517,12 @@ static inline int64_t rgroup_spawn(const struct process_spawn_env *request, int 
 { return syscall4(SYS_PROCESS, PROCESS_RGROUP_SPAWN, request, group, out); }
 static inline long rgroup_kill(int group)
 { return syscall2(SYS_PROCESS, PROCESS_RGROUP_KILL, group); }
+/* K1430: the process and handle limits (and END ON LIMIT, root's), and
+ * which limits refused a member (PROCESS_RGROUP_PASSED_* bits). */
+static inline int rgroup_set_more_limits(int group, const struct process_rgroup_more_limits *l)
+{ return (int)syscall3(SYS_PROCESS, PROCESS_RGROUP_MORE_LIMITS, group, l); }
+static inline long rgroup_passed(int group)
+{ return syscall2(SYS_PROCESS, PROCESS_RGROUP_PASSED, group); }
 /* K835 (abi/process.h, MEMORY BANDS): move program `pid` (0: the
  * caller) to MEMORY_BAND_APPS or MEMORY_BAND_BACKGROUND - which programs
  * are ended last when RAM runs out. 0, or -EPERM (another account's, or

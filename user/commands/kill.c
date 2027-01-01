@@ -36,7 +36,7 @@ static void stop(const char *word)
         return;
     }
     if (c.preview) {
-        command_print(&c, "Would %s process %ld (%s)\n", force ? "end at once" : "ask to stop",
+        command_would(&c, "Would %s process %ld (%s)", force ? "end at once" : "ask to stop",
                       (long)p.pid, p.name);
         return;
     }
@@ -90,6 +90,11 @@ static int selftest(void)
                             command_contains(out, "Would ask to stop") &&
                             wait_child_no_hang(pid, &code) == -EAGAIN,
                   "--preview stops nothing");
+    /* --preview --json is JSON, the preview inside it (audit 16, M4). */
+    const char *pj[] = { "kill", "--preview", "--json", pid_text };
+    COMMAND_CHECK(failures, command_run_capture(pj, 4, out, sizeof out) == 0 &&
+                            command_json_whole(out) && command_contains(out, "\"would\":") &&
+                            wait_child_no_hang(pid, &code) == -EAGAIN, "--preview --json");
     /* The sleeper is our child, kill's sibling: not kill's own child,
      * and kill runs here outside the foreground - the kernel's rule
      * refuses, and kill must say which rule. Unless the test runs in

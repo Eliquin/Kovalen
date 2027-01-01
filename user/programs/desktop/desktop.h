@@ -1139,6 +1139,9 @@ int  calendar_snoozed(void);
 void calendar_scene_remind(struct cal_event *e, int64_t day, int64_t now);
 void calendar_scene_snoozes(int64_t now);
 void calendar_scene_end(void);
+/* K1321: the snoozes kept in desktop.conf - written, read back, late and
+ * damaged lines dropped - checked in `set` (`desktop --selftest saving`). */
+void calendar_snoozes_selftest(struct settings *set);
 
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */
@@ -1370,7 +1373,8 @@ bool     media_key(const struct input_event *e);
 /* The shell scene's: a message as from client c named `subject` (agent
  * `agent_name`, NULL none); events to `hook` instead of a port; every
  * session forgotten; a part's rect as placed (0 the island, 1 X, 2
- * play/pause, 3 previous, 4 next, 5 the line, 6 the art). */
+ * play/pause, 3 previous, 4 next, 5 the line, 6 the art, 7 the volume
+ * track). */
 void     media_scene_message(struct client *c, const char *subject, const char *agent_name,
                              const void *data, size_t size, int handle);
 void     media_scene_events(void (*hook)(struct client *c, const struct wm_ev_media *e));
@@ -1433,6 +1437,15 @@ void net_use_fixed(void);
 uint64_t volume_tick(void);
 bool volume_icon_shown(void);
 void draw_speaker(struct gfx_surface *s, float cx, float cy, uint32_t color);
+/* A speaker with 0-3 waves for volume (0-100), or a cross when muted. */
+void draw_speaker_for(struct gfx_surface *s, float cx, float cy, uint32_t color, unsigned volume,
+                      bool is_muted);
+/* The media island's volume slider (K1371): a program's own volume as the
+ * sound flyout's Apps list has it (the kernel's AUDIO_PROGRAMS; false when
+ * the kernel lists no sound stream of pid), and setting it (the person's
+ * slider only; a move unmutes, as the flyout's). */
+bool volume_program_get(int64_t pid, unsigned *volume, bool *is_muted);
+bool volume_program_set(int64_t pid, unsigned volume);
 void volume_wheel(int steps);
 /* A media key (K541): the volume keys move or mute the master (true);
  * false for the track keys, which no app gets yet. */
@@ -1443,6 +1456,9 @@ void volume_flyout_toggle(struct gfx_rect anchor);
  * are used); info NULL goes back to the kernel's. */
 void volume_use_fixed(const struct audio_info *info, const struct audio_program *list,
                       int count);
+/* ... and what is shown now (list: AUDIO_PROGRAMS_MAX), to put back after
+ * a part of the scene that shows its own (the media island's, K1371). */
+void volume_fixed_get(struct audio_info *info, struct audio_program *list, int *count);
 /* The open flyout's parts, a line each with its name and state
  * ("button name=\"Mute Music\" state=sounding focused"); 0 when closed. */
 size_t volume_flyout_describe(char *out, size_t size);

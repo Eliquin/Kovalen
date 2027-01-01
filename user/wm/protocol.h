@@ -851,7 +851,10 @@ struct wm_set_size {
  * PASSWORD ON THE SECURE SCREEN"). The kernel then starts that one job as
  * root, and only a job on its list (LOGIN_ROOT_RUN). `action`:
  *   WM_ROOT_INSTALL_APP     the start path is the .kapp file (one the
- *                           person can read); name ""
+ *                           person can read: the dialog reads it as the
+ *                           person, and one it can't read is refused there
+ *                           with its reason, the answer -EIO; K1363);
+ *                           name ""
  *   WM_ROOT_UNINSTALL_APP   name: the app (option WM_ROOT_OPTION_DELETE:
  *                           its data too)
  *   WM_ROOT_CREATE_ACCOUNT  name: the new account (the dialog asks for its

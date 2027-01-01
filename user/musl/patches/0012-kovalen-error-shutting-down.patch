@@ -1,0 +1,31 @@
+Kovalen's patch to musl 1.2.5 (applied by user/musl/musl.mk after unpacking).
+
+ESHUTTINGDOWN, Kovalen's own error 142 (src/abi/errno.h; K1106, K1281):
+the computer is shutting down or restarting, so a spawn or a disk job is
+refused. Before this a musl program saw it as EBUSY (or, from
+posix_spawn, as an unnamed 142 that strerror called "No error
+information"). Now <errno.h> names it and strerror says it, so C, Rust
+(raw_os_error 142) and C# programs can tell it from an ordinary busy
+resource. musl's strerror table grows to index 142 (unsigned shorts).
+
+Tested by muslhello's "spawn-closed" mode (KTEST
+musl_a_spawn_while_shutting_down_says_eshuttingdown).
+
+diff -ruN a/arch/generic/bits/errno.h b/arch/generic/bits/errno.h
+--- a/arch/generic/bits/errno.h
++++ b/arch/generic/bits/errno.h
+@@ -132,3 +132,6 @@
+ #define ENOTRECOVERABLE 131
+ #define ERFKILL         132
+ #define EHWPOISON       133
++/* Kovalen's own (src/abi/errno.h, K1281): the computer is shutting down
++ * or restarting, so nothing new starts (a spawn, a disk job). */
++#define ESHUTTINGDOWN   142
+diff -ruN a/src/errno/__strerror.h b/src/errno/__strerror.h
+--- a/src/errno/__strerror.h
++++ b/src/errno/__strerror.h
+@@ -106,3 +106,4 @@
+ E(EKEYEXPIRED,  "Key has expired")
+ E(EKEYREVOKED,  "Key has been revoked")
+ E(EKEYREJECTED, "Key was rejected by service")
++E(ESHUTTINGDOWN, "The computer is shutting down")

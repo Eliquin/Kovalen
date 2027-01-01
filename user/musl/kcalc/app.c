@@ -626,8 +626,9 @@ static void stat_texts_make(const struct sci *s)
  * a, b, c, r and R² first (what a person came for), then the rest. */
 static const enum sci_stat stat_order_pairs[STAT_COUNT] = {
     STAT_A, STAT_B, STAT_C, STAT_R, STAT_R2, STAT_N, STAT_MEAN_X, STAT_SUM_X, STAT_SUM_X2,
-    STAT_SX, STAT_SIGMA_X, STAT_MIN_X, STAT_MAX_X, STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2,
-    STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y,
+    STAT_SX, STAT_SIGMA_X, STAT_MIN_X, STAT_MAX_X, STAT_Q1_X, STAT_MEDIAN_X, STAT_Q3_X,
+    STAT_MEAN_Y, STAT_SUM_Y, STAT_SUM_Y2, STAT_SUM_XY, STAT_SY, STAT_SIGMA_Y, STAT_MIN_Y,
+    STAT_MAX_Y,
 };
 
 static void stat_dialog(kui_ui *ui, const struct kc_app *a, int32_t w, int32_t h)
@@ -1128,7 +1129,6 @@ static int sci_key_for_key(int64_t key, int64_t mods)
     switch (key) {
     case KUI_KEY_ENTER:     return SK_EQUALS;
     case KUI_KEY_ESCAPE:    return SK_AC;
-    case KUI_KEY_DELETE:    return SK_AC;
     case KUI_KEY_BACKSPACE: return SK_BACK;
     case KUI_KEY_LEFT:      return SK_LEFT;
     case KUI_KEY_RIGHT:     return SK_RIGHT;
@@ -1176,6 +1176,19 @@ static void typed(kui_app *app, struct kc_app *a, const struct kui_msg *m)
     int key = -1;
     bool shift = false;
     if (m->what == KUI_WHAT_KEY) {
+        /* K1263: Delete deletes forward (or clears a result: CE);
+         * Ctrl+Up/Down walk the history into the expression - plain
+         * Up/Down stay kui's keyboard focus moves */
+        if (m->value == KUI_KEY_DELETE && m->last == 0) {
+            a->shift_typed = false;
+            sci_delete(&a->sci);
+            return;
+        }
+        if ((m->value == KUI_KEY_UP || m->value == KUI_KEY_DOWN) && m->last == KUI_MOD_CTRL) {
+            a->shift_typed = false;
+            sci_history_walk(&a->sci, m->value == KUI_KEY_UP);
+            return;
+        }
         key = sci_key_for_key(m->value, m->last);
         switch (key) {
         case TYPED_HOME: case TYPED_END:

@@ -661,6 +661,33 @@ In short:
   K1360-K1364, K1370-K1377, K1381, K1402, K1403, K1411, K1412,
   K1421-K1425. Next: audit 16's fixes (wip/audit16-a/b/c), 50 easy
   findings of audits 14-16, then audits 17-20.
+- **Helium-855** (1 January 2027, merged to `Development` from
+  wip/int-855): the fixes for audit 16 (the services and the shell;
+  folder 16 ticked in docs/audit/MASTER_AUDIT.md) and 50 of the easiest
+  open findings from audits 14-16, done by agents in batches D-N, with the
+  owner's decisions taken for them (the password rule of 8 characters and
+  a deny list, agents see only their own transfer jobs, no version and no
+  media controls on the lock screen, USB names in port order, too-small
+  signal stacks refused, undo remakes folders on the same volume only,
+  disk rules bound to a disk's full identity, service limits through
+  resource groups, all of Latin Extended-A in the fonts with Polish and
+  Romanian layouts). Fresh reviews of the batch and of agents M and N,
+  their points fixed with tests (K1530, K1541: release objects read their
+  header dependencies, K1542); K1560, the random system-call test's crash
+  (a parent ending while a terminal's shell collected itself: orphans are
+  let go at the hand-off); app interface v1.8 (83 entries, ABI minor 8).
+  Tests: the first full `make test` crashed in the system-call fuzz test
+  (K1560); after the fix plain kernel 2167/2169 (two stale tests: the
+  media island's Next moved by K1371, a firewall drop count; fixed, 8/8 on
+  1 and 4 CPUs), then every later part: IOMMU 855/855, host checks, Secure
+  Boot, boot policy 19/19, boot stages 14/14, recovery, boot menu, GPT
+  stick, secure screen (its check still wanted the version on the lock
+  screen: fixed, passed), hw faults, service kill, scrollback, battery,
+  the fuzzers, Rust and C# checks, early fault, no-AML 379/379, C# 21/21,
+  harness (owner's rule: rerun what failed or didn't run). Not on the
+  Legion yet. Kovalen-apps needs a rebuild (ABI minor 8). Open: K1421,
+  K1423, K1529, K1531, K1532, K1555 and the rest in PLAN.md. Next:
+  audits 17-20, then K1161, K1160, K1162.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

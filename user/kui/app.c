@@ -822,6 +822,17 @@ void kui__app_cancel_tasks(kui_app *app)
             __atomic_store_n(&app->tasks[i].cancel, true, __ATOMIC_RELEASE);
 }
 
+int kui__app_task_stuck(const kui_app *app, uint32_t *msg)
+{
+    for (int i = 0; i < KUI_MAX_TASKS; i++)
+        if (app->tasks[i].id != 0 && !__atomic_load_n(&app->tasks[i].done, __ATOMIC_ACQUIRE)) {
+            if (msg != NULL)
+                *msg = app->tasks[i].msg;
+            return app->tasks[i].id;
+        }
+    return 0;
+}
+
 void kui__app_end_tasks(kui_app *app)
 {
     kui__app_cancel_tasks(app);

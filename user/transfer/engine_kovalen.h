@@ -34,6 +34,12 @@
 struct te_seal_mark {
     bool known;                         /* the file is ours, `line` its last seal */
     char line[TS_SEAL_LINE_SIZE];
+    /* K1457: a write that reported an error may still have reached the
+     * disk whole (a USB or ext4 error after the bytes): its seal line is
+     * kept here, and a file that ends with it is ours too - taken as the
+     * mark at the next append, instead of refused (-EPROTO) for good. */
+    bool pending;
+    char pending_line[TS_SEAL_LINE_SIZE];
 };
 
 /* Where the program key comes from now (transferk: PROCESS_PROGRAM_KEY).

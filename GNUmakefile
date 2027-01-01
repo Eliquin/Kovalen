@@ -413,14 +413,15 @@ build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHE
 #     purpose) and without `battery simulate` (the test SSDT's battery);
 #     the root prompt, the root dialog's checks and the secure screen
 #     without their test doors (K1400 review F9: forged requests, grants,
-#     a program posing as the secure screen), and the PS/2 driver
-#     without its key injection and test doors (review 2 N7).
+#     a program posing as the secure screen), the PS/2 driver
+#     without its key injection and test doors (review 2 N7), and the
+#     system calls without the user-space fault switch (K1448).
 # Only `make release` builds it.
 RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
 RELEASE_VARIANT_SOURCES := src/shell/shell.c src/shell/battery_cmds.c \
                            src/boot/release_without_tests.c \
                            src/session/rootprompt.c src/session/rootrun.c \
-                           src/session/secure.c src/drivers/ps2.c
+                           src/session/secure.c src/drivers/ps2.c src/proc/syscall.c
 RELEASE_TEST_OBJECTS := $(filter build/obj/test/% %_test.o %_bench.o,$(OBJECTS))
 RELEASE_VARIANT_OBJECTS := build/obj/boot/boot_policy_built.o \
                            $(patsubst src/%.c,build/obj/%.o,$(RELEASE_VARIANT_SOURCES))
@@ -1541,6 +1542,22 @@ build/host/islands_test: tests/host/islands_test.c user/lib/islands.c user/inclu
 islands-host-test: build/host/islands_test
 	@printf '==> host check: '; build/host/islands_test
 host-tests: islands-host-test
+# fetch's download island (K1322; user/musl/programs/fetch_island.c): who
+# may show one (never an agent, never -q), when, its words and ring, and
+# every island - random names and sizes included - built by the library's
+# wm_island_build (user/wm/island_build.c) and passing the desktop's check.
+build/host/fetch_island_test: tests/host/fetch_island_test.c user/musl/programs/fetch_island.c                               user/musl/programs/fetch_island.h user/wm/island_build.c                               user/wm/island.c user/wm/protocol.h user/wm/wm.h GNUmakefile
+	@mkdir -p $(dir $@)
+	@echo "  CC   $@ (host)"
+	@gcc -std=gnu11 -O1 -g -DISLAND_BUILD_HOST -Iuser/include -Iuser -Isrc \
+	    -Iuser/musl/programs -Wall -Wextra -Werror \
+	    -fsanitize=address,undefined -fno-sanitize-recover=all \
+	    tests/host/fetch_island_test.c user/musl/programs/fetch_island.c \
+	    user/wm/island_build.c user/wm/island.c -o $@
+.PHONY: fetch-island-host-test
+fetch-island-host-test: build/host/fetch_island_test
+	@printf '==> host check: '; build/host/fetch_island_test
+host-tests: fetch-island-host-test
 # The Applications launcher's settings and snug size (user/lib/
 # launcher_prefs.c, K1030-K1033): defaults, hostile values, the safe
 # minimum of Lock and Power, sizes for few and many apps, random rooms.
@@ -1632,6 +1649,8 @@ host-tests: image-limits-host-test
 LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/programs/login/backdrop.c user/programs/login/welcome.c \
                       user/programs/login/rootprompt.c user/programs/login/face.c \
+                      user/programs/login/securedraw.c user/programs/login/randomness.c \
+                      user/programs/login/keys.c src/input/keymap.c \
                       user/lib/caldate.c src/lib/time.c src/lib/format.c \
                       user/look/glyphs.c user/kui/theme.c \
                       user/gfx/surface.c user/gfx/draw.c user/gfx/shapes.c user/gfx/blit.c \
@@ -1639,6 +1658,7 @@ LOGIN_HOST_SOURCES := tests/host/login_test.c tests/host/kui_host_fonts.c \
                       user/gfx/png.c user/gfx/inflate.c user/gfx/jpeg.c user/gfx/gif.c \
                       user/gfx/exif.c
 build/host/login_test: $(LOGIN_HOST_SOURCES) user/programs/login/login.h user/look/glyphs.h \
+                       src/input/keymap.h src/abi/input.h \
                        user/include/keyboard_layouts.h user/include/calendar.h \
                        user/include/system_prefs.h user/include/desktop_prefs.h GNUmakefile
 	@mkdir -p $(dir $@)
@@ -2191,6 +2211,9 @@ distclean: clean
 	rm -rf $(LIMINE_DIR) $(SHIM_DIR)
 
 # Header dependencies written by gcc -MMD (ignored if they don't exist yet).
+# The release kernel's own copies (build/obj-release) too: without them a
+# header change left a stale release object linked into the signed kernel.
+-include $(patsubst build/obj/%.o,build/obj-release/%.d,$(RELEASE_VARIANT_OBJECTS))
 -include $(OBJECTS:.o=.d) $(USER_LIB_OBJECTS:.o=.d) \
          $(patsubst %,build/user/programs/%.d,$(SINGLE_PROGRAMS)) \
          $(FOLDER_PROGRAM_OBJECTS:.o=.d) \

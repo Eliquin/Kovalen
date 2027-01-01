@@ -68,11 +68,28 @@ static bool ended_within(int handle, uint64_t ms)
     return n > 0 && (w.ready & HANDLE_READABLE);
 }
 
-/* Wait for it to end, collecting other ended children meanwhile. */
+/* Wait for it to end, then collect every ended child. No time-out: the
+ * desktop and the login screen are our only children and we wait on
+ * their handles, so nothing needs a look in between (audit 16 L3: this
+ * was a wake-up a second for as long as the desktop ran). An error
+ * other than a signal is never spun on. */
 static void wait_ended(int handle)
 {
-    while (!ended_within(handle, 1000))
+    for (;;) {
+        struct handle_wait w = { .handle = handle, .wanted = HANDLE_READABLE };
+        long n = handle_wait(&w, 1, TIMEOUT_FOREVER);
+        if (n > 0 && (w.ready & HANDLE_READABLE))
+            break;
+        if (n < 0 && n != -EINTR) {
+            printf("waiting for process handle %d failed (%s)\n", handle,
+                   error_name((int)-n));
+            sleep_ms(1000);
+        } else if (n > 0 && (w.ready & HANDLE_INVALID)) {
+            sleep_ms(1000);             /* (can't happen: our own handle) */
+        }
         reap();
+    }
+    reap();
 }
 
 /*

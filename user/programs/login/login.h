@@ -257,6 +257,9 @@ size_t login_welcome_meaning(const struct login_welcome *v, char *out, size_t si
  * text 100 %, layout "us", wired and online (10.0.2.15, 1000 Mb/s), Log
  * in with the keys, no ring, nothing open, at login_face_golden_time. */
 void login_welcome_golden_view(struct login_welcome *v, int32_t width, int32_t height);
+/* The sign-in's line when the accounts are in memory, with the kernel's
+ * reason (LOGIN_FLAG_DISK_*, K1412); NULL when they are kept on a disk. */
+const char *login_memory_line(uint32_t flags);
 /* The face the first stage shows for `v` (its look and layout): main.c's
  * minute tick redraws only face.clock_area. */
 void login_welcome_face(const struct login_welcome *v, struct login_face_look *l,
@@ -363,14 +366,16 @@ int    login_root_next_focus(const struct login_root_view *v, int focus, bool ba
 struct login_root_arm {
     uint64_t armed_at;                  /* uptime; 0: not drawn yet          */
     uint8_t  down[LOGIN_ROOT_ARM_KEYS / 8]; /* presses that counted, still held */
+    bool     button;                    /* the left button's press counted   */
 };
 /* The prompt was drawn at `now` (the first time only). */
 void   login_root_arm_start(struct login_root_arm *a, uint64_t now);
 /* Does this key event count? `action`: 0 release, 1 press, 2 repeat (the
  * input ABI's KEY_ACTION_*). A release always ends a held key. */
 bool   login_root_arm_key(struct login_root_arm *a, uint64_t now, uint16_t key, uint16_t action);
-/* Does a click count (armed)? */
-bool   login_root_arm_click(const struct login_root_arm *a, uint64_t now);
+/* The left button went `down` or `up`: does this release make a click?
+ * Only once armed, and only if its press came once armed too. */
+bool   login_root_arm_button(struct login_root_arm *a, uint64_t now, bool down, bool up);
 void   login_root_layout(const struct login_root_view *v, struct login_root_layout *l);
 void   login_draw_root(struct gfx_surface *s, const struct login_backdrop *b,
                        const struct login_root_view *v);
@@ -424,8 +429,94 @@ int32_t login_draw_randomness(struct gfx_surface *s, int32_t centre_x, int32_t y
                               const struct gfx_font *font, const struct login_randomness *r,
                               const struct login_palette *p);
 
+/* THE SECURE SCREEN'S PICTURES (securedraw.c): what secure.c draws, from
+ * a plain view of its state, so the selftest and the host check draw the
+ * same. The sign-in and the menu follow the locked person's high
+ * contrast (K1424); no stage shows the version (K1443). */
+#define LOGIN_SECURE_FIELD_W    300
+#define LOGIN_SECURE_FIELD_H    36
+#define LOGIN_SECURE_MENU_W     260
+#define LOGIN_SECURE_MENU_H     40
+#define LOGIN_SECURE_MENU_GAP   10
+#define LOGIN_SECURE_ITEMS      3       /* Lock, Sign out, Cancel             */
+enum login_secure_draw_stage {
+    LOGIN_SECURE_DRAW_CURTAIN, LOGIN_SECURE_DRAW_SIGN_IN, LOGIN_SECURE_DRAW_MENU,
+    LOGIN_SECURE_DRAW_LEAVING,
+};
+struct login_secure_view {
+    int32_t  width, height;
+    int      stage;                     /* LOGIN_SECURE_DRAW_*                */
+    bool     high_contrast;             /* the locked person's (K580)         */
+    char     name[32];                  /* who is logged in                   */
+    size_t   typed;                     /* SIGN_IN: bytes in the field (dots) */
+    bool     checking, caps_lock;
+    uint32_t wait_s;                    /* SIGN_IN: seconds until the next try */
+    int32_t  shake;                     /* SIGN_IN: the field's offset now    */
+    char     message[64];
+    char     status[64];                /* LEAVING: "Signing out..."          */
+    int      selected, hover;           /* MENU: the keys' and the pointer's  */
+    struct login_randomness randomness; /* SIGN_IN: the line under it         */
+};
+struct login_backdrop;
+struct login_curtain;
+struct login_face;
+/* The whole frame; `curtain` and `face` are the curtain's (CURTAIN only). */
+void login_draw_secure(struct gfx_surface *s, const struct login_backdrop *b,
+                       const struct login_secure_view *v, const struct login_curtain *curtain,
+                       const struct login_face *face);
+struct gfx_rect login_secure_field_rect(const struct login_secure_view *v);
+struct gfx_rect login_secure_go_rect(const struct login_secure_view *v);
+struct gfx_rect login_secure_item_rect(const struct login_secure_view *v, int i);
+int  login_secure_item_at(const struct login_secure_view *v, int32_t x, int32_t y);
+/* The sign-in's changing part (the field, the line under it, the
+ * randomness line): what a key, the wait or the shake redraws (K1441). */
+struct gfx_rect login_secure_sign_in_damage(const struct login_secure_view *v);
+/* The menu's: its items and the line under them. */
+struct gfx_rect login_secure_menu_damage(const struct login_secure_view *v);
+void login_secure_golden_view(struct login_secure_view *v, int32_t width, int32_t height,
+                              int stage);
+/* The golden pictures (800 x 600, on the gradient; tests/host/login_test.c
+ * and `login --selftest`): the sign-in with three dots, the menu with Lock
+ * chosen and Sign out under the pointer, each normal and high contrast. */
+/* The normal two are the pictures secure.c drew before K1424, pixel for
+ * pixel (checked against its old drawing code, 1 January 2027). */
+/* The password rule (src/lib/password_rule.h, K1435), short enough for
+ * the login screen's hint line and the secure screen's 64-byte message;
+ * K1481: the screens judge a new password with password_rule_met. */
+#include "lib/password_rule.h"
+#define LOGIN_PASSWORD_RULE_SHORT "At least 8 characters, and not a common password"
+_Static_assert(PASSWORD_MIN_CHARACTERS == 8, "LOGIN_PASSWORD_RULE_SHORT says 8");
+/* May `password` be chosen as a new one here? The rule, and not root's
+ * built-in "toor" (the kernel and accountk refuse both again). */
+static inline bool login_new_password_ok(const char *password)
+{
+    const char *toor = "toor";              /* (no string.h here: every includer) */
+    const char *p = password;
+    while (*p != '\0' && *p == *toor) {
+        p++;
+        toor++;
+    }
+    return password_rule_met(password) && !(*p == '\0' && *toor == '\0');
+}
+
+#define LOGIN_GOLDEN_SECURE_SIGN_IN     0x4b21c6c23602e117ull
+#define LOGIN_GOLDEN_SECURE_SIGN_IN_HC  0x262338e8ba472d9full
+#define LOGIN_GOLDEN_SECURE_MENU        0x9a6eb69d2d55522dull
+#define LOGIN_GOLDEN_SECURE_MENU_HC     0xc233ad747ddd31c1ull
+
 /* The login screen's two stages (main.c). */
 enum login_stage { LOGIN_STAGE_FIRST, LOGIN_STAGE_SIGN_IN };
+
+/* WHAT A KEY TYPES (keys.c): the characters one key press puts into a
+ * field of the login, lock or secure screen, by kui's rules (right Alt is
+ * AltGr, never a shortcut; Ctrl or left Alt types nothing; an accent that
+ * didn't combine comes first). Writes 0, 1 or 2 code points to `out`
+ * (none for a release) and returns how many. Every field of the three
+ * screens types through it, so a password typed here is the one typed in
+ * Settings (audit 16, R2-1). */
+#define LOGIN_KEY_TEXT_MAX 2
+struct input_event;
+size_t login_key_text(const struct input_event *e, uint32_t out[LOGIN_KEY_TEXT_MAX]);
 
 /* login --selftest drives the real screen (main.c) without a window:
  * drawing into `s`, which must stay valid until login_screen_end. The

@@ -39,4 +39,11 @@ size_t kvformat(format_emit_fn emit, void *context, const char *format, va_list 
 typedef void (*format_run_fn)(const char *text, size_t length, void *context);
 size_t kvformat_runs(format_run_fn run, void *context, const char *format, va_list args);
 
+/* The same, with the text of each %s and %c handed to `argument` instead
+ * of `run` (padding and everything else still to `run`): for an output
+ * that treats what the caller passed differently from the format's own
+ * text (lib/safe_name.h, safe_vformat: names in a message). */
+size_t kvformat_args(format_run_fn run, format_run_fn argument, void *context,
+                     const char *format, va_list args);
+
 #endif

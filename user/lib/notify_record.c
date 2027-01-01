@@ -18,6 +18,14 @@ bool notify_app_allowed(struct settings *switches, const char *subject)
     return settings_get_bool(switches, NOTIFY_SECTION_APPS, key, true);
 }
 
+bool notify_app_breaks_through(struct settings *switches, const char *subject)
+{
+    char key[NOTIFY_KEY_SIZE];
+    if (notify_key(subject, key) < 0)
+        return false;           /* no switch can name it: the quiet wins */
+    return settings_get_bool(switches, NOTIFY_SECTION_URGENT, key, false);
+}
+
 /* The keys of [subject], at most `max` (the file is hostile: no more are
  * looked at, however many it has). */
 struct keys {

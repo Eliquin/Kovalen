@@ -16,8 +16,19 @@
  * (K1): the account and agent the kernel recorded when it was sent. Only
  * the account transferk runs as is served; anyone else gets -EPERM. An
  * agent (sender_agent != 0) may read (TX_LIST, TX_ITEMS, TX_PATHS,
- * TX_FILES) but not start, decide, pause, cancel, forget or act on a file: that comes with grants and
- * the person's yes in TR6 (-EPERM "agents come later" until then).
+ * TX_FILES, TX_SUMS, TX_LEFT, TX_WATCH), ask for a job inside its folder
+ * grants (TX_JOB_NEW: it waits for the person's yes, TX_ALLOW / TX_DENY,
+ * which are the person's alone), and pause, resume or cancel its own
+ * jobs (TR6, docs/TRANSFERS.md section 16; a job the person paused only
+ * the person resumes). Deciding, undoing, forgetting and acting on a file
+ * are the person's: -EPERM, TX_RULE_AGENT. What an agent may read is
+ * narrow (K1452, the owner's rule): the jobs it asked for itself (not
+ * one read back after a restart) and those whose every source and
+ * destination is inside its folder read grants, looked up as the kernel
+ * judges a grant. Other jobs are left out of its TX_LIST and TX_WATCH
+ * (and the watch's counts); asked about by number (TX_ITEMS, TX_PATHS,
+ * TX_FILES, TX_SUMS, TX_LEFT, a control) they are refused: -EPERM,
+ * TX_RULE_GRANTS.
  *
  * THE SHAPE. Every message is at most PORT_MESSAGE_MAX (256) bytes and
  * starts with struct tx_header. A program first sends TX_HELLO with a
@@ -30,7 +41,10 @@
  * sender could change it while it is read.
  *
  * LIMITS. TX_CLIENTS_MAX connections at once, TX_CONNS_PER_PROGRAM of one
- * program (TX_CONNS_PER_AGENT of an agent's); TX_JOBS_MAX jobs kept (running,
+ * program (TX_CONNS_PER_AGENT of an agent's, TX_CONNS_AGENT_ALL of all of
+ * one agent's programs, TX_CONNS_AGENTS of all agents': a program of the
+ * person's that finds the table full takes the oldest agent's place);
+ * TX_JOBS_MAX jobs kept (running,
  * waiting, paused and the last finished ones); a job's paths at most
  * TJ_SOURCES_MAX sources. A program whose port is full loses events
  * (never answers: transferk waits for no program); it can ask again.
@@ -46,6 +60,13 @@
 #define TX_CLIENTS_MAX      32
 #define TX_CONNS_PER_PROGRAM 8          /* connections of one program        */
 #define TX_CONNS_PER_AGENT  2           /* ... of one agent's program        */
+#define TX_CONNS_AGENT_ALL  4           /* ... of all of one agent's programs
+                                         * together (audit 16, r3 M6)        */
+#define TX_CONNS_AGENTS     8           /* ... of every agent together: the
+                                         * rest of the table is the person's
+                                         * programs', and a program of the
+                                         * person's that finds it full takes
+                                         * the oldest agent's place          */
 #define TX_JOBS_MAX         64
 #define TX_ITEMS_PER_CALL   1024        /* TX_ITEMS: records per answer     */
 #define TX_TEXT_MAX         96          /* a short sentence (why paused)    */
@@ -77,7 +98,8 @@ enum tx_request {
     TX_WATCH,           /* struct tx_watch: TX_EV_PROGRESS for every job's
                            change, at most TX_PROGRESS_HZ a second a job
                            (or its state changes only); on: every job's
-                           progress once first                          */
+                           progress once first (an agent: only the jobs
+                           in its sight, K1452)                         */
     TX_GOODBYE,         /* struct tx_header: the program is done; its
                            place goes at once. No answer.               */
     TX_FILES,           /* struct tx_files (job, from, filter): the job's
@@ -264,7 +286,9 @@ enum tx_rule {
                                        undo jobs (TR5)                   */
     TX_RULE_GRANTS,                 /* an agent's job outside its folder
                                        grants, or a path through a link
-                                       (TR6; docs/AGENTS.md section 2) */
+                                       (TR6; docs/AGENTS.md section 2);
+                                       a job outside an agent's sight
+                                       (K1452)                          */
     TX_RULE_LAST = TX_RULE_GRANTS,
 };
 

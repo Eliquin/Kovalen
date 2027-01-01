@@ -5,9 +5,11 @@
  *   mv FROM... FOLDER
  *
  * On one volume it is a rename, done in one step. To another volume a
- * file is copied safely and then the original deleted (if that fails the
- * copy goes again: never two copies, never none); a folder is moved the
- * way Files moves one (fileops move_tree: copied whole, then deleted).
+ * file is copied safely beside TO, the original deleted, and only then
+ * does the copy take TO's place (if the delete fails the copy goes again
+ * and a file already at TO is untouched: never two copies, never none;
+ * audit 16 H1); a folder is moved the way Files moves one (fileops
+ * move_tree: copied whole, then deleted).
  */
 #include "command.h"
 #include "fileops/fileops.h"
@@ -43,34 +45,68 @@ static void say_moved(const char *from, const char *to)
         command_print(&c, "%s %s to %s\n", c.preview ? "Would move" : "Moved", from, to);
 }
 
-/* Another volume: a file or a link. 0, or the error (said). */
-static int move_across(const char *from, const char *to, const struct file_info *info)
+/* Another volume, a link: made anew at `to` (which must not be there:
+ * file_symlink never replaces), then the original deleted - or, if that
+ * fails, the new link deleted again. 0, or the error (said). */
+static int link_across(const char *from, const char *to)
 {
-    int err;
-    if (info->type == FILE_TYPE_LINK) {
-        char target[FILE_PATH_MAX];
-        long n = file_readlink(from, target, sizeof target);
-        err = n < 0 ? (int)n : file_symlink(target, to);
-        if (err < 0) {
-            command_fail(&c, "make the link", to, err);
-            return err;
-        }
-    } else {
-        uint64_t copied;
-        bool reading;
-        err = command_copy_file(from, to, &copied, &reading);
-        if (err < 0) {
-            command_fail(&c, reading ? "read" : "write", reading ? from : to, err);
-            return err;
-        }
+    char target[FILE_PATH_MAX];
+    long n = file_readlink(from, target, sizeof target);
+    int err = n < 0 ? (int)n : file_symlink(target, to);
+    if (err < 0) {
+        command_fail(&c, "make the link", to, err);
+        return err;
     }
     err = file_delete(from);
     if (err < 0) {
-        file_delete(to);                    /* don't leave two copies */
+        file_delete(to);                /* ours: made just now */
         command_fail(&c, "delete", from, err);
-        command_error(&c, 0, "so its copy %s was deleted again: nothing moved", to);
+        command_error(&c, 0, "so the new link %s was deleted again: nothing moved", to);
     }
     return err;
+}
+
+/* Another volume, a file. The order keeps every byte somewhere whatever
+ * fails (audit 16, H1: the copy used to replace `to` first, and a failed
+ * delete of the original - a read-only stick, a folder without write
+ * permission - then deleted `to` too: the file that was there before was
+ * gone, and mv said nothing moved):
+ *   1. the copy, whole and synced, beside `to` under a temporary name;
+ *   2. the original deleted - failing, the copy goes and `to` is as it
+ *      was: nothing moved, truly;
+ *   3. the copy takes `to`'s place in one step - failing, it stays under
+ *      its temporary name, and the message says where.
+ * 0, or the error (said). */
+static int file_across(const char *from, const char *to)
+{
+    struct file_save staged;
+    uint64_t copied;
+    bool reading;
+    int err = command_copy_file_staged(from, to, &staged, &copied, &reading);
+    if (err < 0) {
+        command_fail(&c, reading ? "read" : "write", reading ? from : to, err);
+        return err;
+    }
+    err = file_delete(from);
+    if (err < 0) {
+        file_save_abort(&staged);       /* the copy only: `to` untouched */
+        command_fail(&c, "delete", from, err);
+        command_error(&c, 0, "so nothing moved: %s is as it was", to);
+        return err;
+    }
+    err = file_save_put_in_place(&staged);
+    if (err < 0) {
+        command_fail(&c, "name the moved file", to, err);
+        command_error(&c, 0, "%s is now at %s (the original is deleted): rename it", from,
+                      staged.temp);
+    }
+    return err;
+}
+
+/* Another volume: a file or a link. 0, or the error (said). */
+static int move_across(const char *from, const char *to, const struct file_info *info)
+{
+    return info->type == FILE_TYPE_LINK ? link_across(from, to) : file_across(from, to);
 }
 
 static void move_one(const char *typed_from, const char *typed_to)
@@ -133,6 +169,21 @@ static void move_one(const char *typed_from, const char *typed_to)
         command_fail(&c, "move", from, err);
 }
 
+/* The entries in `dir` ("." and ".." are never listed), or an error. */
+static int entries_in(const char *dir)
+{
+    int h = file_open(dir, FILE_READ | FILE_DIRECTORY);
+    if (h < 0)
+        return h;
+    struct file_entry e;
+    int n = 0, r;
+    while ((r = dir_read(h, &e)) == 1)
+        if (strcmp(e.name, ".") != 0 && strcmp(e.name, "..") != 0)
+            n++;
+    handle_close(h);
+    return r < 0 ? r : n;
+}
+
 static int selftest(void)
 {
     int failures = 0;
@@ -164,6 +215,25 @@ static int selftest(void)
                             command_contains(out, "into itself"), "not into itself");
     COMMAND_CHECK(failures, command_run_capture(ab, 3, out, sizeof out) == 1 &&
                             command_contains(out, "there is no "), "a missing one is named");
+    /* Audit 16, H1: across volumes from a place the original can't be
+     * deleted from (the read-only boot image), onto a file that is there:
+     * refused, and that file keeps its content - it was deleted once. */
+    static const char ro_source[] = "/res/login-k.png";
+    char old[8] = { 0 };
+    int h = -1;
+    COMMAND_CHECK(failures, file_stat(ro_source, &info) == 0 &&
+                            file_save_atomic(b, "old", 3) == 0, "make b");
+    const char *ro[] = { "mv", ro_source, b };
+    COMMAND_CHECK(failures, command_run_capture(ro, 3, out, sizeof out) == 1 &&
+                            command_contains(out, "nothing moved") &&
+                            file_stat(ro_source, &info) == 0 &&
+                            (h = file_open(b, FILE_READ)) >= 0 &&
+                            file_read(h, old, sizeof old) == 3 && memcmp(old, "old", 3) == 0,
+                  "a failed delete keeps the file that was at TO");
+    if (h >= 0)
+        handle_close(h);
+    /* ...and no copy is left beside it. */
+    COMMAND_CHECK(failures, entries_in(dir) == 2, "no copy left behind");
     command_scratch_remove(dir);
     printf("mv selftest: %s\n", failures == 0 ? "passed" : "FAILED");
     return failures == 0 ? 0 : 1;

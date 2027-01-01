@@ -11,6 +11,19 @@
 #include <stdint.h>
 #include "proc/process.h"
 #include "proc/programs.h"
+#include "proc/syscall_test_fault.h"
+#include "proc/cred.h"
+#include "fs/vfs.h"
+#include "mm/kheap.h"
+#include "drivers/timer.h"
+#include "lib/string.h"
+#include "lib/errno.h"
+#include "lib/kprintf.h"
+#include "abi/syscall.h"
+#include "abi/disk.h"
+#include "abi/security.h"            /* SECURITY_APP_LIST (K1446) */
+#include "block/block.h"
+#include "fs/diskman.h"
 #include "test/ktest.h"
 
 static int run(const char *program, const char *const *argv, size_t argc)
@@ -102,6 +115,177 @@ SELFTEST(selftest)
 SELFTEST(umount)
 SELFTEST(users)
 SELFTEST(transfer)
+
+/*
+ * K1448: the commands' answers to a failed call, with the test kernel's
+ * fault switch (proc/syscall_test_fault.h) failing the call on cue - the
+ * real services never fail so. Audit 16's K1440 fixes: L8, a failed
+ * account list is said, never "no account"; L9, `homes attach` uses no
+ * flags from a failed status read (the call's output poisoned, as stale
+ * stack bytes would be: 0xA5 holds DISK_HOMES_ENCRYPTED); L12, a failed
+ * DISK_STATUS is said, never read as a job's number.
+ */
+static char *fault_output;
+
+static int run_to_file(const char *const *argv, size_t argc)
+{
+    kfree(fault_output);
+    fault_output = NULL;
+    struct vfs_file *out;
+    int err = vfs_open("/tmp/ktfault.out", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &out);
+    if (err < 0)
+        return err;
+    struct spawn_std std = {
+        .object = { NULL, &out->object, &out->object },
+        .rights = { 0, RIGHT_WRITE, RIGHT_WRITE },
+    };
+    struct cred root = CRED_ROOT;
+    struct process *p;
+    err = process_spawn_with(argv[0], argv, argc, NULL, "/", 0, &root, &std, &p);
+    vfs_close(out);
+    if (err < 0)
+        return err;
+    int code = -1;
+    if (process_wait(p, &code, false, timer_deadline_ms(30000)) < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+        code = -ETIMEDOUT;
+    }
+    process_release(p);
+    void *data;
+    size_t size;
+    if (vfs_read_whole("/tmp/ktfault.out", 1 << 16, &data, &size) == 0) {
+        fault_output = kmalloc(size + 1);
+        if (fault_output != NULL) {
+            memcpy(fault_output, data, size);
+            fault_output[size] = '\0';
+        }
+        kfree(data);
+    }
+    vfs_unlink("/tmp/ktfault.out");
+    return code;
+}
+
+static bool fault_said(const char *words)
+{
+    bool yes = fault_output != NULL && strstr(fault_output, words) != NULL;
+    if (!yes)
+        kprintf("it said:\n%s\n", fault_output != NULL ? fault_output : "(nothing)");
+    return yes;
+}
+
+#define RUN_TO_FILE(...) ({                                                  \
+    const char *argv_[] = { __VA_ARGS__ };                                   \
+    run_to_file(argv_, sizeof argv_ / sizeof argv_[0]);                      \
+})
+
+KTEST(commands_say_a_failed_call_and_use_nothing_it_left)
+{
+    /* L8: id, users and passwd with the account list failing. */
+    syscall_test_fault_arm("id", SYS_ACCOUNT_LIST, SYSCALL_TEST_FAULT_ANY_OP, -EIO, 1, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("id", "root"), 1);
+    KCHECK(fault_said("can't list the accounts"));
+    KCHECK(fault_output == NULL || strstr(fault_output, "no account") == NULL);
+    KCHECK_EQ(syscall_test_fault_hits(), 1u);
+    syscall_test_fault_arm("users", SYS_ACCOUNT_LIST, SYSCALL_TEST_FAULT_ANY_OP, -EIO, 1, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("users", "--preview", "delete", "ktnobody"), 1);
+    KCHECK(fault_said("can't list the accounts"));
+    KCHECK(fault_output == NULL || strstr(fault_output, "no account") == NULL);
+    syscall_test_fault_arm("passwd", SYS_ACCOUNT_LIST, SYSCALL_TEST_FAULT_ANY_OP, -EIO, 1, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("passwd", "ktnobody"), 1);
+    KCHECK(fault_said("can't list the accounts"));
+
+    /* L9: the homes' status read fails, its output left poisoned. */
+    syscall_test_fault_arm("homes", SYS_DISK, DISK_HOMES_STATUS, -EIO, 1, 2,
+                           sizeof(struct disk_homes_status));
+    KCHECK_EQ(RUN_TO_FILE("homes", "--preview", "attach"), 0);
+    KCHECK(fault_said("Would put the homes back"));
+    KCHECK(fault_output == NULL || strstr(fault_output, "root's password") == NULL);
+    KCHECK_EQ(syscall_test_fault_hits(), 1u);
+
+    /* L12: the disk service's status fails, poisoned: said, no job number. */
+    syscall_test_fault_arm("disk", SYS_DISK, DISK_STATUS, -EIO, 1, 2,
+                           sizeof(struct disk_status));
+    KCHECK_EQ(RUN_TO_FILE("disk", "cancel"), 1);
+    KCHECK(fault_said("can't ask the disk service for its jobs"));
+    KCHECK_EQ(syscall_test_fault_hits(), 1u);
+    syscall_test_fault_disarm();
+    kfree(fault_output);
+    fault_output = NULL;
+}
+
+/* L11: `disk name`'s refusals (a name too long, a disk without names)
+ * end with exit 1, as every refusal, on scratch memory disks (nothing is
+ * changed: the refusal comes before any job). */
+static int scratch_table(const char *name, uint32_t table)
+{
+    struct disk_job job;
+    struct disk_request r;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_NEW_TABLE;
+    r.table = table;
+    strlcpy(r.disk, name, sizeof r.disk);
+    strlcpy(r.confirm, name, sizeof r.confirm);
+    int err = diskman_run(&r, &job);
+    if (err < 0)
+        return err;
+    memset(&r, 0, sizeof r);
+    r.op = DISK_OP_CREATE;
+    strlcpy(r.disk, name, sizeof r.disk);
+    r.start = 2048;
+    r.sectors = 8 * 2048;
+    return diskman_run(&r, &job);
+}
+
+static void scratch_drop(struct block_device *disk)
+{
+    block_remove_partitions(disk);
+    block_unregister(disk);
+    ramdisk_destroy(disk);
+}
+
+KTEST(disk_name_refusals_end_with_exit_1)
+{
+    struct block_device *gpt = ramdisk_create("ktnmgpt", 64 * 2048);
+    struct block_device *mbr = ramdisk_create("ktnmmbr", 64 * 2048);
+    KCHECK(gpt != NULL && mbr != NULL);
+    KCHECK_EQ(block_register(gpt), 0);
+    KCHECK_EQ(block_register(mbr), 0);
+    KCHECK_EQ(scratch_table("ktnmgpt", DISK_TABLE_GPT), 0);
+    KCHECK_EQ(scratch_table("ktnmmbr", DISK_TABLE_MBR), 0);
+    KCHECK_EQ(RUN_TO_FILE("disk", "name", "ktnmgptp1", "a-name-of-thirty-seven-characters-xxx"), 1);
+    KCHECK(fault_said("at most 36 characters"));
+    KCHECK_EQ(RUN_TO_FILE("disk", "name", "ktnmmbrp1", "x"), 1);
+    KCHECK(fault_said("only GPT partitions have names"));
+    /* A name that fits is no refusal (the check is not always-fail). */
+    KCHECK_EQ(RUN_TO_FILE("disk", "--preview", "name", "ktnmgptp1", "fits"), 0);
+    scratch_drop(gpt);
+    scratch_drop(mbr);
+    kfree(fault_output);
+    fault_output = NULL;
+}
+
+/*
+ * K1446 (audit 16, L4): kosh keeps the installed-apps list it fetched
+ * (up to 57 KB through SECURITY_APP_LIST) for 2 s instead of asking for
+ * it at every bare command and every Tab. The fault switch counts kosh's
+ * calls (failing them changes nothing here: /bin's programs run either
+ * way, and a failed answer is kept as a good one is): four commands in a
+ * row ask once; a command more than 2 s later asks again, so a list kept
+ * for ever would fail too.
+ */
+KTEST(kosh_keeps_the_installed_apps_list_it_fetched)
+{
+    syscall_test_fault_arm("kosh", SYS_SECURITY, SECURITY_APP_LIST, -EIO, 100, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "pwd; pwd; pwd; pwd"), 0);
+    KCHECK_EQ(syscall_test_fault_hits(), 1u);
+    syscall_test_fault_arm("kosh", SYS_SECURITY, SECURITY_APP_LIST, -EIO, 100, 0, 0);
+    KCHECK_EQ(RUN_TO_FILE("kosh", "-c", "pwd; sleep 2.2; pwd"), 0);
+    KCHECK_EQ(syscall_test_fault_hits(), 2u);
+    syscall_test_fault_disarm();
+    kfree(fault_output);
+    fault_output = NULL;
+}
 
 KTEST(every_command_takes_help_and_refuses_what_it_does_not_take)
 {

@@ -21,6 +21,10 @@
 #include "lib/kprintf.h"
 #include "lib/string.h"
 #include "arch/x86_64/cpu.h"
+#include "proc/object.h"
+#include "mm/pmm.h"
+#include "abi/signal.h"
+#include "proc/port.h"
 
 static struct process *spawn_in(struct rgroup *g, struct process *parent, const char *mode)
 {
@@ -434,3 +438,287 @@ KTEST(a_late_charge_with_an_older_time_keeps_the_period)
     rgroup_put(g);
 }
 
+
+/* ------------------------------------------------- K1430: more limits -- */
+
+static struct process *spawn_args(struct rgroup *g, const char *a, const char *b)
+{
+    const char *argv[] = { "spin", a, b };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    if (process_spawn_grouped("spin", argv, 3, NULL, "/", 0, &root, NULL, NULL, g, &p) < 0)
+        return NULL;
+    return p;
+}
+
+/* Wait (at most `ms`) for p to end by itself; its exit code, or 1 if it
+ * is still running (then it is killed). */
+static int ended_within(struct process *p, uint64_t ms)
+{
+    uint64_t deadline = timer_uptime_ms() + ms;
+    while (!process_has_ended(p) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(10);
+    bool ended = process_has_ended(p);
+    if (!ended)
+        process_kill(p);
+    int code;
+    process_wait(p, &code, false, WAIT_FOREVER);
+    process_release(p);
+    return ended ? code : 1;
+}
+
+static bool members_gone(struct rgroup *g)
+{
+    struct rgroup_stats st;
+    uint64_t deadline = timer_uptime_ms() + 3000;
+    do {
+        rgroup_get_stats(g, &st);
+        if (st.members == 0 && st.committed_pages == 0)
+            return true;
+        thread_sleep_ms(5);
+    } while (timer_uptime_ms() < deadline);
+    return false;
+}
+
+/*
+ * K1430: a group's process limit refuses the spawn past it (-EAGAIN) and
+ * its handle limit the handle past it (-EMFILE); with END ON LIMIT each
+ * refusal - and the memory limit's - ends the whole group (every member
+ * killed, children too), says which limit it was, and lets nothing new
+ * start in it. Without it the refusal is only the error.
+ */
+KTEST(rgroup_limits_of_processes_and_handles_and_ending_on_a_limit)
+{
+    /* Processes, no end: `spin tree 5` gets 2 children (3 members), the
+     * rest refused, and it lives on. */
+    struct rgroup *g = rgroup_create("test processes");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_process_limit(g, 3), 0);
+    struct process *p = spawn_args(g, "tree", "5");
+    KCHECK(p != NULL);
+    uint64_t deadline = timer_uptime_ms() + 3000;
+    while (!(rgroup_passed(g) & RGROUP_PASSED_PROCESSES) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(10);
+    KCHECK(rgroup_passed(g) & RGROUP_PASSED_PROCESSES);
+    struct rgroup_stats st;
+    rgroup_get_stats(g, &st);
+    KCHECK_EQ(st.members, 3);
+    if (p != NULL)
+        KCHECK_EQ(ended_within(p, 300), 1);             /* still running: killed */
+    struct cred root = CRED_ROOT;
+    process_rgroup_kill(g, &root, 0);                   /* its children */
+    KCHECK(members_gone(g));
+    rgroup_put(g);
+
+    /* Processes, with end: the whole group is killed, nothing starts in
+     * it afterwards. */
+    g = rgroup_create("test processes end");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_process_limit(g, 3), 0);
+    rgroup_set_end_on_limit(g, true);
+    p = spawn_args(g, "tree", "5");
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_EQ(ended_within(p, 3000), EXIT_KILLED);
+    KCHECK(members_gone(g));
+    KCHECK_EQ(rgroup_passed(g), RGROUP_PASSED_PROCESSES);
+    KCHECK(spawn_in(g, NULL, "sleep") == NULL);         /* ended: -ESRCH */
+    rgroup_put(g);
+
+    /* Handles: a limit of 3 or more (and at most the table), and with end
+     * `spin handles 20` is ended at its 8th handle. */
+    g = rgroup_create("test handles");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_handle_limit(g, 2), -EINVAL);
+    KCHECK_EQ(rgroup_set_handle_limit(g, HANDLE_TABLE_SIZE + 1), -EINVAL);
+    KCHECK_EQ(rgroup_set_handle_limit(g, 8), 0);
+    rgroup_set_end_on_limit(g, true);
+    p = spawn_args(g, "handles", "20");
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_EQ(ended_within(p, 3000), EXIT_KILLED);
+    KCHECK(members_gone(g));
+    KCHECK_EQ(rgroup_passed(g), RGROUP_PASSED_HANDLES);
+    rgroup_put(g);
+
+    /* Handles, no end: refused at the limit, it lives (and holds 8). */
+    g = rgroup_create("test handles keep");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_handle_limit(g, 8), 0);
+    p = spawn_args(g, "handles", "20");
+    KCHECK(p != NULL);
+    deadline = timer_uptime_ms() + 3000;
+    while (!(rgroup_passed(g) & RGROUP_PASSED_HANDLES) && timer_uptime_ms() < deadline)
+        thread_sleep_ms(10);
+    KCHECK(rgroup_passed(g) & RGROUP_PASSED_HANDLES);
+    if (p != NULL) {
+        thread_sleep_ms(50);
+        int held = handle_count(&p->handles);       /* 3 standard + its pipes */
+        KCHECK(held >= 7 && held <= 8);
+        KCHECK_EQ(ended_within(p, 200), 1);
+    }
+    KCHECK(members_gone(g));
+    rgroup_put(g);
+
+    /* Memory, with end: `spin grow 5` passes 24 MiB within a second or
+     * two and is ended. */
+    g = rgroup_create("test memory end");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_memory_limit(g, (24u << 20) / PAGE_SIZE), 0);
+    rgroup_set_end_on_limit(g, true);
+    p = spawn_args(g, "grow", "5");
+    KCHECK(p != NULL);
+    if (p != NULL)
+        KCHECK_EQ(ended_within(p, 5000), EXIT_KILLED);
+    KCHECK(members_gone(g));
+    KCHECK_EQ(rgroup_passed(g), RGROUP_PASSED_MEMORY);
+    rgroup_put(g);
+}
+
+/*
+ * Review of K1430 (M1): a handle refused at a group's handle limit while a
+ * member RECEIVES a message - an attachment someone else sent - is not the
+ * group passing its limit. Otherwise anyone who can send to a limited
+ * service's port could end it (END ON LIMIT) and, repeated, have initk mark
+ * it failed. The member gets the message without the handle (NO_HANDLE),
+ * lives on, and the group notes nothing; a refusal it causes itself still
+ * counts.
+ */
+KTEST(rgroup_an_attachment_refused_at_receive_does_not_end_the_group)
+{
+    struct rgroup *g = rgroup_create("test attach");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_handle_limit(g, 6), 0);
+    rgroup_set_end_on_limit(g, true);
+    struct process *p = spawn_in(g, NULL, "port");
+    KCHECK(p != NULL);
+    if (p == NULL) {
+        rgroup_put(g);
+        return;
+    }
+    KCHECK_EQ(p->handles.usable, 6u);
+
+    /* Its receive port, once it has made it. */
+    struct kobject *object = NULL;
+    uint64_t deadline = timer_uptime_ms() + 3000;
+    while (object == NULL && timer_uptime_ms() < deadline) {
+        for (int h = 0; h < (int)p->handles.usable && object == NULL; h++)
+            if (handle_get(&p->handles, h, KOBJECT_PORT, RIGHT_RECEIVE, &object, NULL) < 0)
+                object = NULL;
+        if (object == NULL)
+            thread_sleep_ms(5);
+    }
+    KCHECK(object != NULL);
+    if (object == NULL) {
+        end(p);
+        rgroup_put(g);
+        return;
+    }
+    struct port *inbox = port_from_object(object);
+
+    /* Fill the rest of its table to the limit (no refusal yet). */
+    bool filled = true;
+    while (handle_count(&p->handles) < 6 && filled) {
+        struct port *filler = port_create();
+        filled = filler != NULL && handle_install(&p->handles, &filler->object, RIGHT_SEND) >= 0;
+        if (filler != NULL)
+            kobject_put(&filler->object);
+    }
+    KCHECK(filled);
+    KCHECK_EQ(rgroup_passed(g), 0u);
+
+    /* Three messages, each with a handle attached: every install is
+     * refused at the limit, the messages are still delivered. */
+    for (int k = 0; k < 3; k++) {
+        struct port *gift = port_create();
+        KCHECK(gift != NULL);
+        if (gift == NULL)
+            break;
+        char byte = (char)k;
+        int err = port_send(inbox, &byte, 1, 0, &gift->object, RIGHT_SEND);
+        KCHECK_EQ(err, 0);
+        if (err < 0)
+            kobject_put(&gift->object);
+    }
+    deadline = timer_uptime_ms() + 2000;
+    while (__atomic_load_n(&inbox->queued, __ATOMIC_ACQUIRE) != 0 &&
+           timer_uptime_ms() < deadline)
+        thread_sleep_ms(5);
+    KCHECK_EQ(__atomic_load_n(&inbox->queued, __ATOMIC_ACQUIRE), 0u);   /* taken */
+    thread_sleep_ms(100);
+    KCHECK_EQ(rgroup_passed(g), 0u);
+    KCHECK(!process_has_ended(p));
+    KCHECK_EQ(handle_count(&p->handles), 6);                           /* none added */
+
+    /* A refusal of its own still counts: the kernel's install here stands
+     * for one the member asked for. */
+    struct port *own = port_create();
+    KCHECK(own != NULL);
+    if (own != NULL) {
+        KCHECK_EQ(handle_install(&p->handles, &own->object, RIGHT_SEND), -EMFILE);
+        kobject_put(&own->object);
+        KCHECK_EQ(rgroup_passed(g), RGROUP_PASSED_HANDLES);
+        char wake = 'w';                /* back to user mode: ended there */
+        KCHECK_EQ(port_send(inbox, &wake, 1, 0, NULL, 0), 0);
+        KCHECK_EQ(ended_within(p, 3000), EXIT_KILLED);
+    } else {
+        end(p);
+    }
+    kobject_put(object);
+    KCHECK(members_gone(g));
+    rgroup_put(g);
+}
+
+/*
+ * Review of K1430 (L4): the kernel never kills process 1 or a protected
+ * service, so a group holding one can't end on a limit - else it would say
+ * "ended" while that member runs on. END ON LIMIT is refused on such a
+ * group, and such a process is refused in a group that has it (-EBUSY
+ * both ways, in one step under the group's lock).
+ */
+KTEST(rgroup_end_on_limit_is_refused_with_an_unkillable_member)
+{
+    struct rgroup *g = rgroup_create("test unkillable");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_end_on_limit(g, true), 0);
+    KCHECK_EQ(rgroup_join_unkillable(g), -EBUSY);
+    KCHECK_EQ(rgroup_set_end_on_limit(g, false), 0);
+    KCHECK_EQ(rgroup_join_unkillable(g), 0);
+    KCHECK_EQ(rgroup_set_end_on_limit(g, true), -EBUSY);
+    KCHECK_EQ(rgroup_set_end_on_limit(g, false), 0);        /* off: always */
+    rgroup_put(g);
+
+    /* Through a spawn: a would-be account service is refused at the group
+     * before anything else (spin is not accountk: -EPERM after it). */
+    g = rgroup_create("test unkillable spawn");
+    KCHECK(g != NULL);
+    if (g == NULL)
+        return;
+    KCHECK_EQ(rgroup_set_end_on_limit(g, true), 0);
+    const char *argv[] = { "spin", "sleep" };
+    struct cred root = CRED_ROOT;
+    struct process *p = NULL;
+    KCHECK_EQ(process_spawn_grouped("spin", argv, 2, NULL, "/", SPAWN_ACCOUNT_SERVICE, &root,
+                                    NULL, NULL, g, &p), -EBUSY);
+    KCHECK(p == NULL);
+    KCHECK_EQ(rgroup_set_end_on_limit(g, false), 0);
+    KCHECK_EQ(process_spawn_grouped("spin", argv, 2, NULL, "/", SPAWN_ACCOUNT_SERVICE, &root,
+                                    NULL, NULL, g, &p), -EPERM);
+    KCHECK_EQ(rgroup_set_end_on_limit(g, true), -EBUSY);    /* marked for good */
+    KCHECK(members_gone(g));
+    rgroup_put(g);
+}

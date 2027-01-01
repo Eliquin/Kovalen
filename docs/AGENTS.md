@@ -519,13 +519,13 @@ as typed records (`struct agent_record`, version 2):
 | `seq` | 1, 2, 3 ... over all agents since boot |
 | `time`, `uptime_ms` | when |
 | `agent`, `uid`, `pid` | the principal: the agent, the account it acted as (or who acted on it), the program |
-| `kind` | created, started, paused, resumed, stopped, removed, granted, revoked, expired, closed; file, net, call (refusals); asked, answered (section 2.4) |
+| `kind` | created, started, paused, resumed, stopped, removed, granted, revoked, expired, closed; file, net, call (refusals); asked, answered (section 2.4); service (a system service's refusal, K1433) |
 | `right` | read, write, net, call, control |
 | `target` | the path (as volume:path), the address, the call |
 | `result` | 0, or the error the program got |
 | `approval` | none for most; a question's records say required, granted or denied (section 2.4), and a grant made by a person's answer says granted |
 | `grant`, `detail` | the grant it was about, and which rule decided, in words (60 bytes from version 2) |
-| `rule` | version 2 (K889): which rule decided, as a code (`AGENT_RULE_*`, abi/agent.h): `removed`, `folder-outside`, `folder-read-only`, `net-no-grant`, `net-not-covered`, `net-block-rule`, `net-incoming`, `call-not-in-lot`, `console`, `handle-not-covered`, `handle-kind`, `not-an-agents`, `other-program`, `grant-gone`; 0 (`none`) where nothing was refused. It takes the last 4 bytes that were `detail`'s, so the record stays 256 bytes and a version 1 reader still reads a whole string in `detail` |
+| `rule` | version 2 (K889): which rule decided, as a code (`AGENT_RULE_*`, abi/agent.h): `removed`, `folder-outside`, `folder-read-only`, `net-no-grant`, `net-not-covered`, `net-block-rule`, `net-incoming`, `call-not-in-lot`, `console`, `handle-not-covered`, `handle-kind`, `not-an-agents`, `other-program`, `grant-gone`, `service` (K1433); 0 (`none`) where nothing was refused. It takes the last 4 bytes that were `detail`'s, so the record stays 256 bytes and a version 1 reader still reads a whole string in `detail` |
 
 **Every refusal by an agent's grants is recorded** - and, since K889,
 every refused reach for more: AGENT_CREATE, AGENT_GRANT, AGENT_REVOKE,
@@ -533,7 +533,22 @@ AGENT_SPAWN, AGENT_PAUSE/RESUME/STOP/REMOVE, AGENT_ANSWER and
 AGENT_STOP_KEY by an agent (rule `not-an-agents`), reading another
 agent's grants or records, and a signal, priority, suspend, memory band
 or end for a program that is not the same agent's (rule
-`other-program`). They still answer `-EPERM` as before. Successful operations
+`other-program`). They still answer `-EPERM` as before.
+
+**A service's refusals too** (K1433). A system service that refuses an
+agent's request - initk (an agent may only list services and read their
+status) and the person's transfer service (an agent's job outside its
+grants, or what only the person may do) - puts the refusal into the
+agent's record with `AGENT_SERVICE_REFUSED`: kind `service`, rule
+`service`, the target "SERVICE: what was asked" with the service's name
+as the kernel knows the program, the detail its rule in words, the
+result what it answered. Only process 1, a boot image program initk
+started as a service, and /bin/transferk may make the call (an agent's
+try is itself a `not-an-agents` record); and only for an agent whose
+message the caller took off a port, as the kernel stamped it - one
+record per message, among its last 16 agents' messages - so no service
+can write into the record of an agent that asked it nothing.
+Successful operations
 are counted per grant (`uses`), not recorded one by one: a record per
 file read would cost every read and flood the log; FR-18's "every
 tool-mediated action" comes with tools.
@@ -724,8 +739,10 @@ entry has the numbers.
   ready for it is transferk (docs/TRANSFERS.md section 16, TR6): an
   agent's copy, move, delete or check is checked against its FOLDER
   grants, waits as "asking" until the person presses Allow or Deny in
-  Transfers, and runs paused after a restart. It is reachable once an
-  agent can be given transferk's port as a tool.
+  Transfers, and runs paused after a restart. An agent sees only its own
+  jobs and those wholly inside its folder grants; the person's other
+  jobs are left out of its list and refused by number (K1452). It is
+  reachable once an agent can be given transferk's port as a tool.
 - **Agents last the boot**: the registry is in memory; grants are given
   again after a restart. Their log files are kept.
 - **The records' chain is anchored only for the current start** (G8c,

@@ -78,6 +78,16 @@ KTEST(transferk_serves_its_own_account_only)
     KCHECK_EQ(vfs_rmdir("/tmp/transferk-ktest"), 0);
 }
 
+/* K1540: `transfer sums` with a checksum it can't list as a b2sum line
+ * (an empty path) says so and exits 1, never a shorter list that looks
+ * whole (K1440's L14). transferk never sends such a record, so
+ * transfertest runs the command against a stand-in service that does. */
+KTEST(transfer_sums_says_a_checksum_it_left_out)
+{
+    const char *argv[] = { "transfertest", "sums-left-out" };
+    KCHECK_EQ(run_as(argv, 2, CRED_USER, 60000), 0);
+}
+
 /* The transferk processes alive now, and all of them (ended ones not yet
  * collected too). */
 static void count_transferk(int *alive, int *all)

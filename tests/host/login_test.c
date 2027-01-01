@@ -48,6 +48,12 @@
  *     is inside the screen, its parts in order, each control found where
  *     it is drawn; a not-system program and an agent's are marked; a long
  *     job wraps whole; the meaning text names every control.
+ *   - WHAT A KEY TYPES (keys.c, audit 16 R2-1): events made by the
+ *     kernel's own layouts (src/input/keymap.c) for German, French and
+ *     Spanish: AltGr characters ('@', '€', '{', '\\', '|', '~') are typed,
+ *     a dead accent that didn't combine comes first, Ctrl and left Alt
+ *     type nothing, right Alt on the US layout types the plain letter -
+ *     kui's rules, so a password set in Settings unlocks the screen.
  *
  * With --out DIR it also writes, as BMPs (tools/golden_png.py makes PNGs),
  * the curtain's golden pictures, the curtain on the real wallpaper
@@ -70,6 +76,8 @@
 #include "kui/theme.h"
 #include "programs/login/login.h"
 #include "abi/syscall.h"            /* LOGIN_SECURE_ROOT_WHAT_ROWS ... */
+#include "abi/input.h"
+#include "input/keymap.h"
 
 bool kui_host_fonts(const char *path);
 void kui_host_fonts_forget_display(bool forget);
@@ -670,6 +678,28 @@ static void test_curtain(void)
     CHECK(strstr(tree, "  text name=\"Thursday\" at=") != NULL);
     CHECK(strstr(tree, "  text name=\"15:42\" at=") != NULL);
     CHECK(strstr(tree, "  text name=\"Press Ctrl+Alt+Del to unlock\" at=0,1000,1920,28\n") != NULL);
+    /* K1375 (decided, 1 January 2027): the locked screen shows no media
+     * controls and no track title - a locked screen doesn't show what the
+     * person is doing. The curtain is only what it reads out: every
+     * element after the header line is its group, a text, or the month's
+     * calendar and today - nothing can be pressed, and the lines are exactly the header's count. (The
+     * secure screen runs as nobody on its own display; what it knows of
+     * the person is struct login_lock_look, asserted in face.c.) */
+    {
+        int lines = 0, others = 0;
+        for (const char *p = strchr(tree, '\n'); p != NULL && p[1] != '\0'; p = strchr(p + 1, '\n')) {
+            const char *q = p + 1;
+            while (*q == ' ')
+                q++;
+            lines++;
+            if (strncmp(q, "group ", 6) != 0 && strncmp(q, "text ", 5) != 0 &&
+                strncmp(q, "calendar ", 9) != 0 && strncmp(q, "day ", 4) != 0)
+                others++;
+        }
+        CHECK(lines == 7 && others == 0);
+        CHECK(strstr(tree, "Play") == NULL && strstr(tree, "Pause") == NULL &&
+              strstr(tree, "Next") == NULL && strstr(tree, "button") == NULL);
+    }
     v.look.high_contrast = true;
     login_curtain_meaning(&v, &f, tree, sizeof tree);
     CHECK(strstr(tree, " contrast=high\n") != NULL);
@@ -1143,13 +1173,16 @@ static void test_root_prompt(void)
     struct login_root_arm arm;
     memset(&arm, 0, sizeof arm);
     CHECK(!login_root_arm_key(&arm, 5000, 30, 1));          /* not drawn yet */
-    CHECK(!login_root_arm_click(&arm, 5000));
+    CHECK(!login_root_arm_button(&arm, 5000, true, false));
+    CHECK(!login_root_arm_button(&arm, 5000, false, true));
     login_root_arm_start(&arm, 1000);
     login_root_arm_start(&arm, 1500);                       /* the first draw only */
     CHECK(arm.armed_at == 1000 + LOGIN_ROOT_ARM_MS);
     CHECK(!login_root_arm_key(&arm, 1000, 30, 1));          /* typed into the moment */
     CHECK(!login_root_arm_key(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1, 28, 1));   /* Enter */
-    CHECK(!login_root_arm_click(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1));
+    /* The button pressed before arming, let go after: no click (R2-8). */
+    CHECK(!login_root_arm_button(&arm, 1000 + LOGIN_ROOT_ARM_MS - 1, true, false));
+    CHECK(!login_root_arm_button(&arm, 1000 + LOGIN_ROOT_ARM_MS + 5, false, true));
     uint64_t armed = 1000 + LOGIN_ROOT_ARM_MS;
     CHECK(!login_root_arm_key(&arm, armed, 28, 2));         /* Enter held: its repeats */
     CHECK(!login_root_arm_key(&arm, armed + 50, 28, 0));    /* let go */
@@ -1159,7 +1192,10 @@ static void test_root_prompt(void)
     CHECK(!login_root_arm_key(&arm, armed + 99, 28, 2));    /* no repeat after a release */
     CHECK(login_root_arm_key(&arm, armed, 600, 1));         /* a key beyond the table */
     CHECK(!login_root_arm_key(&arm, armed, 600, 2));
-    CHECK(login_root_arm_click(&arm, armed));
+    /* Pressed anew once armed: its release is a click, once. */
+    CHECK(!login_root_arm_button(&arm, armed + 10, true, false));
+    CHECK(login_root_arm_button(&arm, armed + 20, false, true));
+    CHECK(!login_root_arm_button(&arm, armed + 30, false, true));
 }
 
 static void root_shot(const struct login_backdrop *b, struct gfx_surface *s,
@@ -1266,6 +1302,190 @@ static void test_wallpaper(const char *path)
     gfx_surface_free(&wallpaper);
 }
 
+/* ------------------------------------------------ what a key types -- */
+
+/* The event the kernel sends for a press of `key` with `mods` held in
+ * layout `name` (the kernel's own tables), and what keys.c types for it,
+ * as UTF-32 into `out` (0-terminated). */
+static size_t typed_in(const char *name, struct keymap_state *st, uint16_t key, uint32_t mods,
+                       uint32_t out[LOGIN_KEY_TEXT_MAX + 1])
+{
+    const struct keymap *m = keymap_find(name);
+    CHECK(m != NULL);
+    out[0] = 0;
+    if (m == NULL)
+        return 0;
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.key = key;
+    e.action = KEY_ACTION_PRESS;
+    e.modifiers = (uint16_t)mods;
+    keymap_translate(m, st, key, mods, &e.codepoint, &e.accent);
+    size_t n = login_key_text(&e, out);
+    CHECK(n <= LOGIN_KEY_TEXT_MAX);
+    out[n] = 0;
+    return n;
+}
+
+static bool types(const char *name, uint16_t key, uint32_t mods, uint32_t want)
+{
+    struct keymap_state st = { 0 };
+    uint32_t out[LOGIN_KEY_TEXT_MAX + 1];
+    size_t n = typed_in(name, &st, key, mods, out);
+    if (want == 0)
+        return n == 0;
+    return n == 1 && out[0] == want;
+}
+
+static void test_keys(void)
+{
+    /* German: AltGr (right Alt) characters reach the field. */
+    CHECK(types("de", KEY_Q, MOD_RIGHT_ALT, '@'));
+    CHECK(types("de", KEY_E, MOD_RIGHT_ALT, 0x20AC));          /* € */
+    CHECK(types("de", KEY_7, MOD_RIGHT_ALT, '{'));
+    CHECK(types("de", KEY_MINUS, MOD_RIGHT_ALT, '\\'));
+    CHECK(types("de", KEY_102ND, MOD_RIGHT_ALT, '|'));
+    CHECK(types("de", KEY_RIGHT_BRACKET, MOD_RIGHT_ALT, '~'));
+    CHECK(types("de", KEY_Q, MOD_RIGHT_ALT | MOD_CAPS_LOCK, '@'));
+    /* French and Spanish too (their '@'). */
+    CHECK(types("fr", KEY_0, MOD_RIGHT_ALT, '@'));
+    CHECK(types("es", KEY_2, MOD_RIGHT_ALT, '@'));
+    /* Plain, Shift and the layout's own letters as before. */
+    CHECK(types("de", KEY_Q, 0, 'q'));
+    CHECK(types("de", KEY_Q, MOD_LEFT_SHIFT, 'Q'));
+    CHECK(types("de", KEY_Y, 0, 'z'));
+    CHECK(types("de", KEY_SEMICOLON, 0, 0xF6));                /* ö */
+    /* Shortcuts type nothing: Ctrl (either), left Alt, Ctrl with AltGr. */
+    CHECK(types("de", KEY_Q, MOD_LEFT_CTRL, 0));
+    CHECK(types("de", KEY_Q, MOD_RIGHT_CTRL, 0));
+    CHECK(types("de", KEY_Q, MOD_LEFT_ALT, 0));
+    CHECK(types("de", KEY_Q, MOD_LEFT_CTRL | MOD_RIGHT_ALT, 0));
+    CHECK(types("us", KEY_A, MOD_LEFT_ALT, 0));
+    /* A layout without AltGr: right Alt types the plain letter, as kui. */
+    CHECK(types("us", KEY_A, MOD_RIGHT_ALT, 'a'));
+    /* Control keys type nothing. */
+    CHECK(types("de", KEY_ENTER, 0, 0));
+    CHECK(types("de", KEY_ESCAPE, 0, 0));
+
+    /* Dead keys (German ^): ^ then e is ê; ^ then x types "^x", the
+     * accent first; ^ then Space the accent alone. */
+    struct keymap_state st = { 0 };
+    uint32_t out[LOGIN_KEY_TEXT_MAX + 1];
+    CHECK(typed_in("de", &st, KEY_GRAVE, 0, out) == 0);
+    CHECK(typed_in("de", &st, KEY_E, 0, out) == 1 && out[0] == 0xEA);
+    CHECK(typed_in("de", &st, KEY_GRAVE, 0, out) == 0);
+    CHECK(typed_in("de", &st, KEY_X, 0, out) == 2 && out[0] == '^' && out[1] == 'x');
+    CHECK(typed_in("de", &st, KEY_GRAVE, 0, out) == 0);
+    CHECK(typed_in("de", &st, KEY_SPACE, 0, out) == 1 && out[0] == '^');
+
+    /* A release types nothing; nor do code points a field can't store. */
+    struct input_event e;
+    memset(&e, 0, sizeof e);
+    e.type = INPUT_EVENT_KEY;
+    e.action = KEY_ACTION_RELEASE;
+    e.codepoint = 'a';
+    CHECK(login_key_text(&e, out) == 0);
+    e.action = KEY_ACTION_REPEAT;
+    CHECK(login_key_text(&e, out) == 1 && out[0] == 'a');
+    e.codepoint = 0xD800;
+    CHECK(login_key_text(&e, out) == 0);
+    e.codepoint = 0x110000;
+    CHECK(login_key_text(&e, out) == 0);
+    e.codepoint = 0x7F;
+    CHECK(login_key_text(&e, out) == 0);
+    CHECK(login_key_text(NULL, out) == 0);
+}
+
+/* ---------------------------------------------------- the secure screen -- */
+
+/* securedraw.c's sign-in and menu (K1424): the numbers `login --selftest`
+ * checks in Kovalen, normal and in high contrast; `make login-shots`
+ * writes them as pictures. */
+static void test_secure_screen(void)
+{
+    static const struct { int stage; bool hc; uint64_t golden; const char *what; } goldens[] = {
+        { LOGIN_SECURE_DRAW_SIGN_IN, false, LOGIN_GOLDEN_SECURE_SIGN_IN, "the secure sign-in" },
+        { LOGIN_SECURE_DRAW_SIGN_IN, true, LOGIN_GOLDEN_SECURE_SIGN_IN_HC,
+          "the secure sign-in in high contrast" },
+        { LOGIN_SECURE_DRAW_MENU, false, LOGIN_GOLDEN_SECURE_MENU, "the secure menu" },
+        { LOGIN_SECURE_DRAW_MENU, true, LOGIN_GOLDEN_SECURE_MENU_HC,
+          "the secure menu in high contrast" },
+    };
+    struct gfx_surface s;
+    struct login_backdrop b = { 0 };
+    CHECK(gfx_surface_alloc(&s, 800, 600) == 0);
+    CHECK(login_backdrop_set(&b, NULL, 800, 600));
+    for (size_t i = 0; i < sizeof goldens / sizeof goldens[0]; i++) {
+        struct login_secure_view v;
+        login_secure_golden_view(&v, 800, 600, goldens[i].stage);
+        v.high_contrast = goldens[i].hc;
+        login_draw_secure(&s, &b, &v, NULL, NULL);
+        check_hash(&s, goldens[i].golden, goldens[i].what);
+        char name[64];
+        snprintf(name, sizeof name, "login-secure-golden-%zu", i);
+        save(&s, name);
+    }
+    login_backdrop_free(&b);
+    gfx_surface_free(&s);
+}
+
+/* ------------------------------------------------ a new password's rule -- */
+
+/* K1481: the login screen's forced change and the secure screen's new
+ * account judge a new password by the kernel's rule (K1435: 8 characters
+ * counted as characters, not a common one) and not root's built-in one -
+ * no longer 4 bytes. */
+static void test_new_password_rule(void)
+{
+    CHECK(!login_new_password_ok("abcd"));                 /* the old 4 */
+    CHECK(!login_new_password_ok("abcdefg"));
+    CHECK(!login_new_password_ok("\xc5\xbc\xc3\xb3\xc5\x82wiak")); /* 7 characters, 10 bytes */
+    CHECK(login_new_password_ok("\xc5\xbc\xc3\xb3\xc5\x82wiaki"));
+    CHECK(!login_new_password_ok("Password"));             /* a common one */
+    CHECK(!login_new_password_ok("toor"));
+    CHECK(login_new_password_ok("sunny day"));
+    CHECK(strlen(LOGIN_PASSWORD_RULE_SHORT) < 64);          /* fits the secure message */
+}
+
+/* THE IN-MEMORY LINE (K1412 L4): the sign-in says why the accounts are
+ * in memory, the strongest reason first, and each line fits at 800 x 600
+ * (half the width): two lines at 100 % text, four at 150 %. */
+static void test_memory_line(void)
+{
+    CHECK(login_memory_line(0) == NULL);
+    CHECK(login_memory_line(LOGIN_FLAG_DISK_TWINS) == NULL);      /* not in memory */
+    const char *plain = login_memory_line(LOGIN_FLAG_IN_MEMORY);
+    CHECK(plain != NULL && strstr(plain, "No FAT32 disk") != NULL);
+    static const struct { uint32_t flags; const char *says; } cases[] = {
+        { LOGIN_FLAG_DISK_TWINS, "Remove the other stick" },
+        { LOGIN_FLAG_DISK_SWAPPED, "not the system disk this boot" },
+        { LOGIN_FLAG_DISK_UNKNOWN, "can't tell which disk" },
+        { LOGIN_FLAG_DISK_OUTSIDE, "CD or DVD" },
+        { LOGIN_FLAG_DISK_ELSEWHERE, "not on the disk Kovalen started from" },
+        /* The order: twins over the rest, a swap over the unknown... */
+        { LOGIN_FLAG_DISK_TWINS | LOGIN_FLAG_DISK_ELSEWHERE | LOGIN_FLAG_DISK_UNKNOWN,
+          "Remove the other stick" },
+        { LOGIN_FLAG_DISK_SWAPPED | LOGIN_FLAG_DISK_UNKNOWN, "not the system disk this boot" },
+        { LOGIN_FLAG_DISK_UNKNOWN | LOGIN_FLAG_DISK_OUTSIDE, "can't tell which disk" },
+        { LOGIN_FLAG_DISK_OUTSIDE | LOGIN_FLAG_DISK_ELSEWHERE, "CD or DVD" },
+    };
+    struct login_fonts f, big;
+    login_fonts_get(&f, 100);
+    login_fonts_get(&big, 150);
+    CHECK(f.small != NULL && big.small != NULL);
+    for (size_t i = 0; i <= sizeof cases / sizeof cases[0]; i++) {
+        const char *line = i == sizeof cases / sizeof cases[0]
+                               ? plain : login_memory_line(LOGIN_FLAG_IN_MEMORY | cases[i].flags);
+        if (i < sizeof cases / sizeof cases[0])
+            CHECK(line != NULL && strstr(line, cases[i].says) != NULL);
+        if (line == NULL || f.small == NULL || big.small == NULL)
+            continue;
+        CHECK(gfx_text_wrapped_height(f.small, line, 400) <= 2 * f.small->line_height);
+        CHECK(gfx_text_wrapped_height(big.small, line, 400) <= 4 * big.small->line_height);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (!(argc == 4 || (argc == 6 && strcmp(argv[4], "--out") == 0))) {
@@ -1278,8 +1498,12 @@ int main(int argc, char **argv)
     test_first_stage();
     test_face();
     test_curtain();
+    test_memory_line();
+    test_secure_screen();
+    test_new_password_rule();
     test_blur();
     test_root_prompt();
+    test_keys();
     test_wallpaper(argv[3]);
     printf("login host test: %d of %d checks passed\n", checks - failures, checks);
     return failures != 0;
