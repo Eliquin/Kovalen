@@ -243,15 +243,24 @@ outside them. Search's index (`~/.search`) lists the name and path of
 every file the person can see, on every disk, so a grant on the home
 would hand an agent the names in `~/Private`, on a USB stick, in
 `/vault`. No grant covers a path that passes through a folder of such a
-name (compared without case), not even a grant naming the folder itself,
-and a file in one is never handed to an agent either (the handed file is
-judged by the path it was opened at). A name is not the folder: FAT
-gives `.search` the 8.3 alias `SEARCH~1` and finds it by either, NTFS
-keeps DOS names, so the VFS also compares what each part of a path
-reaches with the private folder beside it, by the driver's own identity
-of the entry, and refuses any other name for it, on every file system
-(`vfs_private_alias_locked`, fs/vfs.c; audit 17 review M-1, K1691). The
-person still reaches it as ever.
+name (compared without case), not even a grant naming the folder itself.
+A name is not the folder: FAT gives `.search` the 8.3 alias `SEARCH~1`
+and finds it by either, NTFS keeps DOS names, so the VFS also compares
+what each part of a path reaches with the private folder beside it, by
+the driver's own identity of the entry, and refuses any other name for
+it (`vfs_private_alias_locked`, fs/vfs.c; audit 17 review M-1, K1691).
+A file in one is never handed to an agent either: a handle it receives
+through a port, one left to its program at a start, and the files and
+mappings a revocation judges are checked by the path the file is at now
+with both rules (`vfs_file_place_private`), so a program of the person's
+that opened `SEARCH~1/index` can't pass it on (review M1). The identity
+check is asked only when a grant would allow, not at all on file
+systems where an entry has one name (ext4, the RAM file system), and
+which folders hold a private name is kept for a few folders until a name
+on that volume changes (K1702).
+An agent that tries an alias learns that the folder exists (`-EACCES`,
+not `-ENOENT`): it sees the name in a listing anyway. The person still
+reaches it as ever.
 
 A refused file operation gets `-EACCES`, and the agent's record says why
 (section 3): "outside its folder grants", "its grant here is

@@ -18,10 +18,12 @@
  * both. So the VFS also asks what a path's parts reach: a part that opens
  * the same entry as a private name beside it is refused like the name
  * itself (vfs_private_alias_locked, fs/vfs.c), on every file system.
- * Handles: a file handed to an agent (PORT_RECEIVE) and the revocation's
- * closing are judged by the path it was opened at (vfs_file_place) with
- * the same name rule; an agent can't open one through an alias, and the
- * person's own programs open the index by its name.
+ * Nor is a file in one that is handed to an agent: a handle received by
+ * a port (PORT_RECEIVE), one left to an agent's program at its start, and
+ * the revocation's closing (handles and mappings) are judged by the path
+ * the file is at now with both rules (vfs_file_place_private; audit 17
+ * review M1) - a program of the person's that opened "SEARCH~1/index"
+ * can't hand it on.
  *
  * One list for both sides: the kernel's grant check (security/agents.c)
  * and the programs that keep such a folder (Search names its folder from

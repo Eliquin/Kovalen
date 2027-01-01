@@ -22,6 +22,18 @@
  *                                action record made
  *   spawn_wait_hello_agent       /bin/hello started as the agent
  *
+ * The private folders' identity rule (audit 17 review M-2, K1702:
+ * vfs_private_alias_locked), a file seven parts deep (H/a/b/c/d/e/file):
+ *   fat_deep_user               on a FAT32 volume, the owner, no agent
+ *   fat_deep_agent              an agent with a grant on H, no .search
+ *   fat_deep_agent_search       the same with H/.search (the home's case)
+ *   fat_deep_agent_refused      no grant covers it: refused
+ *   ram_deep_agent_search       the RAM file system with H/.search (one
+ *                               name per entry: no identity walk)
+ * The same path each time: the private-name cache (fs/vfs.c) knows its
+ * folders after the first open, so these are the warm figures; the cold
+ * ones (after a name on the volume changed) are in PLAN.md's K1702.
+ *
  * Measured as an ordinary account (CRED_USER), the bench's own thread
  * switching to it: root skips the permission checks altogether, and
  * agents are never root (docs/AGENTS.md).
@@ -36,6 +48,7 @@
 #include "lib/format.h"
 #include "security/agents.h"
 #include "proc/accounts.h"
+#include "test/ktest_disk.h"
 
 #define OWNER "kbagentowner"
 
@@ -125,6 +138,148 @@ static void spawn_hello(void *arg, uint64_t n)
     }
 }
 
+/* ------------------------------------------------ the identity rule -- */
+
+#define FAT_MOUNT "/tmp/records-fat"
+#define DEEP      "/a/b/c/d/e"
+
+static const char *deep_file;           /* what open_deep opens */
+
+static void open_deep(void *arg, uint64_t n)
+{
+    struct kbench_context *kb = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        struct vfs_file *f;
+        int err = vfs_open(deep_file, FILE_READ, &f);
+        if (err < 0) {
+            kbench_fail(kb, "open %s: %d", deep_file, err);
+            return;
+        }
+        vfs_close(f);
+    }
+}
+
+static void open_deep_refused(void *arg, uint64_t n)
+{
+    struct kbench_context *kb = arg;
+    for (uint64_t i = 0; i < n; i++) {
+        struct vfs_file *f;
+        int err = vfs_open(deep_file, FILE_READ, &f);
+        if (err != -EACCES) {
+            if (err == 0)
+                vfs_close(f);
+            kbench_fail(kb, "open %s with no grant: %d, not -EACCES", deep_file, err);
+            return;
+        }
+    }
+}
+
+/* H/a/b/c/d/e/file under `top` (made as the current account). */
+static int deep_tree(const char *top)
+{
+    static const char *const parts[] = { "/H", "/H/a", "/H/a/b", "/H/a/b/c", "/H/a/b/c/d",
+                                         "/H" DEEP };
+    char path[FILE_PATH_MAX];
+    int err = 0;
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0] && err == 0; i++) {
+        ksnprintf(path, sizeof path, "%s%s", top, parts[i]);
+        err = vfs_mkdir(path);
+        if (err == -EEXIST)
+            err = 0;
+    }
+    struct vfs_file *f = NULL;
+    ksnprintf(path, sizeof path, "%s/H" DEEP "/file", top);
+    if (err == 0)
+        err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err == 0)
+        vfs_close(f);
+    return err;
+}
+
+static void deep_cases(struct kbench_context *kb, const struct account_entry *e,
+                       const char *top, bool fat, uint32_t none)
+{
+    char grant_text[FILE_PATH_MAX + 8], file[FILE_PATH_MAX], search[FILE_PATH_MAX];
+    ksnprintf(grant_text, sizeof grant_text, "read %s/H", top);
+    ksnprintf(file, sizeof file, "%s/H" DEEP "/file", top);
+    ksnprintf(search, sizeof search, "%s/H/.search", top);
+    deep_file = file;
+    uint32_t id = 0;
+    struct agent_grant g;
+    int err = agent_create("kbench-deep", e->uid, UID_ROOT, &id);
+    if (err == 0 && agent_grant_parse(grant_text, &g))
+        err = (int)agent_grant_add(id, &g, UID_ROOT) > 0 ? 0 : -EINVAL;
+    if (err < 0) {
+        kbench_fail(kb, "can't make the deep agent: %d", err);
+    } else if (fat) {
+        struct cred saved = cred_set_current((struct cred){ e->uid, e->gid, 0 });
+        kbench_time(kb, "fat_deep_user", open_deep, kb);
+        cred_set_current((struct cred){ e->uid, e->gid, id });
+        kbench_time(kb, "fat_deep_agent", open_deep, kb);
+        cred_set_current(saved);
+        err = vfs_mkdir(search);
+        if (err < 0) {
+            kbench_fail(kb, "can't make %s: %d", search, err);
+        } else {
+            cred_set_current((struct cred){ e->uid, e->gid, id });
+            kbench_time(kb, "fat_deep_agent_search", open_deep, kb);
+            cred_set_current((struct cred){ e->uid, e->gid, none });
+            kbench_time(kb, "fat_deep_agent_refused", open_deep_refused, kb);
+            cred_set_current(saved);
+            vfs_rmdir(search);
+        }
+    } else {
+        err = vfs_mkdir(search);
+        if (err < 0 && err != -EEXIST) {
+            kbench_fail(kb, "can't make %s: %d", search, err);
+        } else {
+            struct cred saved = cred_set_current((struct cred){ e->uid, e->gid, id });
+            kbench_time(kb, "ram_deep_agent_search", open_deep, kb);
+            cred_set_current(saved);
+            vfs_rmdir(search);
+        }
+    }
+    if (id != 0)
+        agent_remove(id, UID_ROOT);
+    deep_file = NULL;
+}
+
+/* The FAT volume (its entries are root's and readable by all), then the
+ * RAM file system's /tmp. */
+static void identity_cases(struct kbench_context *kb, const struct account_entry *e,
+                           uint32_t none)
+{
+    struct ktest_volume v;
+    int err = ktest_volume_make(&v, KTEST_FS_FAT32, "kbrecfat", 40u * 2048, FAT_MOUNT);
+    if (err == 0)
+        err = ktest_volume_mount(&v);
+    if (err == 0)
+        err = deep_tree(FAT_MOUNT);
+    if (err < 0)
+        kbench_fail(kb, "the FAT volume: %d", err);
+    else
+        deep_cases(kb, e, FAT_MOUNT, true, none);
+    ktest_volume_drop(&v);
+    struct cred owner = { e->uid, e->gid, 0 };
+    struct cred saved = cred_set_current(owner);
+    err = deep_tree(DIR);
+    cred_set_current(saved);
+    if (err < 0)
+        kbench_fail(kb, "the RAM tree: %d", err);
+    else
+        deep_cases(kb, e, DIR, false, none);
+    static const char *const parts[] = { "/H" DEEP "/file", "/H" DEEP, "/H/a/b/c/d",
+                                         "/H/a/b/c", "/H/a/b", "/H/a", "/H" };
+    char path[FILE_PATH_MAX];
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        ksnprintf(path, sizeof path, DIR "%s", parts[i]);
+        if (i == 0)
+            vfs_unlink(path);
+        else
+            vfs_rmdir(path);
+    }
+}
+
 /* The agent's cases: an owner account, the folders, the grants. */
 static void agent_cases(struct kbench_context *kb)
 {
@@ -187,6 +342,7 @@ static void agent_cases(struct kbench_context *kb)
         spawn_cred = owner;
         kbench_time(kb, "spawn_wait_hello_agent", spawn_hello, kb);
         spawn_agent = 0;
+        identity_cases(kb, &e, none);
     }
     cred_set_current(saved);
     if (none != 0)

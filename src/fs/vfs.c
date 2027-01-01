@@ -360,6 +360,69 @@ static int agent_check(struct filesystem *fs, const char *relative, const struct
     return c->agent == 0 ? 0 : agent_file_check(c, fs, relative, write);
 }
 
+/* Lock held: the driver is about to make, remove or move a name on fs.
+ * Counted (fs->names), so the private-name cache below forgets what it
+ * knew of this volume. Returns fs, to be written in the driver call's
+ * place: fs->ops->mkdir(touched(fs), ...). */
+static struct filesystem *touched(struct filesystem *fs)
+{
+    fs->names++;
+    return fs;
+}
+
+/*
+ * THE PRIVATE-NAME CACHE (audit 17 review M-2, K1702). Which private
+ * names (security/agent_private.h, bit k for name k) a folder holds, for
+ * a few folders, valid while the volume's mount (serial) and its names
+ * (fs->names, counted by touched()) stay what they were. A folder known
+ * to hold none costs vfs_private_alias_locked no driver call. Only an
+ * answer the driver gave is kept (no error), and an entry is only ever
+ * used for the same volume, mount and count: a name made, removed or
+ * moved anywhere on the volume makes every entry for it stale.
+ */
+#define PRIVATE_CACHE_SLOTS 16
+struct private_cache_entry {
+    const struct filesystem *fs;
+    uint64_t serial;
+    uint64_t names;
+    uint32_t mask;                      /* the private names present */
+    uint32_t length;                    /* of dir                    */
+    char     dir[FILE_PATH_MAX];
+};
+static struct private_cache_entry private_cache[PRIVATE_CACHE_SLOTS];
+static uint32_t private_cache_next;
+static struct spinlock private_cache_lock = SPINLOCK_INIT("private names");
+
+/* fs->lock held. The mask known for dir[0..length), or -1. */
+static int private_cache_get(const struct filesystem *fs, const char *dir, size_t length)
+{
+    int mask = -1;
+    uint64_t flags = spin_lock_irqsave(&private_cache_lock);
+    for (uint32_t i = 0; i < PRIVATE_CACHE_SLOTS && mask < 0; i++) {
+        const struct private_cache_entry *e = &private_cache[i];
+        if (e->fs == fs && e->serial == fs->serial && e->names == fs->names &&
+            e->length == length && memcmp(e->dir, dir, length) == 0)
+            mask = (int)e->mask;
+    }
+    spin_unlock_irqrestore(&private_cache_lock, flags);
+    return mask;
+}
+
+static void private_cache_put(const struct filesystem *fs, const char *dir, size_t length,
+                              uint32_t mask)
+{
+    uint64_t flags = spin_lock_irqsave(&private_cache_lock);
+    struct private_cache_entry *e = &private_cache[private_cache_next];
+    private_cache_next = (private_cache_next + 1) % PRIVATE_CACHE_SLOTS;
+    e->fs = fs;
+    e->serial = fs->serial;
+    e->names = fs->names;
+    e->mask = mask;
+    e->length = (uint32_t)length;
+    memcpy(e->dir, dir, length);
+    spin_unlock_irqrestore(&private_cache_lock, flags);
+}
+
 /*
  * Lock held. Is the entry at `a` the entry at `b` (both exist)? The
  * driver's own opens compared by identity, as the confined lookups do
@@ -404,16 +467,37 @@ static int same_entry_locked(struct filesystem *fs, const char *a, const char *b
  * Here the rule holds for what the spelling REACHES, on every file
  * system: for each part of the path, if its folder holds an entry of a
  * private name, and the part is spelled otherwise, the two are opened and
- * their identities compared. Where no private folder exists that is one
- * stat per part, and only agents pay it (agent_file_check).
+ * their identities compared.
+ *
+ * The cost (audit 17 review M-2, K1702): per part, whether its folder
+ * holds a private name - from the cache above, or else a driver stat of
+ * the name beside it, which walks from the volume's root (about depth^2/2
+ * folder lookups for a path `depth` parts deep, paid again only after a
+ * name on the volume changes); where a private folder exists, two stats
+ * and two opens besides, every time (FAT's identity is a node pointer,
+ * not kept over a close). Paid only by an agent, only when a grant would
+ * allow the operation (agent_file_check asks the grants first), and never
+ * on a file system with one name per entry (fs->one_name: ext4, ramfs,
+ * devfs, bootfs). The measured figures are in PLAN.md's K1702.
+ *
+ * Limits (review L1, L2, N2; K1703): the probes are the driver's real
+ * opens, so a damaged private folder (a FAT chain its open rejects)
+ * refuses the agent beside it, and a probe's last close may settle a kept
+ * size to the disk. Two FAT entries cross-linked to one cluster are two
+ * nodes, so not "the same": Search keeps its index in the home on the
+ * system disk, where a hostile volume is outside the threat model.
  */
 int vfs_private_alias_locked(struct filesystem *fs, const char *relative)
 {
+    if (fs->one_name)
+        return 0;                       /* a name reaches only itself */
     size_t count;
     const char *const *names = agent_private_names(&count);
     size_t length = strlen(relative);
     if (length >= FILE_PATH_MAX)
         return -ENAMETOOLONG;
+    if (count > 31)
+        return -EINVAL;                 /* the cache's mask holds 31: refused */
     char *beside = kmalloc(2 * FILE_PATH_MAX);  /* the private name's path */
     if (beside == NULL)
         return -ENOMEM;
@@ -436,10 +520,36 @@ int vfs_private_alias_locked(struct filesystem *fs, const char *relative)
         size_t parent = start;
         while (parent > 0 && relative[parent - 1] == '/')
             parent--;
-        for (size_t k = 0; k < count && result == 0; k++) {
+        /* Which private names the folder holds: known, or asked of the
+         * driver (one stat per name) and kept. */
+        int mask = private_cache_get(fs, relative, parent);
+        if (mask < 0) {
+            uint32_t found = 0;
+            for (size_t k = 0; k < count && result == 0; k++) {
+                size_t name_length = strlen(names[k]);
+                if (parent + 1 + name_length >= FILE_PATH_MAX)
+                    continue;           /* no such path can exist */
+                memcpy(beside, relative, parent);
+                size_t n = parent;
+                if (n > 0)
+                    beside[n++] = '/';
+                memcpy(beside + n, names[k], name_length + 1);
+                struct file_info info;
+                int err = fs->ops->stat(fs, beside, &info);
+                if (err == 0)
+                    found |= 1u << k;
+                else if (err != -ENOENT && err != -ENOTDIR)
+                    result = err;       /* can't tell: the caller refuses */
+            }
+            if (result < 0)
+                break;
+            mask = (int)found;
+            private_cache_put(fs, relative, parent, found);
+        }
+        for (size_t k = 0; k < count && result == 0 && mask != 0; k++) {
+            if (!(mask & (1 << k)))
+                continue;               /* no private folder of this name here */
             size_t name_length = strlen(names[k]);
-            if (parent + 1 + name_length >= FILE_PATH_MAX)
-                continue;               /* no such path can exist */
             memcpy(beside, relative, parent);
             size_t n = parent;
             if (n > 0)
@@ -448,9 +558,9 @@ int vfs_private_alias_locked(struct filesystem *fs, const char *relative)
             struct file_info info;
             int err = fs->ops->stat(fs, beside, &info);
             if (err == -ENOENT || err == -ENOTDIR)
-                continue;               /* no private folder here */
+                continue;
             if (err < 0) {
-                result = err;           /* can't tell: the caller refuses */
+                result = err;
                 break;
             }
             struct file_info mine;
@@ -728,6 +838,8 @@ void vfs_filesystem_init(struct filesystem *fs, const struct fs_ops *ops,
     fs->read_only = false;
     fs->unnamed_files = false;
     fs->ignore_case = false;
+    fs->one_name = false;               /* the driver says so, if it can */
+    fs->names = 0;
     fs->volume_serial = 0;
     fs->open_files = 0;
     fs->users = 0;
@@ -1506,7 +1618,8 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
             err = check_planted(fs, relative, &there, &cred);
     }
     if (err == 0)
-        err = fs->ops->open(fs, relative, driver_flags, file);
+        err = fs->ops->open((driver_flags & FILE_CREATE) ? touched(fs) : fs, relative,
+                            driver_flags, file);
     if (err == 0 && creating && (flags & FILE_PRIVATE) && fs->ops->chmod != NULL &&
         file->type == FILE_TYPE_FILE) {
         /* Still under the lock that made it: nobody else has opened it.
@@ -1517,7 +1630,7 @@ static int open_at(const char *path, unsigned flags, const struct beneath *b,
         if (m < 0 && m != -ENOSYS) {
             fs->ops->close(file);
             if (fs->ops->unlink != NULL)
-                fs->ops->unlink(fs, relative);
+                fs->ops->unlink(touched(fs), relative);
             err = m;
         }
     }
@@ -1631,7 +1744,8 @@ int vfs_open_for_cache(struct vfs_file *file, bool write, struct vfs_file **out,
          * now. One for writing counts in the write-access table, as any
          * open that writes (it takes over from a program's: K372). */
         mutex_lock(&fs->lock);
-        err = fs->ops->open(fs, relative, reader->flags, reader);
+        err = fs->ops->open((reader->flags & FILE_CREATE) ? touched(fs) : fs, relative,
+                            reader->flags, reader);
         if (err == 0) {
             fs->open_files++;
             if (reader->type != FILE_TYPE_FILE ||
@@ -2102,13 +2216,13 @@ int vfs_lstat(const char *path, struct file_info *out)
  * keeps no modes (FAT, exFAT: -ENOSYS, or no chmod) makes it as always. */
 static int mkdir_locked(struct filesystem *fs, const char *relative, unsigned flags)
 {
-    int err = fs->ops->mkdir(fs, relative);
+    int err = fs->ops->mkdir(touched(fs), relative);
     if (err < 0 || !(flags & FILE_PRIVATE) || fs->ops->chmod == NULL)
         return err;
     int m = fs->ops->chmod(fs, relative, 0700);
     if (m < 0 && m != -ENOSYS) {
         if (fs->ops->rmdir != NULL)
-            fs->ops->rmdir(fs, relative);
+            fs->ops->rmdir(touched(fs), relative);
         return m;
     }
     return 0;
@@ -2186,7 +2300,7 @@ static int unlink_once(const char *path)
     return NAME_OP(path, NOFOLLOW, true,
                    *relative == '\0'                                      ? -EISDIR
                    : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
-                   : fs->ops->unlink(fs, relative));
+                   : fs->ops->unlink(touched(fs), relative));
 }
 
 int vfs_unlink(const char *path)
@@ -2209,7 +2323,7 @@ static int rmdir_once(const char *path)
                    *relative == '\0' || holds_bind_root(fs, relative) ||
                    holds_mount_point_dir(fs, relative)                     ? -EBUSY
                    : (err = CALLER_MAY(check_remove(fs, relative, &cred))) < 0 ? err
-                   : fs->ops->rmdir(fs, relative));
+                   : fs->ops->rmdir(touched(fs), relative));
 }
 
 int vfs_rmdir(const char *path)
@@ -2694,7 +2808,7 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
      * was - checked here, under the volume's lock, so nothing can come in
      * between the check and the replace (K2, I5). */
     if (err == -ENOENT)
-        return (opts->flags & FILE_REPLACE_EXPECT) ? -ESTALE : fs->ops->rename(fs, from, to);
+        return (opts->flags & FILE_REPLACE_EXPECT) ? -ESTALE : fs->ops->rename(touched(fs), from, to);
     if (err < 0)
         return err;
     /* NOFOLLOW: `to` was not followed, so a link is seen as itself. */
@@ -2713,7 +2827,7 @@ static int replace_locked(struct filesystem *fs, const char *from, const char *t
         if (err < 0)
             return err;
     }
-    return fs->ops->replace != NULL ? fs->ops->replace(fs, from, to) : -ENOSYS;
+    return fs->ops->replace != NULL ? fs->ops->replace(touched(fs), from, to) : -ENOSYS;
 }
 
 static int rename_once(const char *from, const char *to, const struct replace_opts *replace)
@@ -2824,7 +2938,7 @@ static int rename_in(struct filesystem *fa, const char *rel_a, const char *rel_b
         if (err == 0)
             err = same               ? same_name_locked(fa, rel_a, replace)
                 : replace != NULL    ? replace_locked(fa, rel_a, rel_b, &cred, replace)
-                                     : fa->ops->rename(fa, rel_a, rel_b);
+                                     : fa->ops->rename(touched(fa), rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
     return err;
@@ -2843,7 +2957,7 @@ int vfs_symlink(const char *target, const char *path)
                    *relative == '\0'                                      ? -EEXIST
                    : fs->ops->symlink == NULL                             ? -EPERM
                    : (err = CALLER_MAY(check_create(fs, relative, &cred))) < 0 ? err
-                   : fs->ops->symlink(fs, relative, target));
+                   : fs->ops->symlink(touched(fs), relative, target));
 }
 
 /* Lock held: readlink's checks and the driver call. */
@@ -2937,7 +3051,7 @@ int vfs_link(const char *existing, const char *path)
         if (err == 0)
             err = security_store_guard(fa, rel_b);
         if (err == 0)
-            err = fa->ops->link(fa, rel_a, rel_b);
+            err = fa->ops->link(touched(fa), rel_a, rel_b);
         mutex_unlock(&fa->lock);
     }
     release(fb);
@@ -3652,7 +3766,8 @@ static int remove_beneath_once(struct vfs_file *base, const char *path, bool dir
                 err = link ? still_a_link_locked(fs, relative, expect)
                            : still_expected_locked(fs, relative, expect);
             if (err == 0)
-                err = dir ? fs->ops->rmdir(fs, relative) : fs->ops->unlink(fs, relative);
+                err = dir ? fs->ops->rmdir(touched(fs), relative)
+                          : fs->ops->unlink(touched(fs), relative);
             mutex_unlock(&fs->lock);
         }
         release(fs);
@@ -3783,7 +3898,7 @@ static int symlink_beneath_fn(struct filesystem *fs, const char *relative, const
     if (fs->ops->symlink == NULL)
         return -EPERM;
     int err = cred_is_root(c) ? 0 : check_create(fs, relative, c);
-    return err < 0 ? err : fs->ops->symlink(fs, relative, target);
+    return err < 0 ? err : fs->ops->symlink(touched(fs), relative, target);
 }
 
 int vfs_symlink_beneath(struct vfs_file *base, const char *path, const char *target)
@@ -4113,7 +4228,8 @@ int vfs_place(const char *path, char *real_out, struct filesystem **fs_out,
     return err;
 }
 
-int vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out)
+static int file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out,
+                      int *alias_out)
 {
     if (file->path == NULL)
         return -EINVAL;
@@ -4130,11 +4246,25 @@ int vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_o
     } else {
         mutex_lock(&fs->lock);
         *serial_out = fs->serial;
+        if (alias_out != NULL)
+            *alias_out = vfs_private_alias_locked(fs, relative);
         mutex_unlock(&fs->lock);
         strlcpy(relative_out, relative, FILE_PATH_MAX);
     }
     release(fs);
     return err;
+}
+
+int vfs_file_place(struct vfs_file *file, char *relative_out, uint64_t *serial_out)
+{
+    return file_place(file, relative_out, serial_out, NULL);
+}
+
+int vfs_file_place_private(struct vfs_file *file, char *relative_out, uint64_t *serial_out,
+                           int *alias_out)
+{
+    *alias_out = -EIO;                  /* no place, no verdict: refused */
+    return file_place(file, relative_out, serial_out, alias_out);
 }
 
 void vfs_init(void)

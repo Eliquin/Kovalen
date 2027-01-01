@@ -387,6 +387,53 @@ KTEST(agent_grant_never_covers_the_search_index)
  * creating inside, renaming it away - while a real folder "SEARCH" beside
  * it (another entry) and the rest of IN stay the agent's. exFAT, with no
  * aliases, is the control: there "SEARCH~1" is simply not there. */
+/* How many of agent `id`'s records say `words` (with `right`, if not 0)? */
+static long detail_count(uint32_t id, const char *words, uint32_t right)
+{
+    struct agent_record *r = kmalloc(sizeof *r * AGENT_RECORDS_KEPT);
+    if (r == NULL)
+        return -1;
+    long n = agent_records_copy(id, r, AGENT_RECORDS_KEPT, 0);
+    long found = 0;
+    for (long i = 0; i < n; i++)
+        found += strstr(r[i].detail, words) != NULL && (right == 0 || r[i].right == right);
+    kfree(r);
+    return found;
+}
+
+/* Audit 17 review M1 (K1691): a handle the person's own program opened
+ * through the alias, handed to the agent through a port or left to its
+ * program at a start, is judged like the agent's own open: refused. */
+static void alias_handles(struct ktest_context *ktest_ctx, const struct fixture *f, uint32_t id,
+                          const char *in)
+{
+    char path[128];
+    struct vfs_file *alias = NULL, *plain = NULL;
+    struct cred saved = cred_set_current(f->owner);
+    ksnprintf(path, sizeof path, "%s/SEARCH~1/index", in);
+    int opened = vfs_open(path, FILE_READ, &alias);
+    ksnprintf(path, sizeof path, "%s/other/index", in);
+    int opened_plain = vfs_open(path, FILE_READ, &plain);
+    cred_set_current(saved);
+    KCHECK_EQ(opened, 0);
+    KCHECK_EQ(opened_plain, 0);
+    const char *words = "a handle to the person's alone";
+    long before = detail_count(id, words, 0);
+    if (opened == 0) {
+        KCHECK_EQ(agent_received_handle_check(id, &alias->object, RIGHT_READ), -EACCES);
+        KCHECK_EQ(detail_count(id, words, 0), before + 1);
+        KCHECK_EQ(agent_inherited_handle_check(id, false, 0, &alias->object, RIGHT_READ),
+                  -EACCES);
+        KCHECK_EQ(detail_count(id, words, 0), before + 2);
+        vfs_close(alias);
+    }
+    if (opened_plain == 0) {             /* the rest of IN still goes */
+        KCHECK_EQ(agent_received_handle_check(id, &plain->object, RIGHT_READ), 0);
+        KCHECK_EQ(agent_inherited_handle_check(id, false, 0, &plain->object, RIGHT_READ), 0);
+        vfs_close(plain);
+    }
+}
+
 static void alias_case(struct ktest_context *ktest_ctx, enum ktest_fs kind, const char *mount)
 {
     struct fixture f;
@@ -432,15 +479,42 @@ static void alias_case(struct ktest_context *ktest_ctx, enum ktest_fs kind, cons
      * show the rule; the record below says it decided.) */
     static const char *const aliases[] = { "SEARCH~1", "search~1", "Search~1" };
     int want = kind == KTEST_FS_FAT32 ? -EACCES : -ENOENT;
+    const char *other_name = "another name for it";
     for (size_t i = 0; i < sizeof aliases / sizeof aliases[0]; i++) {
         ksnprintf(path, sizeof path, "%s/%s/index", in, aliases[i]);
         KCHECK_EQ(open_as(&f, id, path, FILE_READ), want);
+        /* A write asks the agents' rule before the volume's modes: the
+         * write's own record shows the rule decided (review L3). */
+        long writes = detail_count(id, other_name, AGENT_RIGHT_WRITE);
         KCHECK_EQ(open_as(&f, id, path, FILE_WRITE), want);
         ksnprintf(path, sizeof path, "%s/%s/new", in, aliases[i]);
         KCHECK_EQ(open_as(&f, id, path, FILE_WRITE | FILE_CREATE), want);
+        if (kind == KTEST_FS_FAT32)
+            KCHECK(detail_count(id, other_name, AGENT_RIGHT_WRITE) >= writes + 2);
         ksnprintf(path, sizeof path, "%s/%s", in, aliases[i]);
         KCHECK_EQ(open_as(&f, id, path, FILE_READ | FILE_DIRECTORY), want);
     }
+    /* A confined lookup below a handle on IN (FILE_BENEATH_OPEN). */
+    {
+        struct cred saved = cred_set_current((struct cred){ f.uid, f.gid, id });
+        struct vfs_file *base = NULL, *found = NULL;
+        int opened = vfs_open(in, FILE_READ | FILE_DIRECTORY, &base);
+        KCHECK_EQ(opened, 0);
+        if (opened == 0) {
+            int err = vfs_open_beneath(base, "SEARCH~1/index", FILE_READ, &found);
+            if (err == 0)
+                vfs_close(found);
+            KCHECK_EQ(err, want);
+            err = vfs_open_beneath(base, "other/index", FILE_READ, &found);
+            if (err == 0)
+                vfs_close(found);
+            KCHECK_EQ(err, 0);
+            vfs_close(base);
+        }
+        cred_set_current(saved);
+    }
+    if (kind == KTEST_FS_FAT32)
+        alias_handles(ktest_ctx, &f, id, in);
     /* Moved away under another name it would be an ordinary folder. */
     ksnprintf(path, sizeof path, "%s/SEARCH~1", in);
     ksnprintf(to, sizeof to, "%s/taken", in);
@@ -461,6 +535,58 @@ static void alias_case(struct ktest_context *ktest_ctx, enum ktest_fs kind, cons
         ksnprintf(path, sizeof path, "%s/SEARCH~1/index", in);
         KCHECK_EQ(open_as(&f, 0, path, FILE_READ), 0);
     }
+    /* Deeper (IN/other/.search), and at the volume's root: a private
+     * folder whose parent is the file system's root (review L3). */
+    ksnprintf(path, sizeof path, "%s/other/.search", in);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+    ksnprintf(path, sizeof path, "%s/.search", mount);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+    static const char *const deeper[] = { "IN/other/.search/index", ".search/index" };
+    for (size_t i = 0; i < 2; i++) {
+        ksnprintf(path, sizeof path, "%s/%s", mount, deeper[i]);
+        struct vfs_file *file;
+        int made = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+        KCHECK_EQ(made, 0);
+        if (made == 0)
+            vfs_close(file);
+    }
+    ksnprintf(grant, sizeof grant, "read %s", mount);
+    KCHECK(grant_text(id, grant) > 0);
+    ksnprintf(path, sizeof path, "%s/IN/other/index", mount);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), 0);
+    long before = detail_count(id, other_name, AGENT_RIGHT_READ);
+    ksnprintf(path, sizeof path, "%s/IN/other/SEARCH~1/index", mount);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), want);
+    ksnprintf(path, sizeof path, "%s/SEARCH~1/index", mount);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), want);
+    if (kind == KTEST_FS_FAT32)
+        KCHECK(detail_count(id, other_name, AGENT_RIGHT_READ) >= before + 2);
+    /* The private-name cache (K1702) forgets a folder once a name on the
+     * volume moves: IN/third read (kept as holding none), then a folder
+     * in it renamed to .search - its alias is refused at once. (The
+     * mkdir above did the same for IN/other, read before it.) */
+    ksnprintf(path, sizeof path, "%s/third", in);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+    ksnprintf(path, sizeof path, "%s/third/later", in);
+    KCHECK_EQ(vfs_mkdir(path), 0);
+    static const char *const third[] = { "third/index", "third/later/index" };
+    for (size_t i = 0; i < 2; i++) {
+        ksnprintf(path, sizeof path, "%s/%s", in, third[i]);
+        struct vfs_file *file;
+        int made = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &file);
+        KCHECK_EQ(made, 0);
+        if (made == 0)
+            vfs_close(file);
+    }
+    ksnprintf(path, sizeof path, "%s/third/index", in);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), 0);
+    ksnprintf(path, sizeof path, "%s/third/later/index", in);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), 0);
+    ksnprintf(path, sizeof path, "%s/third/later", in);
+    ksnprintf(to, sizeof to, "%s/third/.search", in);
+    KCHECK_EQ(vfs_rename(path, to), 0);
+    ksnprintf(path, sizeof path, "%s/third/SEARCH~1/index", in);
+    KCHECK_EQ(open_as(&f, id, path, FILE_READ), want);
     KCHECK_EQ(agent_remove(id, UID_ROOT), 0);
     ktest_volume_drop(&v);
     teardown();
