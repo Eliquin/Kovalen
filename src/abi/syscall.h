@@ -203,7 +203,7 @@ enum syscall_number {
     SYS_FUTEX           = 72, /* (uint32_t op = FUTEX_*, uint32_t *address, a, b) -> see abi/thread.h */
     /* Execution control, the security log and the protected security
      * service (abi/security.h, src/security/). */
-    SYS_SECURITY        = 73, /* (uint32_t op = SECURITY_*, a, b, c)     -> see abi/security.h */
+    SYS_SECURITY        = 73, /* (uint32_t op = SECURITY_* or AGENT_*, a, b, c, d) -> abi/security.h, abi/agent.h */
     /* Priorities, suspend and resume (abi/thread.h): owner or root;
      * only root raises a program above normal. */
     SYS_SCHED           = 74, /* (uint32_t op = SCHED_*, int64_t pid, a)  -> see abi/thread.h */
