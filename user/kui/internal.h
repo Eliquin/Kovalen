@@ -101,6 +101,18 @@ struct kui_edit {
     uint32_t pending;                   /* edit messages not yet taken        */
     bool     dirty;                     /* a spin box: typed, not yet sent    */
     bool     secret;                    /* a password: wiped, never copied    */
+    uint64_t lent;                      /* K1344: ui->spent_epoch + 1 while a
+                                           taken message's text points into
+                                           `text` (0: none)                  */
+};
+
+/* K1344: an edit buffer a taken message's text points into, set aside
+ * when kui_act_text had to replace the text before the promise was over
+ * (struct kui_ui spent_blocks); wiped and freed with `spent`. */
+struct kui__spent_block {
+    struct kui__spent_block *next;
+    char    *bytes;
+    uint32_t cap;
 };
 
 /* A text kept for a message (struct kui_ui msg_copy). */
@@ -291,6 +303,11 @@ struct kui_ui {
      * kui_end, as long as kui_msg.text is promised to stay. */
     struct kui__text_copy *msg_copy[KUI_MAX_MESSAGES];
     struct kui__text_copy *spent;
+    /* K1344: the edit buffers taken messages still point into, set aside
+     * by kui_act_text, and the count of free_spent calls (a taken text is
+     * good while its edit's `lent` is this + 1) */
+    struct kui__spent_block *spent_blocks;
+    uint64_t spent_epoch;
     /* agents (TK8a): the window's switch, the last refusal's words, the
      * watcher of every agent's action */
     enum kui_agents agents;
@@ -337,6 +354,11 @@ void kui__copy_free(struct kui__text_copy *copy);
 int32_t kui__live_text_slot(const struct kui_ui *ui, kui_id element);
 void kui__keep_text(struct kui_ui *ui, int32_t slot, struct kui__text_copy *copy);
 bool kui__post_owned(struct kui_ui *ui, const struct kui_msg *m, struct kui__text_copy *copy);
+/* K1344: before kui_act_text replaces e's text with `need` bytes, the
+ * buffer a taken message's text points into is set aside until the
+ * promise is over and e gets a new one that holds them (0), or -ENOMEM
+ * (nothing changed). */
+int kui__edit_lend_check(struct kui_ui *ui, struct kui_edit *e, uint32_t need);
 
 /* Container n's scroll bar as a kui_scrollbar (pixels; its hot part and
  * drag from ui->bar when it is ui->bar_node's): false when n doesn't
@@ -400,6 +422,13 @@ void kui__app_end_tasks(kui_app *app);
  * the windows before it waits, so a task stuck in I/O leaves no frozen
  * window on the screen). */
 void kui__app_cancel_tasks(kui_app *app);
+/* K1341: the id of a task whose work hasn't returned yet (and its
+ * message number in *msg), or 0 when every task's has. kui_run waits for
+ * them at most KUI__TASK_END_MS after asking them to stop, then ends the
+ * whole process: a worker may still be using the program's data, so kui
+ * must neither free the app under it nor return to the program. */
+int kui__app_task_stuck(const kui_app *app, uint32_t *msg);
+#define KUI__TASK_END_MS 5000u
 
 /* 1.1, asking the window (app.c; kui_run carries them out). Each change
  * to the title or a tray icon raises its serial, so the runner sends only

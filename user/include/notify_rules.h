@@ -19,6 +19,13 @@
  * '/'. Missing means allowed. Settings writes them (person-only); the
  * desktop reads them when a notification comes.
  *
+ * BREAKING THROUGH (K1320): section [urgent], the same keys, true when
+ * the person lets that app's URGENT live islands (WM_ISLAND_URGENT) pop
+ * up during Do Not Disturb. Missing means no - the person's quiet wins.
+ * Never for an agent's program (docs/AI.md 3.1: an agent doesn't decide
+ * when to interrupt the person), never past "show pop-ups" off, and only
+ * the urgent kind: an app's ordinary notifications stay quiet.
+ *
  * THE RECORD: what each sender sent - how many shown, how many dropped
  * because the person switched it off, and when the last came - so the
  * page can list "every app that sends notifications" honestly, and an
@@ -42,6 +49,7 @@
 
 #define NOTIFY_DOMAIN          "notifications"
 #define NOTIFY_SECTION_APPS    "apps"
+#define NOTIFY_SECTION_URGENT  "urgent"     /* K1320: may break through DND  */
 #define NOTIFY_RECORD_DOMAIN   "notifyrecord"
 #define NOTIFY_SUBJECT_MAX     48       /* with its '\0' (STATS_SUBJECT_MAX)  */
 #define NOTIFY_KEY_SIZE        18       /* "s" + 16 hex + '\0'                */
@@ -103,6 +111,9 @@ struct settings;
 /* May `subject` send notifications? (The switches' file; NULL or a
  * missing key: yes.) */
 bool notify_app_allowed(struct settings *switches, const char *subject);
+/* May `subject`'s urgent islands break through Do Not Disturb (K1320)?
+ * (NULL or a missing key: no.) */
+bool notify_app_breaks_through(struct settings *switches, const char *subject);
 /* The record as the file has it (entries checked: notify_record_put).
  * The record is emptied first. */
 void notify_record_load(struct settings *file, struct notify_record *r);

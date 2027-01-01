@@ -1139,6 +1139,9 @@ int  calendar_snoozed(void);
 void calendar_scene_remind(struct cal_event *e, int64_t day, int64_t now);
 void calendar_scene_snoozes(int64_t now);
 void calendar_scene_end(void);
+/* K1321: the snoozes kept in desktop.conf - written, read back, late and
+ * damaged lines dropped - checked in `set` (`desktop --selftest saving`). */
+void calendar_snoozes_selftest(struct settings *set);
 
 /* A pop-up menu: items with a label (NULL = separator); `chosen` gets
  * the item's index. Opens with its corner at (x, y), kept on screen. */

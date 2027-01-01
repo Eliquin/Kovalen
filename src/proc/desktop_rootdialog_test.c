@@ -37,7 +37,10 @@
  * app's program and a test switch ("/bin/files --selftest") are refused in
  * the window before anything is asked (-EPERM, exit 13; no secure screen),
  * nothing started. Each refusal (whole, with its rule, never as a password
- * try) and the start are in the security log.
+ * try) and the start are in the security log. Last (K1363) an install of
+ * a package that isn't there: the desktop doesn't open it itself; the
+ * dialog shows its refusal, asks nothing, and the program hears -EIO. (Run
+ * first, it left the next dialog unable to ask: PLAN.md K1520.)
  *
  * Root's password: each test that sets its own puts "toor" back at the
  * end. Not only when root had the built-in one: putting "toor" back makes
@@ -519,6 +522,9 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
     struct process *desktop = start_desktop();
     session_test_desktop_pid(desktop != NULL ? process_pid(desktop) : 0);
     int64_t pids[16];
+    bool missing_shown = false;         /* K1363's step, after the others */
+    int64_t missing_screen = 1;
+    int missing_code = -1;
 
     /* Refused in the window before anything is asked: a path trick, an
      * installed app's program, an allowed program with a test switch. No
@@ -580,6 +586,20 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
         follow_events(&followed);
     }
     kill_root_started();
+
+    /* K1363: an install of a package the person can't read (none there)
+     * is not refused by the desktop at once (it no longer opens the file
+     * on its screen's thread): the dialog shows, reads it as the person,
+     * says why it can't be installed, asks nothing (no secure screen);
+     * Esc closes it and the program hears -EIO (exit 11). */
+    if (desktop != NULL) {
+        follow_events(&followed);       /* the steps above; none from this one */
+        struct process *asking = ask("1", "/tmp/kt-no-such-package.kapp", false);
+        missing_shown = asking != NULL && dialog_up();
+        missing_screen = session_secure_test_screen_pid();
+        tap(KEY_ESCAPE);
+        missing_code = finish(asking, 10000);
+    }
     for (int i = 0; i < 50 && portals_alive() > 0; i++)
         thread_sleep_ms(100);
     int portals = portals_alive();
@@ -619,6 +639,9 @@ KTEST(desktop_root_dialog_runs_a_system_program_as_root)
 
     KCHECK(password_set);
     KCHECK(desktop != NULL);
+    KCHECK(missing_shown);
+    KCHECK_EQ(missing_screen, 0);
+    KCHECK_EQ(missing_code, 11);
     for (size_t i = 0; i < 3; i++) {
         KCHECK(refused_shown[i]);
         KCHECK_EQ(refused_screen[i], 0);    /* nothing asked */

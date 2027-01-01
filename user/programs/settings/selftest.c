@@ -1874,6 +1874,14 @@ static bool allowed_on_disk(const char *folder, const char *subject)
     return on;
 }
 
+static bool breaks_on_disk(const char *folder, const char *subject)
+{
+    struct settings *s = settings_open_in(folder, NOTIFY_DOMAIN);
+    bool on = notify_app_breaks_through(s, subject);
+    settings_close(s);
+    return on;
+}
+
 static void test_notifications(void)
 {
     static const char folder[] = "/tmp/settings-notify-test";
@@ -1893,6 +1901,13 @@ static void test_notifications(void)
     page_notifications.update(4 + 0, 0, NULL);              /* ID_APP + 0, off */
     CHECK(!allowed_on_disk(folder, "bin:files"));
     CHECK(allowed_on_disk(folder, "app:chatty"));
+    /* K1320: chatty's urgent ones let through Do Not Disturb (ID_URGENT,
+     * ID_APP + NOTIFY_SENDERS_MAX, + its row); off by default */
+    CHECK(!breaks_on_disk(folder, "app:chatty"));
+    page_notifications.update(4 + NOTIFY_SENDERS_MAX + 1, 1, NULL);
+    CHECK(breaks_on_disk(folder, "app:chatty"));
+    CHECK(!breaks_on_disk(folder, "bin:files"));
+    page_notifications.update(4 + NOTIFY_SENDERS_MAX + 40, 1, NULL);   /* no such row */
     /* the record forgets Files: still listed, to be switched on again */
     memset(&r, 0, sizeof r);
     CHECK_EQ(notify_record_note(&r, "app:chatty", false, 300), 0);
@@ -1922,6 +1937,17 @@ static void test_notifications(void)
     CHECK_EQ(notifications_page_senders(), 1);              /* the record's only */
     page_notifications.update(4 + 40, 0, NULL);             /* no such row */
     CHECK(allowed_on_disk(folder, "app:chatty"));
+    /* K1320: the record lets chatty go: still listed while its urgent ones
+     * are let through (no grant out of sight); switched off, it goes */
+    memset(&r, 0, sizeof r);
+    CHECK_EQ(notify_record_note(&r, "bin:files", true, 400), 0);
+    write_record(folder, &r);
+    page_notifications.enter();
+    CHECK_EQ(notifications_page_senders(), 2);
+    page_notifications.update(4 + NOTIFY_SENDERS_MAX + 1, 0, NULL);    /* chatty, put back */
+    CHECK(!breaks_on_disk(folder, "app:chatty"));
+    page_notifications.enter();
+    CHECK_EQ(notifications_page_senders(), 1);
     notifications_page_use(NULL);
     (void)delete_tree(folder, &rep, NULL);
 }

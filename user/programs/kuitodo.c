@@ -5,6 +5,7 @@
  *   kuitodo --selftest   the same app without a screen: clicks, undo; exit 0 when all is well
  *   kuitodo --window-test  in a window, driven by the kernel test's keys
  *   kuitodo --exit-test    in a window, quits with a task still working
+ *   kuitodo --stuck-test   in a window, quits with a task that never returns
  */
 #include "kovalen.h"
 #include "kui_examples.h"
@@ -156,8 +157,42 @@ static void et_update(kui_app *app, void *state, const struct kui_msg *m, void *
         todo_update(app, state, m, user);
 }
 
+/* --stuck-test (src/proc/kuitest_test.c; K1341): the app quits (code 7)
+ * while a task never returns and never asks whether it should stop (as
+ * one blocked in I/O). kui_run must end the process itself with code 7
+ * within its limit (KUI__TASK_END_MS), not wait for ever and not return
+ * here (main would then end with 3). */
+static int64_t st_work(void *data, const kui_task *task)
+{
+    (void)data;
+    (void)task;
+    for (;;)
+        sleep_ms(1000);
+    return 0;
+}
+
+static void st_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    if (m->msg == ET_GO) {
+        kui_quit(app, kui_task_start(app, ET_DONE, st_work, NULL) > 0 ? 7 : 1);
+        return;
+    }
+    if (m->msg != ET_DONE)
+        todo_update(app, state, m, user);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--stuck-test") == 0) {
+        todo_start(&wt_state);
+        struct kui_app_def def = { .size = sizeof def, .title = "To do - stuck test",
+                                   .state = &wt_state, .state_size = sizeof wt_state,
+                                   .view = todo_view, .update = st_update, .setup = et_setup,
+                                   .width = 320, .height = 240 };
+        int code = kui_run_app(&def);
+        printf("kuitodo: stuck test: kui_run returned %d\n", code);
+        return 3;
+    }
     if (argc == 2 && strcmp(argv[1], "--exit-test") == 0) {
         todo_start(&wt_state);
         struct kui_app_def def = { .size = sizeof def, .title = "To do - exit test",

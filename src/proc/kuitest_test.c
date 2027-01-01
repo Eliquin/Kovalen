@@ -3,7 +3,8 @@
  * --selftest` (user/programs/kuitest.c), and the two example apps'
  * self-tests (kuicounter, kuitodo: TK3), the toolkit's benchmarks
  * once, quickly (kuibench --selftest: TK8s), and kui_run's end with a
- * task still working (kuitodo --exit-test: audit 15, X14).
+ * task still working (kuitodo --exit-test: audit 15, X14) or one that
+ * never stops (kuitodo --stuck-test: K1341).
  *
  * kuitest reads the shipped themes from /res/themes, draws the toolkit's
  * sample window in the dark and light themes at 100% and 150% with the
@@ -235,4 +236,55 @@ KTEST(the_toolkit_closes_its_windows_before_waiting_for_tasks)
     process_set_foreground(0);
     process_release(desktop);
     vfs_unlink("/tmp/kuitodo.exited");
+}
+
+/* K1341: kui_run's end with a task whose work never returns and never asks
+ * whether to stop (as one blocked in I/O): `kuitodo --stuck-test` quits
+ * with 7. kui_run waits KUI__TASK_END_MS (5 s) for the task, then ends the
+ * process itself with that code - before the fix it waited for ever (the
+ * process killed here at 25 s), and it must not return to main either
+ * (which would end with 3). */
+KTEST(the_toolkit_ends_a_program_whose_task_never_stops)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    static const char *const desktop_argv[] = { "desktop" };
+    struct process *desktop;
+    KCHECK_EQ(process_spawn_flags("desktop", desktop_argv, 1, NULL, "/", SPAWN_FOREGROUND,
+                                  &desktop), 0);
+    if (desktop == NULL)
+        return;
+    for (int i = 0; i < 200; i++) {     /* until it publishes its port */
+        struct port *port = port_lookup("desktop");
+        if (port != NULL) {
+            kobject_put(&port->object);
+            break;
+        }
+        thread_sleep_ms(50);
+    }
+    static const char *const argv[] = { "kuitodo", "--stuck-test" };
+    struct process *app = NULL;
+    KCHECK_EQ(process_spawn("kuitodo", argv, 2, NULL, &app), 0);
+    int code = -1;
+    uint64_t took = 0;
+    if (app != NULL) {
+        uint64_t started = timer_uptime_ms();
+        if (process_wait(app, &code, false, timer_deadline_ms(25000)) != 0) {
+            process_kill(app);
+            process_wait(app, &code, false, WAIT_FOREVER);
+            code = -1;
+        }
+        took = timer_uptime_ms() - started;
+        process_release(app);
+    }
+    process_kill(desktop);
+    int desktop_code;
+    process_wait(desktop, &desktop_code, false, timer_deadline_ms(5000));
+    process_set_foreground(0);
+    process_release(desktop);
+    if (code != 7)
+        kprintf("kuitodo --stuck-test: exit code %d after %llu ms\n", code,
+                (unsigned long long)took);
+    KCHECK_EQ(code, 7);
+    KCHECK(took >= 5000);               /* the task had its time */
 }

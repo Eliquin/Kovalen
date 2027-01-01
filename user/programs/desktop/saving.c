@@ -197,6 +197,9 @@ int saving_selftest(void)
     desktop.now += SAVE_DELAY_MS;
     CHECK(desk_save_tick() == UINT64_MAX && sv.saves == 0, "nothing saved twice");
 
+    /* K1321: the calendar's snoozes kept in desktop.conf */
+    calendar_snoozes_selftest(desktop.settings);
+
     settings_close(desktop.settings);
     desktop.settings = saved_settings;
     desktop.system = saved_system;
