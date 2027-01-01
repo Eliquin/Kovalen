@@ -208,10 +208,12 @@ static void row_end(struct help_row *row)
     printf("\n");
 }
 
-static void list_group(enum help_group g, unsigned indent)
+/* The group's commands on rows; `label` before the first (the group's
+ * name in the list of groups, nothing under `help GROUP`'s own line). */
+static void list_group(enum help_group g, const char *label, unsigned indent)
 {
     struct help_row row;
-    row_start(&row, help_group_name(g), indent);
+    row_start(&row, label, indent);
     for (size_t i = 0; i < COMMAND_INDEX_COUNT; i++)
         if (command_index[i].group == g)
             row_word(&row, command_index[i].name);
@@ -225,7 +227,7 @@ static void list_groups(void)
         for (size_t i = 0; i < COMMAND_INDEX_COUNT && !any; i++)
             any = command_index[i].group == (enum help_group)g;
         if (any)                            /* every group has commands today */
-            list_group((enum help_group)g, 14);
+            list_group((enum help_group)g, help_group_name((enum help_group)g), 14);
     }
 }
 
@@ -285,7 +287,7 @@ static int help_about(const char *word)
     enum help_group g = help_group_parse(word);
     if (g != HELP_GROUP_NONE) {
         printf("%s: %s\n", help_group_name(g), help_group_about(g));
-        list_group(g, 4);
+        list_group(g, "", 4);
         printf("'help NAME' (or 'NAME --help') says how to use one.\n");
         return 0;
     }
