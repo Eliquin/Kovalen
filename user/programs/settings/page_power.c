@@ -229,7 +229,9 @@ static void view(kui_ui *ui)
 
     /* The lid. */
     part_heading(ui, "Lid");
-    part_card_open(ui, "lid");
+    /* The person's alone (audit 17): a closed lid that does nothing (or
+     * shuts down) is a physical surprise. */
+    part_card_open_flags(ui, "lid", KUI_PERSON_ONLY);
     static const char *const labels[2] = { "Shut down", "Do nothing" };
     part_choices(ui, "When the lid closes",
                  have_pw && (pw.flags & HWINFO_POWER_LID_PRESENT)
@@ -270,6 +272,8 @@ static void taken(int err)
 static void update(int id, int value, const struct kui_msg *m)
 {
     if (app.desktop == NULL)
+        return;
+    if (id == ID_LID && app_refuse_agent(m, "what the lid does"))
         return;
     if (id == ID_LID && (value == 0 || value == 1) && (value == 1) != lid_nothing()) {
         settings_set_string(app.desktop, "power", "lid", value == 1 ? "nothing" : "shutdown");

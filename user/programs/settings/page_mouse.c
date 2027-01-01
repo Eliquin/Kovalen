@@ -116,7 +116,9 @@ static void view(kui_ui *ui)
     bool absolute = (d & INPUT_DEVICE_ABSOLUTE) != 0;
 
     part_heading(ui, "Pointer");
-    part_card_open(ui, "pointer");
+    /* The person's alone (audit 17): left-handed or a crawling pointer
+     * takes the pointer from them. */
+    part_card_open_flags(ui, "pointer", KUI_PERSON_ONLY);
     char value[48];
     snprintf(value, sizeof value, "%u %% (100 %% is as the device moves)",
              have_config ? config.pointer_speed : INPUT_SPEED_DEFAULT);
@@ -168,7 +170,7 @@ static void view(kui_ui *ui)
 static void update(int id, int choice, const struct kui_msg *m)
 {
     (void)choice;
-    if (!have_config)
+    if (!have_config || app_refuse_agent(m, "the mouse"))
         return;
     struct input_config want = config;
     switch (id) {

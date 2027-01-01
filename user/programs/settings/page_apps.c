@@ -311,12 +311,12 @@ static void root_done(int status)
 static int start_job(void)
 {
     char command[96];
-    if (!uninstall_command(job.name, job.delete_data, is_root(), command, sizeof command)) {
+    if (!uninstall_command(job.name, job.delete_data, command, sizeof command)) {
         snprintf(job.message, sizeof job.message, "\"%s\" is not an app's name.", job.name);
         return -EINVAL;
     }
     job.over = false;
-    int err = shell_run(command, NULL, NULL, NULL, job_done);
+    int err = shell_run(command, job_done);
     if (err < 0)
         snprintf(job.message, sizeof job.message, "A shell could not be started: %s.",
                  error_name(err));

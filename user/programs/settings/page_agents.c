@@ -19,8 +19,9 @@
  * the same for the agents this person may pause, one call each.
  *
  * REQUESTS. "Agents may ask you" is the system setting [agents] requests
- * (system_prefs.h): when off, the kernel refuses an agent's AGENT_ASK at
- * once and the refusal names this setting (AGENT_ANSWER_DENY_SETTING).
+ * (system_prefs.h): when off, the desktop's portal answers an agent's
+ * AGENT_ASK at once with a refusal that names this setting
+ * (AGENT_ANSWER_DENY_SETTING; desktop/portal.c).
  *
  * The page reads the list again every second while shown (tick), so an
  * agent that starts, is paused from a terminal or gets refused shows up

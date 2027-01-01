@@ -2,13 +2,14 @@
  * page_wallpaper.c - Wallpaper: the picture behind the desktop.
  *
  * Two settings of the desktop (res/defaults/desktop.conf):
- *   wallpaper.file   a BMP file, or "" for none (a plain blue gradient)
+ *   wallpaper.file   a picture (BMP, PNG, JPEG or GIF), or "" for none (a
+ *                    plain blue gradient)
  *   wallpaper.fit    fill | fit | stretch
  *
- * The pictures offered are the BMP files in /res big enough to be a
- * wallpaper (the icons there are 48x48: anything under 64 KB is skipped
- * without even opening it), and those in your home folder and its
- * Pictures folder - so a picture of your own shows up here once it is
+ * The pictures offered are the .bmp, .png, .jpg/.jpeg and .gif files in
+ * /res big enough to be a wallpaper (the icons there are small: anything
+ * under MIN_FILE, 16 KiB, is skipped without even opening it), and those
+ * in your home folder and its Pictures folder - so a picture of your own shows up here once it is
  * copied there. A wallpaper set some other way (`config set desktop
  * wallpaper.file ...`) is added to the list too, so the list always
  * shows what is chosen.
@@ -16,7 +17,7 @@
  * THUMBNAILS, IN THE BACKGROUND
  * Each picture is loaded once, when the page is first shown, and shrunk
  * to at most 256 x 160 with its own shape kept. Loading a 1920 x 1080
- * BMP takes a noticeable moment, so it is done ONE STEP AT A TIME from
+ * picture takes a noticeable moment, so it is done ONE STEP AT A TIME from
  * the event loop (work()): first each folder is listed (one per step)
  * into a queue of candidate files, then one picture is loaded per step.
  * The tiles appear one by one, a spinner tile shows that more are

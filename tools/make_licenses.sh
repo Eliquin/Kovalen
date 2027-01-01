@@ -322,6 +322,18 @@ index tinycc "TinyCC" "0.9.28rc, commit $TCC_COMMIT" "LGPL 2.1" \
     "https://repo.or.cz/tinycc.git, commit $TCC_COMMIT (Kovalen-apps: tcc/fetch_tcc.sh)" \
     "/InstalledApps/tcc/licenses/COPYING.txt"
 
+# Settings > About > Software reads the index whole (user/programs/settings/
+# settingsapp.h: LICENCE_INDEX_MAX bytes, LICENCE_MAX entries; past them it
+# says "more" rather than lose the end): the build keeps it within both, so
+# every part is credited on the page (audit 17, L10).
+index_bytes=$(wc -c < "$work/INDEX.txt")
+index_entries=$(grep -c '^name:' "$work/INDEX.txt" || true)
+if [ "$index_bytes" -gt 65536 ] || [ "$index_entries" -gt 64 ]; then
+    echo "make_licenses.sh: INDEX.txt has $index_entries entries, $index_bytes bytes:" \
+         "more than Settings shows (64, 64 KiB; raise LICENCE_MAX/LICENCE_INDEX_MAX)" >&2
+    exit 1
+fi
+
 # All made: put them in place (a failed run leaves the old set whole).
 for f in "$work"/*.txt; do
     cp "$f" "$OUT/$(basename "$f").new"

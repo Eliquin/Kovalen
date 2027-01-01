@@ -23,38 +23,35 @@
  * shell_poll() reads it and looks at how the output now ENDS:
  *
  *   the command prompt, the first time      type the command
- *   "Current password: ", "root's password: ",
- *   "New password: ", "The same again: "    type the matching answer
  *   the command prompt again                done: the line before it is
  *                                           the shell's answer
- *   any other question                      give up (Ctrl+C-like: close)
+ *   a password question, or any other       give up (Ctrl+C-like: close):
+ *                                           root's jobs never need one
  *
- * Each answer is typed once: after typing, only text printed later is
- * looked at. A job that takes longer than JOB_TIMEOUT_MS is abandoned.
- * Closing the terminal's handle hangs it up, which ends its shell.
+ * After the command is typed, only text printed later is looked at. A
+ * job that takes longer than JOB_TIMEOUT_MS is abandoned. Closing the
+ * terminal's handle hangs it up, which ends its shell.
  *
- * PASSWORDS
- * They are copied into this file's buffers for the job's lifetime only
- * and wiped (wipe(), below) the moment they have been typed in, or when
- * the job ends however it ends. The shell
- * itself reads them without echo and never puts them in its history.
+ * NO PASSWORDS (audit 17, L3). Only root runs jobs here; everyone else
+ * asks the root dialog. So no password is ever kept or typed: the
+ * answering path the account pages once used is gone with them.
+ *
+ * KNOWN LIMIT (audit 17, L2; PLAN.md K1605): the prompt is recognised by
+ * how the text ends, so an installer line shaped like a prompt at the
+ * end of a read could end the job early; the install window checks the
+ * kernel's list afterwards, so what it reports stays true.
  */
 #include "settingsapp.h"
 
-#define JOB_TIMEOUT_MS   20000      /* a wrong password takes ~2 s; plenty */
+#define JOB_TIMEOUT_MS   20000      /* an uninstall takes well under it  */
 #define TRANSCRIPT_MAX   4096
-#define SECRET_MAX       130        /* a password (128) and its newline  */
 #define COMMAND_MAX      SHELL_COMMAND_MAX   /* a command line, with its NUL */
-/* The longest line typed into the shell: a command or a secret. */
-#define TYPED_MAX        (COMMAND_MAX > SECRET_MAX ? COMMAND_MAX : SECRET_MAX)
 
 static struct {
     bool          busy;
     int           handle;           /* the terminal, or -1                 */
     char          command[COMMAND_MAX];
     bool          command_sent;
-    char          current[SECRET_MAX], admin[SECRET_MAX], fresh[SECRET_MAX];
-    bool          has_current, has_admin, has_fresh;
     char          text[TRANSCRIPT_MAX];     /* what it printed, cleaned   */
     size_t        length;
     size_t        pending;          /* bytes of an unfinished escape code  */
@@ -65,28 +62,14 @@ static struct {
     bool          in_done;          /* calling `done`: the text is valid   */
 } job = { .handle = -1 };
 
-/* Overwrite a secret so it doesn't linger in memory. `volatile` stops the
- * compiler from removing the stores as "never read again". */
+/* Overwrite the transcript when a job ends (it may name an account), so
+ * it doesn't linger in memory. `volatile` stops the compiler from
+ * removing the stores as "never read again". */
 static void wipe(char *p, size_t n)
 {
     volatile char *v = p;
     for (size_t i = 0; i < n; i++)
         v[i] = 0;
-}
-
-static void wipe_all(void)
-{
-    wipe(job.current, sizeof job.current);
-    wipe(job.admin, sizeof job.admin);
-    wipe(job.fresh, sizeof job.fresh);
-    job.has_current = job.has_admin = job.has_fresh = false;
-}
-
-static void keep(char *dst, bool *has, const char *src)
-{
-    *has = src != NULL;
-    if (src != NULL)
-        strlcpy(dst, src, SECRET_MAX);
 }
 
 bool shell_busy(void)
@@ -104,8 +87,7 @@ uint64_t shell_deadline(void)
     return job.busy ? job.deadline : UINT64_MAX;
 }
 
-int shell_run(const char *command, const char *current, const char *admin, const char *fresh,
-              shell_done_fn done)
+int shell_run(const char *command, shell_done_fn done)
 {
     if (job.busy)
         return -EBUSY;
@@ -119,9 +101,6 @@ int shell_run(const char *command, const char *current, const char *admin, const
     job.handle = handle;
     strlcpy(job.command, command, sizeof job.command);
     job.command_sent = false;
-    keep(job.current, &job.has_current, current);
-    keep(job.admin, &job.has_admin, admin);
-    keep(job.fresh, &job.has_fresh, fresh);
     job.length = job.pending = job.seen = 0;
     job.deadline = uptime_ms() + JOB_TIMEOUT_MS;
     job.idle_ms = 0;
@@ -143,13 +122,12 @@ const char *shell_text_so_far(size_t *length)
     return job.text;
 }
 
-/* The job is over: close the terminal (its shell ends), wipe, report. */
+/* The job is over: close the terminal (its shell ends), report, wipe. */
 static void finish(bool finished, const char *answer)
 {
     if (job.handle >= 0)
         handle_close(job.handle);
     job.handle = -1;
-    wipe_all();
     job.busy = false;
     /* The transcript is readable (shell_output) during the call only:
      * it may hold what a command printed about an account. */
@@ -171,11 +149,11 @@ const char *shell_output(size_t *length)
     return job.text;
 }
 
-/* Type a line into the shell, as if pasted. Sized for a command as well
- * as a secret (a command once cut at a secret's length lost its end). */
+/* Type a line into the shell, as if pasted (shell_run refused a command
+ * longer than COMMAND_MAX: it is never cut). */
 static bool type_line(const char *text)
 {
-    char line[TYPED_MAX + 1];
+    char line[COMMAND_MAX + 1];
     size_t n = strlcpy(line, text, sizeof line - 1);
     if (n > sizeof line - 2)
         n = sizeof line - 2;
@@ -183,19 +161,6 @@ static bool type_line(const char *text)
     long taken = terminal_write(job.handle, line, n, TERMINAL_INPUT_TEXT);
     wipe(line, sizeof line);
     return taken == (long)n;
-}
-
-/* Answer a password question with *secret, once: then it is wiped. */
-static bool answer(char *secret, bool *has, bool keep_it)
-{
-    if (!*has)
-        return false;
-    bool ok = type_line(secret);
-    if (!keep_it) {
-        wipe(secret, SECRET_MAX);
-        *has = false;
-    }
-    return ok;
 }
 
 void shell_poll(void)
@@ -257,19 +222,11 @@ void shell_poll(void)
         }
         return;
     case PROMPT_CURRENT:
-        ok = answer(job.current, &job.has_current, false);
-        break;
     case PROMPT_ADMIN:
-        ok = answer(job.admin, &job.has_admin, false);
-        break;
     case PROMPT_NEW:
-        ok = answer(job.fresh, &job.has_fresh, true);   /* asked twice */
-        break;
     case PROMPT_AGAIN:
-        ok = answer(job.fresh, &job.has_fresh, false);
-        break;
     case PROMPT_OTHER:
-        ok = false;
+        ok = false;                     /* root's jobs are never asked one */
         break;
     }
     if (!ok) {

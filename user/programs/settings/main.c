@@ -83,6 +83,7 @@ struct app_state app;
 enum {
     MSG_NAV = 1, MSG_SEARCH, MSG_SECOND, MSG_WORK, MSG_TOAST_END, MSG_TOAST_CLOSE,
     MSG_FLASH_END, MSG_JUMP, MSG_SHELL, MSG_ROOT, MSG_CLOSE, MSG_FIND, MSG_QUIT, MSG_CRUMB,
+    MSG_SHOWN, MSG_MINIMIZED,
     MSG_FOLD_0 = 100,                   /* + category                          */
 };
 
@@ -112,6 +113,11 @@ static struct {
     int      work_timer;
     uint64_t work_at;                   /* when work_timer fires (0 none)      */
     int      seconds;
+    /* The once-a-second timer (page ticks, the settings files re-read):
+     * stopped while the window is minimized, so an idle Settings that is
+     * out of sight wakes nothing (audit 17, M4); started again, with a
+     * tick at once, when the window is back in front. 0: stopped. */
+    int      second_timer;
     int64_t  children[MAX_CHILDREN];
     int      child_count;
     bool     watching;                  /* the shell's terminal               */
@@ -227,7 +233,10 @@ bool app_save_system(const struct system_prefs *p)
     if (err == 0)
         err = settings_save(app.system);
     if (err < 0) {
-        settings_refresh(app.system);   /* what is on disk is what shows */
+        /* What is on disk is what shows: the change is dropped, not kept
+         * pending for the next save to write without a word (audit 17,
+         * M1; a refresh alone keeps pending changes on top). */
+        (void)settings_discard(app.system);
         app_toast(true, "The setting could not be saved: %s.", error_name(err));
         return false;
     }
@@ -249,9 +258,18 @@ bool app_save_desktop(void)
 {
     int err = settings_save(app.desktop);
     if (err < 0) {
+        (void)settings_discard(app.desktop);    /* as app_save_system */
         app_toast(true, "The setting could not be saved: %s.", error_name(err));
         return false;
     }
+    return true;
+}
+
+bool app_refuse_agent(const struct kui_msg *m, const char *what)
+{
+    if (m == NULL || m->source != KUI_SOURCE_AGENT)
+        return false;
+    app_toast(true, "Only the person can change %s; an assistant may read it.", what);
     return true;
 }
 
@@ -762,6 +780,22 @@ static void jump_now(kui_app *a)
     st.jump[0] = '\0';
 }
 
+/* Once a second while the window can be seen; `all`: the settings files
+ * too, now (the window is back after being minimized). */
+static void second(bool all)
+{
+    st.msg_cat = st.cat;
+    if (current()->tick != NULL)
+        (void)current()->tick();
+    reap_children();
+    if (++st.seconds % REFRESH_S == 0 || all) {
+        /* Someone else (the panel's menu, `config set`) may have
+         * changed the settings: show what is true now. */
+        settings_refresh(app.desktop);
+        settings_refresh(app.system);
+    }
+}
+
 static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 {
     (void)state;
@@ -799,15 +833,21 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
             break;
         }
         case MSG_SECOND:
-            st.msg_cat = st.cat;
-            if (current()->tick != NULL)
-                (void)current()->tick();
-            reap_children();
-            if (++st.seconds % REFRESH_S == 0) {
-                /* Someone else (the panel's menu, `config set`) may have
-                 * changed the settings: show what is true now. */
-                settings_refresh(app.desktop);
-                settings_refresh(app.system);
+            second(false);
+            break;
+        case MSG_MINIMIZED:
+            /* Out of sight: nothing to keep fresh (background work and the
+             * hidden shell keep their own timers). */
+            if (st.second_timer > 0) {
+                kui_timer_stop(a, st.second_timer);
+                st.second_timer = 0;
+            }
+            break;
+        case MSG_SHOWN:
+            if (m->value != 0 && st.second_timer == 0) {
+                int t = kui_timer_start(a, MSG_SECOND, 1000, true);
+                st.second_timer = t > 0 ? t : 0;
+                second(true);       /* what changed while it was away */
             }
             break;
         case MSG_WORK:
@@ -868,8 +908,10 @@ static int setup(kui_app *a, void *user)
 {
     (void)user;
     app.kui = a;
-    if (kui_timer_start(a, MSG_SECOND, 1000, true) < 0)
+    int t = kui_timer_start(a, MSG_SECOND, 1000, true);
+    if (t < 0)
         return -EAGAIN;
+    st.second_timer = t;
     schedule(a);
     return 0;
 }
@@ -880,6 +922,7 @@ static struct kui_app_def app_def(int32_t width, int32_t height)
         .size = sizeof(struct kui_app_def), .title = APP_TITLE, .icon = "settings",
         .width = width, .height = height, .resizable = true,
         .view = view, .update = update, .setup = setup, .close_msg = MSG_CLOSE,
+        .shown_msg = MSG_SHOWN, .minimize_msg = MSG_MINIMIZED,
         .max_elements = 4096,
     };
 }
@@ -910,6 +953,21 @@ int settings_headless_start(const char *page, int32_t w, int32_t h, kui_app **ou
     return kui_app_frame(*out, w, h);
 }
 
+/* What the runner sends when the window is minimized (false) or back in
+ * front (true), for a self-test; and whether the 1 s timer runs. */
+void settings_headless_visible(kui_app *a, bool shown)
+{
+    struct kui_msg m = { .size = sizeof m, .msg = shown ? MSG_SHOWN : MSG_MINIMIZED,
+                         .source = shown ? KUI_SOURCE_PROGRAM : KUI_SOURCE_PERSON,
+                         .what = shown ? 0 : KUI_WHAT_MINIMIZE, .value = shown ? 1 : 0 };
+    (void)kui_app_deliver(a, &m);
+}
+
+bool settings_headless_ticking(void)
+{
+    return st.second_timer > 0;
+}
+
 /* Let time pass (ms) and describe the frames that follow. */
 int settings_headless_settle(kui_app *a, int32_t w, int32_t h, uint32_t ms)
 {
@@ -929,6 +987,7 @@ void settings_headless_end(kui_app *a)
 {
     kui_app_destroy(a);
     app.kui = NULL;
+    st.second_timer = 0;                /* went with the app */
     st.search[0] = '\0';
     st.headless = false;
 }

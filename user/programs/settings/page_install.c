@@ -193,33 +193,50 @@ static void drop_path_file(void)
     w.path_file[0] = '\0';
 }
 
-/* Our own file holding the package's path (see the top): made new - never
- * one someone else put there - and only we may write it. */
-static int write_path_file(void)
+/* Our own file in /tmp holding `package`'s path (see the top): made new
+ * - never one someone else put there (FILE_EXCLUSIVE, FILE_NOFOLLOW) -
+ * private from its first moment (FILE_PRIVATE: no chmod after, so no
+ * moment another account could open it), and named by 8 random bytes, so
+ * another program can't make the name first to stop the install (it
+ * once was pid, uptime and a count; audit 17, L7). If the generator is
+ * not seeded yet (-EAGAIN, just after boot) the old parts still give a
+ * name that EXCLUSIVE keeps ours. Its name into out[size]; 0 or an
+ * error (out ""). */
+int install_path_file_write(const char *package, char *out, size_t size)
 {
     for (int attempt = 0; attempt < 8; attempt++) {
-        snprintf(w.path_file, sizeof w.path_file, "/tmp/settings-install-%ld-%lu-%d.path",
-                 (long)getpid(), (unsigned long)uptime_ms(), attempt);
-        int h = file_open(w.path_file,
-                          FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW);
+        uint8_t r[8];
+        if (socket_random(r, sizeof r) == 0)
+            snprintf(out, size, "/tmp/settings-install-%02x%02x%02x%02x%02x%02x%02x%02x.path",
+                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        else
+            snprintf(out, size, "/tmp/settings-install-%ld-%lu-%d.path", (long)getpid(),
+                     (unsigned long)uptime_ms(), attempt);
+        int h = file_open(out, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW |
+                                   FILE_PRIVATE);
         if (h == -EEXIST)
             continue;
         if (h < 0) {
-            w.path_file[0] = '\0';
+            out[0] = '\0';
             return h;
         }
-        int err = file_chmod(w.path_file, 0600);
-        size_t n = strlen(w.path);
-        long written = err < 0 ? err : file_write(h, w.path, n);
+        size_t n = strlen(package);
+        long written = file_write(h, package, n);
         handle_close(h);
         if (written != (long)n) {
-            drop_path_file();
+            file_delete(out);
+            out[0] = '\0';
             return written < 0 ? (int)written : -EIO;
         }
         return 0;
     }
-    w.path_file[0] = '\0';
+    out[0] = '\0';
     return -EEXIST;
+}
+
+static int write_path_file(void)
+{
+    return install_path_file_write(w.path, w.path_file, sizeof w.path_file);
 }
 
 static void job_done(bool finished, const char *answer)
@@ -344,12 +361,12 @@ static void start(void)
         return;
     }
     char command[SHELL_COMMAND_MAX];
-    if (!install_command(w.path_file, w.conf.name, w.sha256, w.root, command, sizeof command)) {
+    if (!install_command(w.path_file, w.conf.name, w.sha256, command, sizeof command)) {
         drop_path_file();
         say(true, "\"%s\" is not an app's name.", w.conf.name);
         return;
     }
-    err = shell_run(command, NULL, NULL, NULL, job_done);
+    err = shell_run(command, job_done);
     if (err < 0) {
         drop_path_file();
         say(true, "A shell could not be started: %s.", error_name(err));

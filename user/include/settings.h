@@ -165,6 +165,14 @@ bool settings_dirty(const struct settings *s);
  * nothing changed: one small read. */
 bool settings_refresh(struct settings *s);
 
+/* Drop every unsaved change and read the file again: after a save that
+ * failed, so what the program shows (and a later save writes) is what is
+ * in the file, not a change the person was told was not saved (audit 17,
+ * M1). 0; -EINVAL (NULL); -ENOMEM or -EAGAIN (a save in progress): the
+ * changes are dropped all the same, the defaults show until the next
+ * settings_refresh reads the file. */
+int settings_discard(struct settings *s);
+
 /* Are settings kept across restarts (/config on a disk)? */
 bool settings_persistent(void);
 /* "/config/notepad.conf" */

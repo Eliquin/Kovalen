@@ -14,39 +14,38 @@
  * LIBRARY's header, user/include/settings.h, which the app uses too.)
  *
  * THE PARTS
- *   main.c         the window: sidebar, search, the page panel, scrolling,
- *                  keyboard focus, the event loop, background work,
- *                  remembering the page and window size (domain "settings")
- *   widgets.c      the controls: cards, switches, segmented controls,
- *                  buttons, text fields, sliders, a spinner, the icons -
- *                  and the CONTROL LIST and the ANCHORS (below). The
- *                  palette and the common controls' drawing are the
- *                  shared look of the desktop's apps (look/look.h)
+ *   main.c         the window (a kui app: view and update): sidebar,
+ *                  search, the page panel, the once-a-second tick, the
+ *                  background work, remembering the page and window size
+ *                  (domain "settings")
+ *   parts.c        the page's building blocks on kui: headings, cards,
+ *                  rows, switches, choices, sliders, actions - and the
+ *                  ANCHORS (below)
+ *   widgets.c      fonts, the icons and the avatar
  *   model.c        pure computation, no system calls and no drawing:
  *                  search, calendar maths, sizes and durations, network
  *                  numbers, the connection test's verdict, slider scales,
  *                  reading the shell's answers, wallpaper geometry - so
  *                  `settings --selftest` (selftest.c) can check it
- *   shell.c        a shell of our own, out of sight, for what only the
- *                  shell can do: passwords, accounts, the keyboard layout,
- *                  the kernel's version, uninstalling apps
+ *   shell.c        a shell of our own, out of sight, for root's installs
+ *                  and uninstalls (anyone else asks the root dialog,
+ *                  rootwork.c)
  *   page_*.c       one file per category
  *   page_install.c not a category: the install window of its own,
  *                  `settings --install-app FILE.kapp` (Files' Install)
  *
- * THE CONTROL LIST (immediate mode)
- * Pages don't keep widget objects. Each time a page is drawn, every
- * control it draws is also ADDED to a list: its rectangle, an id and a
- * value (which choice of a group). The pointer and the keyboard are then
- * matched against that list: hovering finds the control under the
- * pointer, a click "activates" (id, value) - the page's activate()
- * decides what that means - and Tab walks the list in drawing order.
- * So a page is just a draw function and an activate function, and what
- * you see is always exactly what you can click.
+ * PAGES ON KUI (TK7)
+ * Pages keep no widget objects. A page's view() describes its controls
+ * each time (kui keeps the element tree and redraws only what changed),
+ * and each control's message comes back to the page's update() as an id
+ * and a choice (PM, PMC). The pointer, the keyboard, Tab and an agent's
+ * actions are kui's; a person-only control or page (KUI_PERSON_ONLY)
+ * refuses an agent's action in kui, and its update refuses an agent's
+ * message again (app_refuse_agent).
  *
  * ANCHORS AND THE SEARCH
- * Drawing also leaves ANCHORS: every section heading and every row of a
- * card is listed with its name and where it is. The search looks at each
+ * Describing also leaves ANCHORS: every section heading and every row of
+ * a card is listed with its name and its element. The search looks at each
  * page's keywords (struct page); choosing a result opens the page,
  * scrolls to the anchor of that name and makes it flash - so a search
  * for "mute" lands on the Mute switch, not just on the Sound page.
@@ -163,6 +162,17 @@ void fw_guard_words(const struct net_guard_entry *e, char *label, size_t label_s
  * saying what to fix. */
 int  fw_explain_question(int direction, int kind, const char *port, const char *address,
                          const char *app, struct net_fw_explain *out, const char **why);
+
+/* ---- the security log (page_security.c) ---- */
+
+/* A log line's title ("KIND - SUBJECT") and detail ("WHEN  DETAIL"), the
+ * subject and the detail made safe to show (gfx_text_safe: a program can
+ * name itself with characters that turn text around or hide a word, and
+ * a line must read as what happened; audit 17, L4). `subject` and
+ * `detail` are read up to their sizes or '\0'. */
+void security_log_words(const char *kind, const char *subject, size_t subject_size,
+                        const char *when, const char *detail, size_t detail_size,
+                        char *title, size_t title_size, char *line, size_t line_size);
 
 /* ---- the router's MAC trusted (page_network.c, K920; ARP pins, K807) ---- */
 
@@ -314,10 +324,11 @@ void app_rows_sort(struct app_row *rows, int count);
 const char *program_base(const char *program);
 
 /* The shell command that removes app `name`: "uninstall NAME --yes",
- * " --delete-data" added if asked, "sudo " in front when not root.
+ * " --delete-data" added if asked (root's: anyone else asks the root
+ * dialog, rootwork.c).
  * False (and "") if `name` is not an app's name (appconf_name_ok) - so
  * nothing else can ever be typed into the shell - or it doesn't fit. */
-bool uninstall_command(const char *name, bool delete_data, bool root, char *out, size_t size);
+bool uninstall_command(const char *name, bool delete_data, char *out, size_t size);
 /* How it went, from everything the shell printed for it. */
 enum uninstall_result {
     UNINSTALL_DONE,             /* "NAME uninstalled."                    */
@@ -340,13 +351,17 @@ const char *uninstall_result_text(enum uninstall_result r);
 /* The shell command that installs the package whose path is in the file
  * `path_file` (`install --path-file`, so the package's own path never
  * goes into a shell line): "install --path-file F --expect NAME --sha256
- * HEX --progress --yes", "sudo " in front when not root. HEX is the
+ * HEX --progress --yes" (root's, as uninstall_command's). HEX is the
  * SHA-256 of the package as the window read it (K487: the installer
  * refuses other bytes). False (and "") if `path_file` is not absolute or
  * holds anything but A-Z a-z 0-9 / . _ -, or `name` is not an app's
  * name, or `sha256` is not 64 lowercase hex digits, or it doesn't fit. */
-bool install_command(const char *path_file, const char *name, const char *sha256, bool root,
+bool install_command(const char *path_file, const char *name, const char *sha256,
                      char *out, size_t size);
+/* The install window's file in /tmp holding the package's path (random
+ * name, private, made new; page_install.c): its name into out[size];
+ * 0 or an error. */
+int install_path_file_write(const char *package, char *out, size_t size);
 /* The last whole "Progress: STAGE [N%]" line the installer printed:
  * true, its stage ("checking", "unpacking", "installing") and percent
  * (-1 when none is given). False if there is none yet. */
@@ -401,7 +416,8 @@ int users_account_cli(int argc, char **argv);
  * licences"): /res/licenses/INDEX.txt, written by tools/make_licenses.sh -
  * "key: value" lines, a blank line between entries, "#" lines a comment. */
 #define LICENCE_INDEX_PATH "/res/licenses/INDEX.txt"
-#define LICENCE_MAX        24
+#define LICENCE_MAX        64       /* 18 today; past it, "N more" shows */
+#define LICENCE_INDEX_MAX  (64 * 1024)  /* bytes read of the index          */
 struct licence_entry {
     char name[40];
     char version[64];
@@ -410,8 +426,11 @@ struct licence_entry {
 };
 /* The entries of the index text, into out[0..max); returns how many. An
  * entry without a name or a text is left out; a value too long is cut;
- * other keys ("used in", "source") are skipped. */
-int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max);
+ * other keys ("used in", "source") are skipped. *more (unless NULL): the
+ * whole entries past max, so a list too long says so rather than lose
+ * its end (crediting every part is the licences' rule; audit 17, L10). */
+int licence_index_parse(const char *text, size_t length, struct licence_entry *out, int max,
+                        int *more);
 
 /* ---- your own randomness (page_security.c) ---- */
 
@@ -503,6 +522,8 @@ struct kui_app;
 int  settings_headless_start(const char *page, int32_t w, int32_t h, struct kui_app **out);
 int  settings_headless_settle(struct kui_app *a, int32_t w, int32_t h, uint32_t ms);
 void settings_headless_end(struct kui_app *a);
+void settings_headless_visible(struct kui_app *a, bool shown);   /* audit 17, M4 */
+bool settings_headless_ticking(void);
 /* main.c, for the self-test: where the element at keys[0..count) of
  * category c's sidebar entry was drawn (the tree; false if not shown). */
 bool settings_sidebar_rect(struct kui_app *a, int c, const char *const *keys, int count,
@@ -543,8 +564,9 @@ typedef void (*shell_done_fn)(bool finished, const char *answer);
  * it: half a command is another command). An install with --expect and
  * --sha256 (K487) is about 200 bytes; the terminal takes 1024. */
 #define SHELL_COMMAND_MAX 256
-int  shell_run(const char *command, const char *current, const char *admin, const char *fresh,
-               shell_done_fn done);
+/* Root's hidden shell runs `command` (audit 17: no password is ever
+ * typed; a job the shell asks one of ends, nothing changed). */
+int  shell_run(const char *command, shell_done_fn done);
 bool shell_busy(void);
 /* What the shell printed (cleaned), valid only inside `done`. */
 const char *shell_output(size_t *length);
@@ -873,8 +895,14 @@ void app_work_soon(void);
 /* Show a short line of feedback at the bottom of the window. */
 void app_toast(bool error, const char *format, ...) PRINTF_FORMAT(2, 3);
 /* Save the "desktop" settings now (the desktop sees it within 2 s);
- * reports a failure as a toast. True if saved. */
+ * reports a failure as a toast. True if saved. A failed save drops the
+ * change (settings_discard), so what shows is what is in the file. */
 bool app_save_desktop(void);
+/* A control that is the person's alone (KUI_PERSON_ONLY on it, so kui
+ * refuses an agent's action first): true, with a toast naming the rule,
+ * if an agent's message got here all the same - the update then does
+ * nothing. `what`: "Do Not Disturb", "the keyboard layout". */
+bool app_refuse_agent(const struct kui_msg *m, const char *what);
 /* The system-wide choices (system_prefs.h): read them, and write and
  * save them (the desktop tells every window within 2 s); a failure is
  * a toast, and false. */
