@@ -449,3 +449,130 @@ KTEST(spinlock_tickets_and_test_and_set_exclude_each_other_mixed)
     KCHECK_EQ(spinlock_mode_configure(NULL), (c & (1u << 31)) == 0);
     spinlock_set_tickets_for_tests(was);
 }
+
+/* SYNC-01 (outside review, 1 January 2027): no ticket is drawn before the
+ * slow path turns interrupts off. The old fast path drew its ticket with
+ * a fetch-add and only then called the slow path, so an interrupt landing
+ * in between found a CPU already in line - the deadlock of spinlock.h's A
+ * WAITER IS NOT INTERRUPTED, open for a few instructions:
+ *   - CPU A calls spin_lock(M) with interrupts on; M is held (by this
+ *     test), so A goes to the slow path;
+ *   - in the window (spin_test_window_hook plays the interrupt) A's
+ *     "handler" needs lock N;
+ *   - CPU B holds N (irqsave) and lines up for M;
+ *   - M is released. If A drew a ticket before the window, M goes to A,
+ *     who can't run until its handler gets N, which B holds while waiting
+ *     behind A: a deadlock. With no ticket drawn, M goes to B, B lets N
+ *     go, the handler gets it.
+ * The handler tries N for 300 ms (the deadlock, had it been real, would
+ * last for ever; here the handler gives up, so everything unwinds and the
+ * test can report). Needs three CPUs: this test holding M, A and B. */
+static struct spinlock win_m = SPINLOCK_INIT("window test M");
+static struct spinlock win_n = SPINLOCK_INIT("window test N");
+static volatile uint32_t win_armed, win_go, win_in_window, win_b_queued, win_b_done;
+static volatile int win_handler_got_n;      /* -1 not run, 0 gave up, 1 got N */
+static volatile bool win_a_irqs_on;
+
+#define WIN_HANDLER_MS  300u
+#define WIN_WAIT_MS     2000u
+
+static bool win_wait_flag(volatile uint32_t *flag)
+{
+    uint64_t until = timer_uptime_ns() + WIN_WAIT_MS * 1000000ull;
+    while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE)) {
+        if (timer_uptime_ns() > until)
+            return false;
+        cpu_relax();
+    }
+    return true;
+}
+
+/* Plays an interrupt handler landing on CPU A in the window. */
+static void win_handler(struct spinlock *lock)
+{
+    if (lock != &win_m || !__atomic_exchange_n(&win_armed, 0, __ATOMIC_ACQ_REL))
+        return;                             /* only A's first slow path */
+    __atomic_store_n(&win_in_window, 1, __ATOMIC_RELEASE);
+    if (!win_wait_flag(&win_b_queued)) {
+        win_handler_got_n = 0;
+        return;
+    }
+    uint64_t until = timer_uptime_ns() + WIN_HANDLER_MS * 1000000ull;
+    while (!raw_spin_trylock(&win_n)) {
+        if (timer_uptime_ns() > until) {
+            win_handler_got_n = 0;          /* B waits behind A's ticket */
+            return;
+        }
+        cpu_relax();
+    }
+    raw_spin_unlock(&win_n);
+    win_handler_got_n = 1;
+}
+
+static int win_thread_a(void *arg)
+{
+    (void)arg;
+    while (!__atomic_load_n(&win_go, __ATOMIC_ACQUIRE))
+        thread_yield();
+    win_a_irqs_on = interrupts_enabled();
+    spin_lock(&win_m);                      /* held: the slow path, the window */
+    spin_unlock(&win_m);
+    return 0;
+}
+
+static int win_thread_b(void *arg)
+{
+    (void)arg;
+    uint64_t give_up = timer_uptime_ns() + WIN_WAIT_MS * 1000000ull;
+    while (!__atomic_load_n(&win_in_window, __ATOMIC_ACQUIRE)) {
+        if (timer_uptime_ns() > give_up)
+            return 0;
+        thread_yield();                     /* holds nothing yet: may move */
+    }
+    uint64_t flags = spin_lock_irqsave(&win_n);
+    __atomic_store_n(&win_b_queued, 1, __ATOMIC_RELEASE);
+    spin_lock(&win_m);                      /* lines up for M, holding N */
+    spin_unlock(&win_m);
+    spin_unlock_irqrestore(&win_n, flags);
+    __atomic_store_n(&win_b_done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+
+KTEST(spinlock_an_interrupt_before_the_wait_finds_no_ticket_in_line)
+{
+    if (!smp_active() || cpu_count() < 3) {
+        kprintf("  (fewer than 3 CPUs: checked on 4)\n");
+        return;
+    }
+    bool was = spinlock_set_tickets_for_tests(true);
+    win_armed = 1;
+    win_go = win_in_window = win_b_queued = win_b_done = 0;
+    win_handler_got_n = -1;
+    __atomic_store_n(&spin_test_window_hook, win_handler, __ATOMIC_RELEASE);
+
+    /* Both made before M is taken (the fairness tests' order): a thread
+     * never waits to start on this CPU while it spins with M held. */
+    struct thread *a = thread_create("window A", win_thread_a, NULL);
+    struct thread *b = a != NULL ? thread_create("window B", win_thread_b, NULL) : NULL;
+    KCHECK(a != NULL && b != NULL);
+    spin_lock(&win_m);
+    __atomic_store_n(&win_go, 1, __ATOMIC_RELEASE);
+    bool queued = a != NULL && b != NULL && win_wait_flag(&win_b_queued);
+    /* Let B draw its ticket (nanoseconds after the flag) before M goes. */
+    uint64_t until = timer_uptime_ns() + 20 * 1000000ull;
+    while (queued && timer_uptime_ns() < until)
+        cpu_relax();
+    spin_unlock(&win_m);
+    if (a != NULL)
+        thread_join(a);
+    if (b != NULL)
+        thread_join(b);
+    __atomic_store_n(&spin_test_window_hook, NULL, __ATOMIC_RELEASE);
+    spinlock_set_tickets_for_tests(was);
+
+    KCHECK(queued);
+    KCHECK(win_a_irqs_on);                  /* A called spin_lock with them on */
+    KCHECK_EQ(win_handler_got_n, 1);        /* 0: A was in line before the window */
+    KCHECK(win_b_done);
+    KCHECK(!spin_is_locked(&win_m) && !spin_is_locked(&win_n));
+}
