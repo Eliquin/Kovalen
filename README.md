@@ -160,9 +160,10 @@ laptop.
   selection to move, copy, resize, rotate, flip, crop and paste; zoom
   from 12.5% to 800% with a pixel grid; undo that keeps only the 64x64
   tiles a change touched; opens BMP, PNG, JPEG and GIF pictures; BMP
-  files saved safely; on Kovalen UI with Paste from, drag and drop, a
-  right-click menu, recent files and what agents may do said and
-  undoable), **Photos** (`imgview`, after the Windows 10 Photos
+  and PNG files saved safely; on Kovalen UI with Paste from, drag and
+  drop, a right-click menu, recent files and what agents may do said,
+  undoable and never pushing the person's own steps out of undo),
+  **Photos** (`imgview`, after the Windows 10 Photos
   app: a dark window that is all picture, a tool bar that hides itself,
   arrows at the edges and the arrow keys for the folder's other pictures,
   sorted as in Files and preloaded; smooth zoom at the pointer with the

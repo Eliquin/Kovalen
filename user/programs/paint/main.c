@@ -3,8 +3,9 @@
  *
  *   paint                 a new, white picture ("Untitled")
  *   paint FILE            edit the picture FILE (BMP, PNG, JPEG, GIF; saved
- *                         as BMP; a new picture saved under that name if
- *                         FILE doesn't exist)
+ *                         as BMP or PNG; a new picture saved under that
+ *                         name if FILE doesn't exist and its name ends in
+ *                         .bmp or .png - else Save asks for a name)
  *   paint --selftest [--golden-out DIR]
  *                         test the picture core and the window, and exit
  *                         (0 = all passed; `paint --selftest big` times a
@@ -52,8 +53,9 @@
 
 struct app app;
 static bool quitting;                   /* Exit was chosen (not the desktop gone) */
-/* The picture came from a PNG, JPEG or GIF: Save asks for a BMP name. */
-static bool app_from_other_format;
+/* The picture came from a BMP of fewer than 24 bits a pixel (its bits;
+ * else 0): saving it makes a 24-bit BMP, and the person is told so. */
+static int source_bits;
 /* A picture taken before the canvas had its size: zoomed when it has. */
 static bool fit_pending;
 
@@ -681,7 +683,7 @@ static bool new_picture(void)
     app.path[0] = '\0';
     app.bits = 24;
     app.file_size = 0;
-    app_from_other_format = false;
+    source_bits = 0;
     return true;
 }
 
@@ -692,11 +694,15 @@ static void opened(struct gfx_surface *next, const char *path, int bits, uint64_
     absolute_path(path, app.path, sizeof app.path);
     app.bits = bits == 32 ? 32 : 24;
     app.file_size = file_size;
-    app_from_other_format = paint_last_format != GFX_FORMAT_BMP;
+    bool bmp = paint_last_format == GFX_FORMAT_BMP;
+    source_bits = bmp && bits < 24 ? bits : 0;
     remember_file(app.path);
-    if (app_from_other_format)
-        status_message(false, "Opened a %s picture: Paint saves it as a new BMP file.",
+    if (picture_format_of(app.path) == PICTURE_UNSAVED)
+        status_message(false, "Opened a %s picture: Paint saves it as a new PNG or BMP file.",
                        gfx_image_format_name(paint_last_format));
+    else if (source_bits != 0)
+        status_message(false, "Opened a BMP of %d bits a pixel: saving it makes a 24-bit BMP, "
+                       "a larger file.", source_bits);
 }
 
 static bool open_file(const char *path, char *detail, size_t size)
@@ -712,14 +718,23 @@ static bool open_file(const char *path, char *detail, size_t size)
 
 /* -------------------------------------------------------------- saving -- */
 
-/* The extension Paint saves: true if `path` ends in .bmp (any case). */
-static bool has_bmp_extension(const char *path)
+/* Save can't write the picture under its own name: it has none yet, or
+ * the name is not one Paint saves (a JPEG or GIF opened, `paint x.jpg`
+ * for a new file): Save asks for a name, Save as suggests a .png. */
+static bool save_needs_name(void)
 {
-    size_t n = strlen(path);
-    if (n < 4)
-        return false;
-    const char *e = path + n - 4;
-    return e[0] == '.' && (e[1] | 0x20) == 'b' && (e[2] | 0x20) == 'm' && (e[3] | 0x20) == 'p';
+    return app.path[0] == '\0' || picture_format_of(app.path) == PICTURE_UNSAVED;
+}
+
+/* "Saved ...", and whether saving made a small BMP 24-bit (L8). */
+static void said_saved(const char *path, enum picture_format format)
+{
+    if (source_bits != 0 && format == PICTURE_BMP)
+        status_message(false, "Saved %s as a 24-bit BMP (it had %d bits a pixel, so the file "
+                       "is larger).", path, source_bits);
+    else
+        status_message(false, "Saved %s", path);
+    source_bits = 0;
 }
 
 /* Has the file name an extension at all ("a.png" yes, "dir.x/a" no)? */
@@ -755,15 +770,15 @@ static bool is_picture_name(const char *path)
 static bool save_to(const char *path, char *detail, size_t size)
 {
     tools_commit();                         /* a floating selection, a shape */
-    if (picture_save(&app.img, path, app.bits, detail, size) < 0)
+    uint64_t written = 0;
+    if (picture_save(&app.img, path, app.bits, &written, detail, size) < 0)
         return false;
     history_mark_saved(&app.hist);
     if (path != app.path)
         absolute_path(path, app.path, sizeof app.path);
-    app_from_other_format = false;          /* it is a BMP file now */
-    app.file_size = picture_file_size(app.img.width, app.img.height, app.bits);
+    app.file_size = written;
     remember_file(app.path);
-    status_message(false, "Saved %s", app.path);
+    said_saved(app.path, picture_format_of(app.path));
     return true;
 }
 
@@ -780,7 +795,7 @@ static void perform(enum action action);
  * request, and the test answers it.
  */
 #define OPEN_TYPES "bmp png jpg jpeg gif"
-#define SAVE_TYPES "bmp"
+#define SAVE_TYPES "bmp png"
 
 enum choose_for { CHOOSE_OPEN, CHOOSE_PASTE, CHOOSE_SAVE };
 static uint32_t choose_request;         /* the one open, or 0             */
@@ -788,8 +803,11 @@ static enum choose_for choose_for;
 static int      saving_error;           /* writing the chosen file failed */
 static char     saving_path[FILE_PATH_MAX];
 static uint32_t saving_identity;        /* the picture being saved        */
-static int      saving_bits;            /* what was written: its BMP size */
-static int32_t  saving_width, saving_height;
+/* The history's change count when the chooser was asked (M1): the
+ * chooser is not modal, so the person may draw on while it is up. */
+static uint64_t choose_edits;
+static uint64_t saving_size;            /* what was written: its size     */
+static enum picture_format saving_format;
 
 /* Where the chooser starts: current_folder() without its '/' at the end,
  * or "" (the chooser's first place). */
@@ -845,18 +863,20 @@ static bool ask_chooser(enum choose_for f, const char *name)
     }
     choose_request = (uint32_t)r;
     choose_for = f;
+    choose_edits = app.hist.edits;
     return true;
 }
 
-/* The name Save as suggests: the picture's, as a .bmp. */
+/* The name Save as suggests: the picture's; a name Paint can't save as
+ * a .png (PNG keeps every pixel, like the BMP, in a smaller file). */
 static void suggested_name(char *out, size_t size)
 {
     strlcpy(out, app.path[0] != '\0' ? path_base_name(app.path) : "untitled.bmp", size);
-    if (app.path[0] != '\0' && app_from_other_format) {
-        char *dot = strrchr(out, '.');      /* photo.jpg -> photo.bmp */
+    if (app.path[0] != '\0' && save_needs_name()) {
+        char *dot = strrchr(out, '.');      /* photo.jpg -> photo.png */
         if (dot != NULL && dot != out)
             *dot = '\0';
-        strlcpy(out + strlen(out), ".bmp", size - strlen(out));
+        strlcpy(out + strlen(out), ".png", size - strlen(out));
     }
 }
 
@@ -873,11 +893,11 @@ static void open_save_as(const char *value)
         strlcpy(suggestion, value, sizeof suggestion);
     } else if (app.path[0] != '\0') {
         strlcpy(suggestion, app.path, sizeof suggestion);
-        if (app_from_other_format) {
-            char *dot = strrchr(suggestion, '.');   /* photo.jpg -> photo.bmp */
+        if (save_needs_name()) {
+            char *dot = strrchr(suggestion, '.');   /* photo.jpg -> photo.png */
             if (dot != NULL && strchr(dot, '/') == NULL)
                 *dot = '\0';
-            strlcpy(suggestion + strlen(suggestion), ".bmp",
+            strlcpy(suggestion + strlen(suggestion), ".png",
                     sizeof suggestion - strlen(suggestion));
         }
     } else {
@@ -886,18 +906,20 @@ static void open_save_as(const char *value)
                 sizeof suggestion - strlen(suggestion));
     }
     dialog_prompt(PURPOSE_SAVE_AS, "Save as",
-                  app_from_other_format && value == NULL
-                      ? "Paint saves BMP pictures: save this one as a new BMP file (a path):"
-                      : "Save the picture as a BMP file (a path, e.g. /disk/picture.bmp):",
+                  app.path[0] != '\0' && save_needs_name() && value == NULL
+                      ? "Paint saves BMP and PNG pictures: save this one as a new file (a "
+                        "path):"
+                      : "Save the picture as a BMP or PNG file (a path, e.g. "
+                        "/disk/picture.png):",
                   suggestion);
 }
 
 /* Ctrl+S: save under the current name, or ask for one. True if saved. */
 static bool save_command(void)
 {
-    /* A PNG, JPEG or GIF is not overwritten with BMP data: ask for a
-     * .bmp name instead. */
-    if (app.path[0] == '\0' || app_from_other_format) {
+    /* Untitled, or a name Paint can't save (a JPEG or GIF opened):
+     * ask for a .bmp or .png name instead. */
+    if (save_needs_name()) {
         open_save_as(NULL);
         return false;                       /* continues in the chooser */
     }
@@ -1009,28 +1031,75 @@ static int resize_fn(const struct gfx_surface *src, void *context, struct gfx_su
 
 static void memory_problem(int err, const char *what)
 {
-    if (err == -EFBIG) {
+    if (err == PAINT_UNDO_FULL) {
+        status_message(true, "An agent can't %s now: it would push your earlier changes out "
+                       "of the undo history (at most %u steps, %u MB), so they could not be "
+                       "undone any more. Do it yourself if you want it.", what,
+                       (unsigned)HISTORY_MAX_STEPS, HISTORY_MAX_BYTES / (1024 * 1024));
+    } else if (err == -EFBIG) {
         char text[200];
         snprintf(text, sizeof text, "The picture would be too large. Paint edits pictures of "
                  "at most %d pixels a side and %u million pixels in all.", PAINT_MAX_SIDE,
                  PAINT_MAX_PIXELS / (1024 * 1024));
         notice(ICON_WARNING, "Paint", text);
-    } else {
+    } else if (err == -ENOMEM) {
         status_message(true, "Not enough memory to %s.", what);
+    } else {
+        /* Not memory: say what it was (L3). */
+        status_message(true, "Paint can't %s (%s).", what, error_name(err));
     }
+}
+
+/* What the person is told when the clipboard failed (L3): a damaged
+ * picture, a read or write the clipboard refused - not "memory" for
+ * those. Memory and a picture too large are memory_problem's. */
+void clipboard_problem_text(int err, const char *what, char *out, size_t size)
+{
+    if (err == -EINVAL)
+        snprintf(out, size, "Paint can't %s: the picture on the clipboard is damaged.", what);
+    else if (err == -ENOMEM)
+        snprintf(out, size, "Not enough memory to %s.", what);
+    else
+        snprintf(out, size, "Paint can't %s: the clipboard refused (%s).", what,
+                 error_name(err));
+}
+
+static void clipboard_problem(int err, const char *what)
+{
+    if (err == -EFBIG) {
+        memory_problem(err, what);
+        return;
+    }
+    char text[200];
+    clipboard_problem_text(err, what, text, sizeof text);
+    status_message(true, "%s", text);
+}
+
+/* An agent's change of the whole picture keeps the old one as an undo
+ * step of its size: 0 if that fits beside every undo step there is, else
+ * PAINT_UNDO_FULL (M2; history_keeps_undo). The person's own changes
+ * are never refused so. */
+static int agent_room(bool by_agent)
+{
+    if (!by_agent)
+        return 0;
+    size_t bytes = (size_t)app.img.width * (size_t)app.img.height * 4;
+    return history_keeps_undo(&app.hist, bytes) ? 0 : PAINT_UNDO_FULL;
 }
 
 /* Rotate or flip: the selection if there is one, else the picture. True
  * if it was done. */
-static bool transform(enum transform t, const char *name)
+static bool transform(enum transform t, const char *name, bool by_agent)
 {
     int err;
     if (tools_has_selection()) {
-        err = tools_transform_selection(transform_fn, &t);
+        err = tools_transform_selection(transform_fn, &t, NULL, by_agent);
     } else {
         tools_commit();
         struct gfx_surface next;
-        err = image_transformed(&app.img, t, &next);
+        err = agent_room(by_agent);
+        if (err == 0)
+            err = image_transformed(&app.img, t, &next);
         if (err == 0)
             replace_picture(&next, name);
     }
@@ -1039,12 +1108,14 @@ static bool transform(enum transform t, const char *name)
     return err == 0;
 }
 
-static bool crop(void)
+static bool crop(bool by_agent)
 {
     if (!tools_has_selection())
         return false;
     struct gfx_surface next;
-    int err = tools_selection_picture(&next);
+    int err = agent_room(by_agent);
+    if (err == 0)
+        err = tools_selection_picture(&next);
     if (err < 0) {
         memory_problem(err, "crop");
         return false;
@@ -1066,16 +1137,22 @@ static void resize_answer(bool by_agent)
         return;                             /* the dialog shows the error */
     dialog_close();
     a.fill = app.color[1];
+    /* The mask of a free-form selection goes the same way; the corners a
+     * skew adds to it are "not selected" (0), whatever colour 2 is (M6). */
+    struct resize_args mask_args = a;
+    mask_args.fill = 0;
     int err;
     if (tools_has_selection()) {
-        err = tools_transform_selection(resize_fn, &a);
+        err = tools_transform_selection(resize_fn, &a, &mask_args, by_agent);
     } else {
         tools_commit();
         if (a.width == app.img.width && a.height == app.img.height && a.skew_h == 0 &&
             a.skew_v == 0)
             return;
         struct gfx_surface next;
-        err = resize_fn(&app.img, &a, &next);
+        err = agent_room(by_agent);
+        if (err == 0)
+            err = resize_fn(&app.img, &a, &next);
         if (err == 0)
             replace_picture(&next, a.skew_h || a.skew_v ? "Skew" : "Resize");
     }
@@ -1102,7 +1179,9 @@ static void properties_answer(bool by_agent)
         return;
     tools_commit();
     struct gfx_surface next;
-    int err = image_canvas_size(&app.img, (int32_t)w, (int32_t)h, gfx_rgb(0xFF, 0xFF, 0xFF),
+    int err = agent_room(by_agent);
+    if (err == 0)
+        err = image_canvas_size(&app.img, (int32_t)w, (int32_t)h, gfx_rgb(0xFF, 0xFF, 0xFF),
                                 &next);
     if (err < 0) {
         memory_problem(err, "change the size");
@@ -1156,7 +1235,10 @@ static bool copy_selection(void)
         return true;
     }
     gfx_surface_free(&pic);
-    status_message(true, "Not enough memory to copy.");
+    if (err == -EINVAL)
+        status_message(true, "Paint can't copy: the selection could not be made a picture.");
+    else
+        clipboard_problem(err, "copy");
     return false;
 }
 
@@ -1197,7 +1279,7 @@ static void paste(void)
         return;
     }
     if (err < 0) {
-        memory_problem(err, "paste");
+        clipboard_problem(err, "paste");
         return;
     }
     paste_picture(&pic);
@@ -1384,7 +1466,7 @@ static void command_from(enum command c, uint32_t source)
         break;
     case CMD_FULL_SCREEN:   set_full_screen(!app.full_screen); break;
     case CMD_CROP:
-        if (crop() && agent)
+        if (crop(agent) && agent)
             agent_did("cropped the picture");
         break;
     case CMD_RESIZE:        tools_commit(); open_resize(); break;
@@ -1393,14 +1475,14 @@ static void command_from(enum command c, uint32_t source)
     case CMD_ROTATE_180: {
         enum transform t = c == CMD_ROTATE_RIGHT ? XFORM_ROTATE_RIGHT
                          : c == CMD_ROTATE_LEFT  ? XFORM_ROTATE_LEFT : XFORM_ROTATE_180;
-        if (transform(t, "Rotate") && agent)
+        if (transform(t, "Rotate", agent) && agent)
             agent_did(tools_has_selection() ? "rotated the selection" : "rotated the picture");
         break;
     }
     case CMD_FLIP_VERTICAL:
     case CMD_FLIP_HORIZONTAL:
         if (transform(c == CMD_FLIP_VERTICAL ? XFORM_FLIP_VERTICAL : XFORM_FLIP_HORIZONTAL,
-                      "Flip") && agent)
+                      "Flip", agent) && agent)
             agent_did(tools_has_selection() ? "flipped the selection" : "flipped the picture");
         break;
     case CMD_EDIT_COLORS:   open_colors(app.active_color); break;
@@ -1470,9 +1552,8 @@ static void dialog_answer(int button, bool by_agent)
         }
         if (!has_extension(path))
             strlcpy(path + strlen(path), ".bmp", sizeof path - strlen(path));
-        if (!has_bmp_extension(path)) {
-            dialog_set_error("Paint saves BMP pictures only (.bmp): Kovalen has no PNG or "
-                             "JPEG encoder yet.");
+        if (picture_format_of(path) == PICTURE_UNSAVED) {
+            dialog_set_error(PAINT_SAVE_FORMATS);
             break;
         }
         if (file_stat(path, &info) == 0 && info.type == FILE_TYPE_DIR) {
@@ -2087,10 +2168,9 @@ static void saved_failed(int err)
 {
     pending = ACTION_NONE;
     char detail[400];
-    if (err == -EINVAL && !has_bmp_extension(saving_path))
-        snprintf(detail, sizeof detail,
-                 "Paint saves BMP pictures only (.bmp): Kovalen has no PNG or JPEG encoder "
-                 "yet. %s was not saved.", path_base_name(saving_path));
+    if (err == -EINVAL && picture_format_of(saving_path) == PICTURE_UNSAVED)
+        snprintf(detail, sizeof detail, "%s was not saved. " PAINT_SAVE_FORMATS,
+                 path_base_name(saving_path));
     else
         snprintf(detail, sizeof detail, "Paint can't save %s. %s The file was not changed.",
                  path_base_name(saving_path), paint_error_text(err));
@@ -2131,6 +2211,20 @@ static void chosen(const struct kui_msg *m)
     memcpy(path, m->text, m->text_len);
     path[m->text_len] = '\0';
     char detail[400];
+    if (choose_for == CHOOSE_OPEN) {
+        /* The chooser does not stop the person drawing: what was changed
+         * since it was asked (the "save changes?" question came before
+         * that) is not thrown away unasked. The chosen file then opens by
+         * its path once the question is answered. */
+        tools_commit();
+        if (app.hist.edits != choose_edits && history_modified(&app.hist)) {
+            choose_request = 0;
+            handle_close(handle);
+            strlcpy(recent_pending, path, sizeof recent_pending);
+            request(ACTION_OPEN_RECENT);
+            return;
+        }
+    }
     if (choose_for != CHOOSE_SAVE) {
         choose_request = 0;
         struct gfx_surface next;
@@ -2150,20 +2244,19 @@ static void chosen(const struct kui_msg *m)
             opened(&next, path, bits, file_size);
         return;
     }
-    /* Save: only BMP data goes out, and only under a .bmp name (the
-     * person could type "x.png"); then the whole picture into the file
-     * we were given, closed (it can't be put in place while open), then
-     * "commit" - or "drop", so the old file stays as it was. */
+    /* Save: the format the chosen name says, and only one Paint writes
+     * (the person could type "x.jpg"); then the whole picture into the
+     * file we were given, closed (it can't be put in place while open),
+     * then "commit" - or "drop", so the old file stays as it was. */
     strlcpy(saving_path, path, sizeof saving_path);
     saving_identity = picture_identity;
-    saving_bits = app.bits;
-    saving_error = has_bmp_extension(path) ? 0 : -EINVAL;
+    saving_format = picture_format_of(path);
+    saving_size = 0;
+    saving_error = saving_format != PICTURE_UNSAVED ? 0 : -EINVAL;
     if (saving_error == 0) {
         tools_commit();                     /* a floating selection, a shape */
-        saving_error = picture_write(handle, &app.img, app.bits);
+        saving_error = picture_write(handle, &app.img, saving_format, app.bits, &saving_size);
     }
-    saving_width = app.img.width;
-    saving_height = app.img.height;
     handle_close(handle);
     if (saving_error == 0)
         history_mark_written(&app.hist);
@@ -2205,12 +2298,15 @@ static void saved(const struct kui_msg *m)
     }
     history_mark_saved_written(&app.hist);
     absolute_path(saving_path, app.path, sizeof app.path);
-    app_from_other_format = false;          /* it is a BMP file now */
-    app.file_size = picture_file_size(saving_width, saving_height, saving_bits);
-    status_message(false, "Saved %s", app.path);
+    app.file_size = saving_size;
+    said_saved(app.path, saving_format);
+    /* What waited for the save (New, Open, Exit) asks again if the person
+     * changed the picture after it was written (request() performs it at
+     * once when nothing is unsaved). */
     enum action next = pending;
     pending = ACTION_NONE;
-    perform(next);
+    if (next != ACTION_NONE)
+        request(next);
 }
 
 /* ----------------------------------------------- after every message -- */
@@ -2654,7 +2750,7 @@ static void rescue_unsaved(void)
         return;
     char path[FILE_PATH_MAX], detail[400];
     snprintf(path, sizeof path, "/tmp/paint-recovered-%ld.bmp", (long)getpid());
-    if (picture_save(&app.img, path, 24, detail, sizeof detail) == 0)
+    if (picture_save(&app.img, path, 24, NULL, detail, sizeof detail) == 0)
         printf("paint: the window was closed from outside; your unsaved picture was saved "
                "to %s\n", path);
     else
@@ -2689,7 +2785,7 @@ static void scene_reset(void)
     memset(&app, 0, sizeof app);
     memset(&drag, 0, sizeof drag);
     quitting = false;
-    app_from_other_format = false;
+    source_bits = 0;
     fit_pending = false;
     pending = ACTION_NONE;
     title_shown[0] = '\0';
@@ -2831,7 +2927,8 @@ int paint_scene(enum paint_scene which, struct gfx_surface *out)
 
 static int usage(void)
 {
-    printf("usage: paint [FILE]       edit a picture (BMP, PNG, JPEG, GIF; saved as BMP)\n"
+    printf("usage: paint [FILE]       edit a picture (BMP, PNG, JPEG, GIF; saved as BMP or "
+           "PNG)\n"
            "       paint --selftest [--golden-out DIR]\n"
            "                          test the picture core and the window, and exit\n");
     return 2;
@@ -2861,8 +2958,13 @@ int main(int argc, char **argv)
         struct file_info info;
         if (file_stat(argv[1], &info) == -ENOENT) {
             absolute_path(argv[1], app.path, sizeof app.path);
-            status_message(false, "New picture: %s is created when you save.",
-                           path_base_name(argv[1]));
+            if (picture_format_of(app.path) == PICTURE_UNSAVED)
+                status_message(false, "New picture: Paint can't save a file named %s (it saves "
+                               ".bmp and .png), so Save asks for a name.",
+                               path_base_name(argv[1]));
+            else
+                status_message(false, "New picture: %s is created when you save.",
+                               path_base_name(argv[1]));
         } else if (!open_file(argv[1], message, sizeof message)) {
             /* It exists but can't be opened: an Untitled picture, so a
              * save can't overwrite what wasn't loaded. */

@@ -62,10 +62,12 @@ static struct target make_target(uint32_t color)
 /* Report a failed touch (memory) once per operation. */
 static void check_target(const struct target *t)
 {
-    if (t->error < 0)
+    if (t->error == -ENOMEM)
         status_message(true, "Not enough memory: %s",
                        app.hist.live ? "part of this could not be drawn."
                                      : "this change can't be undone.");
+    else if (t->error < 0)
+        status_message(true, "Part of this could not be drawn: %s", paint_error_text(t->error));
 }
 
 static bool shift_down(const struct input_event *e)
@@ -154,19 +156,22 @@ static void redraw_live(void)
 {
     if (!app.hist.open || !app.hist.live)
         return;
-    history_restore_drawn(&app.hist, &app.img);
     view_damage_canvas(live_bounds, HANDLE_SIZE + 2);
     struct target t = make_target(app.color[0]);
     if (app.sel.floating) {
         app.sel.transparent = app.transparent_selection;
         app.sel.key = app.color[1];
-        selection_draw(&app.sel, &t);
+        selection_redraw(&app.sel, &t);
         live_bounds = gfx_rect_union(app.sel.rect, app.sel.hole);
     } else if (app.shape.active) {
+        history_restore_drawn(&app.hist, &app.img);
         draw_shape(&t);
     } else if (app.text.active) {
+        history_restore_drawn(&app.hist, &app.img);
         draw_text(&t);
         live_bounds = app.text.box;
+    } else {
+        history_restore_drawn(&app.hist, &app.img);
     }
     view_damage_canvas(live_bounds, HANDLE_SIZE + 2);
     check_target(&t);
@@ -479,18 +484,33 @@ static void draw_text(struct target *t)
         return;
     }
     /* Bigger than the biggest font: draw at 1/scale on a transparent
-     * scratch picture, then stretch it smoothly onto the picture. */
-    int32_t sw = (tb->box.w + scale - 1) / scale, sh = (tb->box.h + scale - 1) / scale;
+     * scratch picture, then stretch it smoothly onto the picture. The
+     * scratch covers only the part of the box on the picture (`area`,
+     * plus one scratch pixel around it, so the smooth stretch samples
+     * the same neighbours as for the whole box): a box dragged far past
+     * the picture at a small zoom needs no scratch bigger than the
+     * picture, and the only failure left is memory (L3). */
+    int32_t bw = (tb->box.w + scale - 1) / scale, bh = (tb->box.h + scale - 1) / scale;
+    int32_t x0 = (area.x - tb->box.x) / scale - 1, y0 = (area.y - tb->box.y) / scale - 1;
+    int32_t x1 = (area.x + area.w - tb->box.x + scale - 1) / scale + 1;
+    int32_t y1 = (area.y + area.h - tb->box.y + scale - 1) / scale + 1;
+    x0 = x0 < 0 ? 0 : x0;
+    y0 = y0 < 0 ? 0 : y0;
+    x1 = x1 > bw ? bw : x1;
+    y1 = y1 > bh ? bh : y1;
     struct gfx_surface small;
-    if (paint_surface_alloc(&small, sw, sh) < 0) {
-        t->error = -ENOMEM;
+    int err = paint_surface_alloc(&small, x1 - x0, y1 - y0);
+    if (err < 0) {
+        t->error = err;
         return;
     }
     for (int i = 0; i < n; i++)
-        gfx_draw_text_n(&small, font, TEXT_PAD / scale, TEXT_PAD / scale + i * font->line_height,
+        gfx_draw_text_n(&small, font, TEXT_PAD / scale - x0,
+                        TEXT_PAD / scale + i * font->line_height - y0,
                         tb->text + lines[i].start, lines[i].end - lines[i].start, color);
-    gfx_blit_scaled(&canvas, gfx_rect_make(tb->box.x, tb->box.y, sw * scale, sh * scale), &small,
-                    gfx_surface_rect(&small), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
+    gfx_blit_scaled(&canvas, gfx_rect_make(tb->box.x + x0 * scale, tb->box.y + y0 * scale,
+                                           (x1 - x0) * scale, (y1 - y0) * scale),
+                    &small, gfx_surface_rect(&small), GFX_SCALE_SMOOTH | GFX_SCALE_BLEND);
     gfx_surface_free(&small);
     /* Blending over the opaque picture keeps it opaque. */
 }
@@ -761,21 +781,40 @@ static int mask_to_picture(const struct selection *s, struct gfx_surface *out)
 }
 
 int tools_transform_selection(int (*fn)(const struct gfx_surface *, void *, struct gfx_surface *),
-                              void *context)
+                              void *context, void *mask_context, bool keep_undo)
 {
     if (!app.sel.active)
         return -EINVAL;
+    bool lifted_here = !app.sel.floating;
     if (!app.sel.floating && !selection_start_float(false, "Selection"))
         return -ENOMEM;
     struct gfx_surface next, mask_pic, mask_next;
     int err = fn(&app.sel.pixels, context, &next);
-    if (err < 0)
+    if (err == 0 && keep_undo) {
+        /* What the step can still grow by: the hole and the pixels'
+         * new place (drawn by redraw_live below), where not saved yet. */
+        struct gfx_rect to = gfx_rect_make(app.sel.rect.x, app.sel.rect.y, next.width,
+                                           next.height);
+        size_t more = history_rect_bytes(&app.hist, &app.img, app.sel.hole) +
+                      history_rect_bytes(&app.hist, &app.img, to);
+        if (!history_keeps_undo(&app.hist, app.hist.current.bytes + more)) {
+            gfx_surface_free(&next);
+            err = PAINT_UNDO_FULL;
+        }
+    }
+    if (err < 0) {
+        if (lifted_here) {
+            /* Nothing of it was drawn yet: back to the marquee it was. */
+            history_cancel(&app.hist, &app.img);
+            selection_unlift(&app.sel);
+        }
         return err;
+    }
     uint8_t *mask = NULL;
     if (app.sel.mask != NULL) {
         err = mask_to_picture(&app.sel, &mask_pic);
         if (err == 0) {
-            err = fn(&mask_pic, context, &mask_next);
+            err = fn(&mask_pic, mask_context != NULL ? mask_context : context, &mask_next);
             gfx_surface_free(&mask_pic);
         }
         if (err == 0) {

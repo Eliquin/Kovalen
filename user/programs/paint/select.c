@@ -254,6 +254,12 @@ void selection_draw(const struct selection *s, struct target *t)
     }
 }
 
+void selection_redraw(const struct selection *s, struct target *t)
+{
+    history_restore_drawn(t->hist, t->img);
+    selection_draw(s, t);
+}
+
 int selection_extract(const struct selection *s, const struct gfx_surface *img,
                       uint32_t outside, struct gfx_surface *out)
 {
@@ -276,6 +282,17 @@ int selection_extract(const struct selection *s, const struct gfx_surface *img,
         }
     }
     return 0;
+}
+
+void selection_unlift(struct selection *s)
+{
+    if (!s->floating)
+        return;
+    gfx_surface_free(&s->pixels);
+    free(s->hole_mask);
+    s->hole_mask = NULL;
+    s->hole = gfx_rect_make(0, 0, 0, 0);
+    s->floating = false;
 }
 
 void selection_replace_pixels(struct selection *s, struct gfx_surface *next, uint8_t *mask)

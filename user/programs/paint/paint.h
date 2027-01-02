@@ -193,6 +193,13 @@ struct history {
     int32_t      tiles_x, tiles_y;  /* of the picture the maps are for      */
     bool         lost;              /* undo memory ran out in this step     */
     bool         live;              /* this step's drawing is a preview     */
+    /* Counts every change of the picture the history saw (a step put on
+     * the list, an undo, a redo, the list cleared): equal numbers at two
+     * moments mean nothing was changed in between (main.c: the chooser). */
+    uint64_t     edits;
+    /* The picture the open step is for (history_begin's; history_commit
+     * compares the saved tiles with it: L7). */
+    const struct gfx_surface *picture;
 };
 
 void history_init(struct history *h);
@@ -218,6 +225,17 @@ void history_cancel(struct history *h, struct gfx_surface *img);
  * owns, as the picture), the old picture is kept for undo. */
 void history_replace_picture(struct history *h, struct gfx_surface *img,
                              struct gfx_surface *next, const char *name);
+/* Would a new step holding `step_bytes` fit in the history without
+ * dropping any undo step there is now (the redo steps go, as for any new
+ * change)? Asked before an AGENT's change (M2): an agent may not make the
+ * person's earlier changes impossible to undo. */
+bool history_keeps_undo(const struct history *h, size_t step_bytes);
+/* The most the open step can grow when rectangle r of img is drawn on:
+ * the tiles of r (cut to the picture) it has not saved yet. */
+size_t history_rect_bytes(const struct history *h, const struct gfx_surface *img,
+                          struct gfx_rect r);
+/* An agent's change refused by history_keeps_undo (Paint's own code). */
+#define PAINT_UNDO_FULL (-EDQUOT)
 /* Undo / redo one step: 0, or 1 if there was none. */
 int  history_undo(struct history *h, struct gfx_surface *img);
 int  history_redo(struct history *h, struct gfx_surface *img);
@@ -386,6 +404,9 @@ int  selection_lift(struct selection *s, const struct gfx_surface *img, bool lea
                     uint32_t hole_color);
 /* Draw the hole and the floating pixels (scaled to s->rect) on target. */
 void selection_draw(const struct selection *s, struct target *t);
+/* A live preview's redraw of a floating selection moved or changed: put
+ * back what the last preview drew (t->hist, live and open), then draw. */
+void selection_redraw(const struct selection *s, struct target *t);
 /* Fill the selected area (marquee) with t->color. */
 void selection_fill(const struct selection *s, struct target *t);
 /* The selected pixels as a new picture of rect's size (outside the mask:
@@ -395,6 +416,9 @@ int  selection_extract(const struct selection *s, const struct gfx_surface *img,
 /* Replace the floating pixels (rotated, resized...) and the mask (of
  * next's size, malloc'd; NULL: all selected). Both are taken over. */
 void selection_replace_pixels(struct selection *s, struct gfx_surface *next, uint8_t *mask);
+/* Put lifted pixels back as a marquee again (only before anything of
+ * them was drawn: the picture was never changed). */
+void selection_unlift(struct selection *s);
 
 /* ----------------------------------------------- colours (colors.c) -- */
 
@@ -414,9 +438,10 @@ extern const uint32_t palette[PALETTE_COUNT];
 /* ----------------------------------------------- files (fileio.c) -- */
 
 /*
- * Open a BMP file as a picture (opaque; transparency put on white).
- * On failure *out is untouched and `detail` says why in words.
- * *bits gets the file's bits per pixel, *file_size its size.
+ * Open a picture file (BMP, PNG, JPEG, GIF) as a picture (opaque;
+ * transparency put on white). On failure *out is untouched and `detail`
+ * says why in words. *bits gets a BMP's own bits per pixel (1-32; other
+ * formats 24, or 32 with transparency), *file_size the file's size.
  */
 int  picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t *file_size,
                   char *detail, size_t detail_size);
@@ -424,18 +449,33 @@ int  picture_load(const char *path, struct gfx_surface *out, int *bits, uint64_t
  * `name` is for the messages. The handle stays open. */
 int  picture_load_handle(int handle, const char *name, struct gfx_surface *out, int *bits,
                          uint64_t *file_size, char *detail, size_t detail_size);
-/* The picture as a BMP into an empty file opened for writing (the file
- * chooser's Save, which then puts it in place safely): 0 or an error. */
-int  picture_write(int handle, const struct gfx_surface *img, int bits);
+/* The formats Paint saves, by the file name's extension (any case):
+ * .bmp, .png; anything else is PICTURE_UNSAVED (JPEG and GIF: Kovalen has
+ * no encoder for them). */
+enum picture_format { PICTURE_UNSAVED, PICTURE_BMP, PICTURE_PNG };
+enum picture_format picture_format_of(const char *path);
+/* What the person is told when a name's format can't be saved. */
+#define PAINT_SAVE_FORMATS "Paint saves BMP and PNG pictures (.bmp, .png). It can't save " \
+                           "JPEG or GIF: Kovalen has no JPEG or GIF encoder."
+/* The picture in `format` (BMP: 24-bit, or 32 if bits == 32) into an
+ * empty file opened for writing (the file chooser's Save, which then puts
+ * it in place safely): 0 or an error (-EINVAL for PICTURE_UNSAVED,
+ * -ENOMEM if the PNG can't be made). *written (may be NULL) gets the
+ * file's size. */
+int  picture_write(int handle, const struct gfx_surface *img, enum picture_format format,
+                   int bits, uint64_t *written);
 /*
- * Save a picture as a BMP (24-bit, or 32-bit if bits == 32) SAFELY: into
- * a temporary file next to it, synced to the disk, then the old file
- * aside, the new one in its place, the old one deleted, and a sync again
- * (so "saved" means on the disk) - if anything fails, what was done is
- * undone and the old file is never lost or half-written.
+ * Save a picture SAFELY as the format its name says (BMP 24-bit, or
+ * 32-bit if bits == 32; PNG): into a temporary file next to it, synced
+ * to the disk, then the old file aside, the new one in its place, the old
+ * one deleted, and a sync again (so "saved" means on the disk) - if
+ * anything fails, what was done is undone and the old file is never lost
+ * or half-written. A name Paint can't save (picture_format_of) is -EINVAL
+ * before anything is written. *written (may be NULL) gets the file's
+ * size.
  */
-int  picture_save(const struct gfx_surface *img, const char *path, int bits, char *detail,
-                  size_t detail_size);
+int  picture_save(const struct gfx_surface *img, const char *path, int bits, uint64_t *written,
+                  char *detail, size_t detail_size);
 /* For the self-test: make save step N fail (1 = writing, 2 = the sync of
  * the new file, 3 = the replace; 0 = none). */
 extern int paint_save_fail_step;
@@ -852,6 +892,8 @@ void command_run(enum command c);
 bool command_enabled(enum command c);
 bool command_checked(enum command c);
 bool command_person_only(enum command c);
+/* The sentence for a failed clipboard read or write (main.c; L3). */
+void clipboard_problem_text(int err, const char *what, char *out, size_t size);
 /* The recent files (for the File menu). */
 size_t app_recent(const char *const **paths);
 /* Show a passing message (or error) in the status bar. */
@@ -924,9 +966,15 @@ void tools_select_all(void);
 void tools_invert_selection(void);
 void tools_delete_selection(void);
 bool tools_has_selection(void);
-/* Lift (if needed) and transform the selection's pixels. */
+/* Lift (if needed) and transform the selection's pixels with fn(context);
+ * a free-form selection's mask (white = selected, black = not) goes
+ * through fn(mask_context) - NULL: the same context - so a fill the
+ * transform adds (the skew's corners) can be "not selected" (M6).
+ * keep_undo (an agent's change): PAINT_UNDO_FULL, nothing changed, if
+ * the step would push an older undo step out (history_keeps_undo). */
 int  tools_transform_selection(int (*fn)(const struct gfx_surface *, void *,
-                                         struct gfx_surface *), void *context);
+                                         struct gfx_surface *), void *context,
+                               void *mask_context, bool keep_undo);
 /* The selection's pixels (for copy/crop). */
 int  tools_selection_picture(struct gfx_surface *out);
 struct gfx_rect tools_selection_rect(void);

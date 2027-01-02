@@ -3,10 +3,14 @@
  *
  * FORMATS: Paint OPENS every picture the gfx library reads (gfx/image.h:
  * BMP of every kind, PNG, JPEG - turned upright as its camera data says -
- * and the first frame of a GIF) and SAVES BMP: 24-bit (32-bit when the
- * picture has transparency), which every image program on every system
- * opens. A picture opened from another format is saved as a new BMP
- * file (main.c turns Save into Save as for it).
+ * and the first frame of a GIF) and SAVES BMP or PNG, chosen by the file
+ * name's extension (picture_format_of): BMP 24-bit (32-bit when the file
+ * it came from had 32), or PNG - 8 bits a colour, no alpha (Paint's
+ * pictures are opaque: paint.h "THE PICTURE"), compressed by miniz
+ * through png_write_xrgb (user/include/png_write.h, the writer Snip uses
+ * too). JPEG and GIF are not saved: Kovalen has no encoder for them. A
+ * picture opened from one is saved as a new file (main.c turns Save into
+ * Save as for it).
  *
  * OPENING reads the whole file into memory, asks the library for the
  * picture's size, checks it against Paint's limits BEFORE making the
@@ -21,9 +25,13 @@
  * the old file is never lost or left half-written, and a power cut
  * leaves the whole old picture or the whole new one. The BMP is written
  * row by row through a 64 KiB buffer, so saving a 4000 x 3000 picture
- * needs no 36 MB copy of it.
+ * needs no 36 MB copy of it. The PNG is made in memory first (miniz
+ * compresses the whole picture at once: an RGB copy, 3 bytes a pixel,
+ * plus the compressed file), then written; no memory for that is an
+ * error like any other, and the old file stays.
  */
 #include "paint.h"
+#include "png_write.h"
 
 int paint_save_fail_step;
 enum gfx_image_format paint_last_format;
@@ -192,7 +200,10 @@ int picture_load_handle(int handle, const char *name, struct gfx_surface *out, i
     }
     image_flatten(&picture);
     *out = picture;
-    *bits = img.format == GFX_FORMAT_BMP ? (img.bit_depth == 32 ? 32 : 24)
+    /* A BMP's own bits per pixel (1, 4, 8, 16, 24, 32: main.c says when
+     * saving makes a small one 24-bit); other formats: 24, or 32 with
+     * transparency. */
+    *bits = img.format == GFX_FORMAT_BMP ? (img.bit_depth > 0 ? img.bit_depth : 24)
                                          : (img.has_alpha ? 32 : 24);
     *file_size = info.size;
     paint_last_format = img.format;
@@ -200,6 +211,28 @@ int picture_load_handle(int handle, const char *name, struct gfx_surface *out, i
 }
 
 /* ----------------------------------------------------------- saving -- */
+
+/* Does `name` end in ".ext" (any case)? */
+static bool ends_with_extension(const char *name, const char *ext)
+{
+    size_t n = strlen(name), e = strlen(ext);
+    if (n < e + 2 || name[n - e - 1] != '.')
+        return false;
+    for (size_t i = 0; i < e; i++)
+        if (((uint8_t)name[n - e + i] | 0x20) != (uint8_t)ext[i])
+            return false;
+    return true;
+}
+
+enum picture_format picture_format_of(const char *path)
+{
+    const char *base = path_base_name(path);
+    if (ends_with_extension(base, "bmp"))
+        return PICTURE_BMP;
+    if (ends_with_extension(base, "png"))
+        return PICTURE_PNG;
+    return PICTURE_UNSAVED;
+}
 
 uint64_t picture_file_size(int32_t width, int32_t height, int bits)
 {
@@ -292,17 +325,63 @@ static int write_bmp(int handle, const struct gfx_surface *img, int bits)
     return err;
 }
 
-int picture_write(int handle, const struct gfx_surface *img, int bits)
+/*
+ * The PNG: made whole in memory by png_write_xrgb (miniz), then written.
+ * *written gets its size. The sides are within PNG_WRITE_SIDE_MAX
+ * (PAINT_MAX_SIDE is smaller), so NULL means no memory.
+ */
+static int write_png(int handle, const struct gfx_surface *img, uint64_t *written)
 {
-    return write_bmp(handle, img, bits);
+    size_t size = 0;
+    void *png = png_write_xrgb(img->pixels, img->width, img->height, img->stride, &size);
+    if (png == NULL)
+        return -ENOMEM;
+    int err;
+    if (paint_save_fail_step == 1) {
+        /* Self-test: "the disk filled up half-way". */
+        err = write_all(handle, png, size / 2);
+        if (err == 0)
+            err = -ENOSPC;
+    } else {
+        err = write_all(handle, png, size);
+    }
+    free(png);
+    if (err == 0)
+        *written = size;
+    return err;
 }
 
-int picture_save(const struct gfx_surface *img, const char *path, int bits, char *detail,
-                 size_t detail_size)
+int picture_write(int handle, const struct gfx_surface *img, enum picture_format format,
+                  int bits, uint64_t *written)
+{
+    uint64_t size = 0;
+    int err;
+    if (format == PICTURE_PNG) {
+        err = write_png(handle, img, &size);
+    } else if (format == PICTURE_BMP) {
+        err = write_bmp(handle, img, bits == 32 ? 32 : 24);
+        size = picture_file_size(img->width, img->height, bits == 32 ? 32 : 24);
+    } else {
+        err = -EINVAL;
+    }
+    if (written != NULL)
+        *written = err == 0 ? size : 0;
+    return err;
+}
+
+int picture_save(const struct gfx_surface *img, const char *path, int bits, uint64_t *written,
+                 char *detail, size_t detail_size)
 {
     detail[0] = '\0';
+    if (written != NULL)
+        *written = 0;
     const char *name = path_base_name(path);
     int err = path[0] == '\0' || name[0] == '\0' ? -EINVAL : 0;
+    enum picture_format format = picture_format_of(path);
+    if (err == 0 && format == PICTURE_UNSAVED) {
+        snprintf(detail, detail_size, "Paint can't save %s. %s", name, PAINT_SAVE_FORMATS);
+        return -EINVAL;
+    }
 
     /* 1. The new picture into a new file next to the old one (the library
      * refuses a folder and a read-only file). */
@@ -316,7 +395,8 @@ int picture_save(const struct gfx_surface *img, const char *path, int bits, char
         return err;
     }
     bool replacing = save.replacing;
-    err = write_bmp(save.handle, img, bits);
+    uint64_t size = 0;
+    err = picture_write(save.handle, img, format, bits, &size);
     if (err < 0) {
         file_save_abort(&save);
         snprintf(detail, detail_size, "Paint can't save %s. %s %s", name,
@@ -336,6 +416,8 @@ int picture_save(const struct gfx_surface *img, const char *path, int bits, char
                  paint_error_text(err), replacing ? "The file was not changed." : "");
         return err;
     }
+    if (written != NULL)
+        *written = size;
     return 0;
 }
 

@@ -48,7 +48,11 @@
  * - look: zoom, fit, the pixel grid, the status bar, full screen;
  * - change the picture ONLY with the Image commands - crop, resize and
  *   skew, rotate, flip, the canvas size (Properties): each is one undo
- *   step, and the status line says an agent did it.
+ *   step, and the status line says an agent did it. One that would push
+ *   an older undo step out of the history (its step limit or memory) is
+ *   refused, said in the status line, nothing changed (audit 18 M2;
+ *   history_keeps_undo): an agent never makes the person's earlier
+ *   changes impossible to undo.
  * Everything else is KUI_PERSON_ONLY: the File menu and recent files,
  * Exit, Cut/Copy/Paste/Paste from (the clipboard and the person's
  * files), Undo and Redo (they would take back the person's own work),
@@ -1538,9 +1542,13 @@ static void properties_dialog(kui_ui *ui, const struct dialog *d)
              app.path[0] != '\0' ? path_base_name(app.path) : "Untitled (not saved)");
     kui_text(ui, line, KUI_KEY("file"), .width = KUI_GROW, .height = KUI_FIXED(22),
              .color = KUI_TOKEN(KUI_C_TEXT_2), .pad = { .top = 4 });
+    /* What Save writes: the name's format (a new picture: BMP). */
+    enum picture_format format = picture_format_of(app.path);
     if (app.file_size > 0) {
         format_bytes(app.file_size, size, sizeof size);
         snprintf(line, sizeof line, "Size on disk: %s", size);
+    } else if (format == PICTURE_PNG) {
+        snprintf(line, sizeof line, "Size when saved: smaller than a BMP (compressed)");
     } else {
         format_bytes(picture_file_size(app.img.width, app.img.height, app.bits), size,
                      sizeof size);
@@ -1548,7 +1556,12 @@ static void properties_dialog(kui_ui *ui, const struct dialog *d)
     }
     kui_text(ui, line, KUI_KEY("disk"), .width = KUI_GROW, .height = KUI_FIXED(22),
              .color = KUI_TOKEN(KUI_C_TEXT_2));
-    snprintf(line, sizeof line, "Colours: %d-bit BMP", app.bits);
+    if (format == PICTURE_PNG)
+        snprintf(line, sizeof line, "Colours: 24-bit PNG");
+    else if (format == PICTURE_BMP || app.path[0] == '\0')
+        snprintf(line, sizeof line, "Colours: %d-bit BMP", app.bits);
+    else
+        snprintf(line, sizeof line, "Colours: %d-bit (saved as BMP or PNG)", app.bits);
     kui_text(ui, line, KUI_KEY("bits"), .width = KUI_GROW, .height = KUI_FIXED(22),
              .color = KUI_TOKEN(KUI_C_TEXT_2));
     kui_box(ui, .height = KUI_FIXED(10));

@@ -88,6 +88,7 @@ static void drop_all(struct history *h)
 
 void history_clear(struct history *h)
 {
+    h->edits++;
     drop_all(h);
     if (h->open)
         step_free(&h->current);
@@ -144,6 +145,7 @@ int history_begin(struct history *h, const struct gfx_surface *img, const char *
     h->current.width = img->width;
     h->current.height = img->height;
     strlcpy(h->current.name, name, sizeof h->current.name);
+    h->picture = img;
     h->drawn_count = 0;
     h->open = true;
     h->lost = false;
@@ -271,6 +273,37 @@ static void close_maps(struct history *h)
     h->open = false;
 }
 
+/*
+ * NO-OP STEPS (L7). A step can save tiles whose pixels end up as they
+ * were: a paste deleted again, a selection moved and dropped back in its
+ * place, a stroke over the same colour. Before a step is kept, its tiles
+ * equal to the picture's are dropped; a step left with none is not a
+ * change at all (no "Undo", no "*"). The cost is one compare of the
+ * step's own tiles, less than saving them was.
+ */
+static void drop_unchanged(struct history *h, struct step *s)
+{
+    const struct gfx_surface *img = h->picture;
+    if (img == NULL || img->width != s->width || img->height != s->height)
+        return;
+    size_t kept = 0;
+    for (size_t i = 0; i < s->count; i++) {
+        int32_t w, rows;
+        const uint32_t *at = tile_origin(img, h->tiles_x, s->tiles[i].index, &w, &rows);
+        bool same = true;
+        for (int32_t y = 0; y < rows && same; y++)
+            same = memcmp(at + (size_t)y * img->stride, s->tiles[i].pixels + (size_t)y * TILE,
+                          (size_t)w * 4) == 0;
+        if (same) {
+            free(s->tiles[i].pixels);
+            s->bytes -= TILE_BYTES + sizeof(struct tile_copy);
+        } else {
+            s->tiles[kept++] = s->tiles[i];
+        }
+    }
+    s->count = kept;
+}
+
 /* Put step s on the list as the newest undo step (it is moved in). */
 static void push(struct history *h, struct step *s)
 {
@@ -288,6 +321,7 @@ static void push(struct history *h, struct step *s)
             step_free(s);
             h->saved_lost = true;
             h->written_lost = true;
+            h->edits++;
             return;
         }
         if (h->count > 0)
@@ -299,6 +333,7 @@ static void push(struct history *h, struct step *s)
     h->steps[h->count++] = *s;
     h->position = h->count;
     h->bytes += s->bytes;
+    h->edits++;
     memset(s, 0, sizeof *s);
     while (h->count > HISTORY_MAX_STEPS ||
            (h->bytes > HISTORY_MAX_BYTES && h->count > 1))
@@ -318,8 +353,10 @@ void history_commit(struct history *h)
         h->saved_lost = true;
         h->written_lost = true;
         h->lost = false;
+        h->edits++;
         return;
     }
+    drop_unchanged(h, &h->current);
     if (h->current.count == 0) {
         step_free(&h->current);             /* nothing changed */
         return;
@@ -354,6 +391,49 @@ void history_replace_picture(struct history *h, struct gfx_surface *img,
     *img = *next;
     memset(next, 0, sizeof *next);
     push(h, &s);
+}
+
+/* ------------------------------------------- the person's steps kept -- */
+
+/*
+ * AGENTS' STEPS (M2, docs/AI.md 3.1). A change an agent makes must not
+ * push the person's older steps out of the history (make_room drops the
+ * oldest undo steps when the list is over HISTORY_MAX_STEPS or
+ * HISTORY_MAX_BYTES): the person could then never get back the picture
+ * from before. So before an agent's change the caller asks whether a
+ * step of `step_bytes` would fit beside every undo step there is now -
+ * the redo steps go anyway, as with any new change. Memory running out
+ * (paint_malloc failing) can still drop steps, as for the person's own
+ * changes: that is not the agent's doing and keeps Paint running.
+ */
+bool history_keeps_undo(const struct history *h, size_t step_bytes)
+{
+    size_t undo = 0;
+    for (size_t i = 0; i < h->position; i++)
+        undo += h->steps[i].bytes;
+    if (h->position + 1 > HISTORY_MAX_STEPS)
+        return false;
+    return h->position == 0 || undo + step_bytes <= HISTORY_MAX_BYTES;
+}
+
+size_t history_rect_bytes(const struct history *h, const struct gfx_surface *img,
+                          struct gfx_rect r)
+{
+    r = gfx_rect_intersect(r, gfx_surface_rect(img));
+    if (gfx_rect_empty(r))
+        return 0;
+    int32_t tx0 = r.x >> TILE_SHIFT, tx1 = (r.x + r.w - 1) >> TILE_SHIFT;
+    int32_t ty0 = r.y >> TILE_SHIFT, ty1 = (r.y + r.h - 1) >> TILE_SHIFT;
+    /* With a step open for this picture, the tiles it saved already cost
+     * nothing more. */
+    bool maps = h->open && h->slot != NULL &&
+                h->tiles_x == ((img->width + TILE - 1) >> TILE_SHIFT);
+    size_t tiles = 0;
+    for (int32_t ty = ty0; ty <= ty1; ty++)
+        for (int32_t tx = tx0; tx <= tx1; tx++)
+            if (!maps || h->slot[(uint32_t)(ty * h->tiles_x + tx)] == NO_SLOT)
+                tiles++;
+    return tiles * (TILE_BYTES + sizeof(struct tile_copy));
 }
 
 /* ------------------------------------------------------- undo / redo -- */
@@ -395,6 +475,7 @@ int history_undo(struct history *h, struct gfx_surface *img)
         return 1;
     swap_step(&h->steps[h->position - 1], img);
     h->position--;
+    h->edits++;
     return 0;
 }
 
@@ -406,6 +487,7 @@ int history_redo(struct history *h, struct gfx_surface *img)
         return 1;
     swap_step(&h->steps[h->position], img);
     h->position++;
+    h->edits++;
     return 0;
 }
 

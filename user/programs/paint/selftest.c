@@ -567,6 +567,84 @@ static bool test_history(void)
 
 /* ------------------------------------------------------------ selection -- */
 
+/* A floating selection drawn (M4's faster drawing) against the plain
+ * rule, pixel by pixel: every move of a preview restores, fills the hole
+ * and draws the pixels stretched to rect (nearest pixel), masked and
+ * see-through as set; random sizes, places (partly off the picture),
+ * stretches, masks, holes, over several moves of one live step. */
+static bool test_selection_draw_exact(void)
+{
+    for (int round = 0; round < 60; round++) {
+        struct gfx_surface img, original, want;
+        CHECK(image_new(&img, 70, 50, WHITE) == 0);
+        random_picture(&img);
+        CHECK(copy_of(&img, &original));
+        CHECK(copy_of(&img, &want));
+        struct history h;
+        history_init(&h);
+        CHECK(history_begin(&h, &img, "Move", true) == 0);
+        struct selection sel;
+        memset(&sel, 0, sizeof sel);
+        int32_t pw = 1 + random_in(30), ph = 1 + random_in(20);
+        CHECK(image_new(&sel.pixels, pw, ph, WHITE) == 0);
+        random_picture(&sel.pixels);
+        for (int32_t i = 0; i < pw * ph / 3; i++)       /* some of the key colour */
+            sel.pixels.pixels[random_in(ph) * sel.pixels.stride + random_in(pw)] = RED;
+        bool masked = random_in(2) != 0;
+        if (masked) {
+            sel.mask = malloc((size_t)pw * ph);
+            CHECK(sel.mask != NULL);
+            for (int32_t i = 0; i < pw * ph; i++)
+                sel.mask[i] = (uint8_t)(random_in(3) != 0);
+        }
+        sel.active = sel.floating = true;
+        sel.transparent = random_in(3) == 0;
+        sel.key = RED;
+        sel.hole_color = BLUE;
+        sel.hole = random_in(2) ? gfx_rect_make(random_in(40), random_in(30), 1 + random_in(30),
+                                                1 + random_in(20))
+                                : gfx_rect_make(0, 0, 0, 0);
+        for (int move = 0; move < 4; move++) {
+            sel.rect = gfx_rect_make(random_in(90) - 20, random_in(70) - 20, 1 + random_in(60),
+                                     1 + random_in(40));
+            if (random_in(3) == 0)
+                sel.rect.w = pw, sel.rect.h = ph;           /* not stretched */
+            struct target t;
+            target_init(&t, &img, &h);
+            selection_redraw(&sel, &t);
+            CHECK(t.error == 0);
+        }
+        /* The rule, for the last place. */
+        for (int32_t y = 0; y < want.height; y++)
+            for (int32_t x = 0; x < want.width; x++) {
+                uint32_t p = pixel(&original, x, y);
+                if (gfx_rect_contains(sel.hole, x, y))
+                    p = BLUE;
+                if (gfx_rect_contains(sel.rect, x, y)) {
+                    int64_t sx = (int64_t)(x - sel.rect.x) * pw / sel.rect.w;
+                    int64_t sy = (int64_t)(y - sel.rect.y) * ph / sel.rect.h;
+                    uint32_t q = pixel(&sel.pixels, (int32_t)sx, (int32_t)sy);
+                    if ((!masked || sel.mask[sy * pw + sx]) && !(sel.transparent && q == RED))
+                        p = q;
+                }
+                set_pixel(&want, x, y, p);
+            }
+        if (!same(&img, &want))
+            printf("paint selftest: selection drawn wrong in round %d (%dx%d to %d,%d %dx%d)\n",
+                   round, (int)pw, (int)ph, (int)sel.rect.x, (int)sel.rect.y, (int)sel.rect.w,
+                   (int)sel.rect.h);
+        CHECK(same(&img, &want));
+        history_cancel(&h, &img);
+        CHECK(same(&img, &original));
+        selection_free(&sel);
+        history_free(&h);
+        gfx_surface_free(&img);
+        gfx_surface_free(&original);
+        gfx_surface_free(&want);
+    }
+    return true;
+}
+
 static bool test_selection(void)
 {
     struct history h;
@@ -703,7 +781,7 @@ static bool test_files(void)
     int bits;
     uint64_t size;
     for (int b = 24; b <= 32; b += 8) {
-        CHECK(picture_save(&img, TEST_DIR "/round.bmp", b, detail, sizeof detail) == 0);
+        CHECK(picture_save(&img, TEST_DIR "/round.bmp", b, NULL, detail, sizeof detail) == 0);
         struct file_info info;
         CHECK(file_stat(TEST_DIR "/round.bmp", &info) == 0);
         CHECK(info.size == picture_file_size(123, 45, b));
@@ -719,7 +797,7 @@ static bool test_files(void)
     {
         int out = file_open(TEST_DIR "/handle.bmp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
         CHECK(out >= 0);
-        CHECK(picture_write(out, &img, 24) == 0);
+        CHECK(picture_write(out, &img, PICTURE_BMP, 24, NULL) == 0);
         handle_close(out);
         int in = file_open(TEST_DIR "/handle.bmp", FILE_READ);
         CHECK(in >= 0);
@@ -746,7 +824,7 @@ static bool test_files(void)
     CHECK(image_new(&other, 10, 10, RED) == 0);
     for (int step = 1; step <= 3; step++) {
         paint_save_fail_step = step;
-        CHECK(picture_save(&other, TEST_DIR "/round.bmp", 24, detail, sizeof detail) < 0);
+        CHECK(picture_save(&other, TEST_DIR "/round.bmp", 24, NULL, detail, sizeof detail) < 0);
         CHECK(detail[0] != '\0');
         paint_save_fail_step = 0;
         CHECK(picture_load(TEST_DIR "/round.bmp", &back, &bits, &size, detail,
@@ -757,15 +835,16 @@ static bool test_files(void)
     }
     /* Saving a new file failing: nothing at all is left. */
     paint_save_fail_step = 1;
-    CHECK(picture_save(&other, TEST_DIR "/new.bmp", 24, detail, sizeof detail) < 0);
+    CHECK(picture_save(&other, TEST_DIR "/new.bmp", 24, NULL, detail, sizeof detail) < 0);
     paint_save_fail_step = 0;
     CHECK(entries() == 1);
     /* Real errors. */
-    CHECK(picture_save(&other, TEST_DIR "/no/such/folder.bmp", 24, detail, sizeof detail) < 0);
-    CHECK(picture_save(&other, TEST_DIR, 24, detail, sizeof detail) < 0);
+    CHECK(picture_save(&other, TEST_DIR "/no/such/folder.bmp", 24, NULL, detail,
+                       sizeof detail) < 0);
+    CHECK(picture_save(&other, TEST_DIR, 24, NULL, detail, sizeof detail) < 0);
     CHECK(entries() == 1);
     /* Replacing works. */
-    CHECK(picture_save(&other, TEST_DIR "/round.bmp", 24, detail, sizeof detail) == 0);
+    CHECK(picture_save(&other, TEST_DIR "/round.bmp", 24, NULL, detail, sizeof detail) == 0);
     CHECK(picture_load(TEST_DIR "/round.bmp", &back, &bits, &size, detail, sizeof detail) == 0);
     CHECK(same(&other, &back));
     gfx_surface_free(&back);
@@ -786,7 +865,7 @@ static bool test_out_of_memory(void)
     char detail[300];
     int bits;
     uint64_t size;
-    CHECK(picture_save(&img, TEST_DIR "/oom.bmp", 24, detail, sizeof detail) == 0);
+    CHECK(picture_save(&img, TEST_DIR "/oom.bmp", 24, NULL, detail, sizeof detail) == 0);
 
     /* Picture operations: fail, or succeed - never half. */
     for (int n = 0; n < 8; n++) {
@@ -907,14 +986,43 @@ static bool test_speed(int32_t width, int32_t height)
     CHECK(history_undo(&h, &img) == 0);
     uint64_t undo_ms = uptime_ms() - start;
     CHECK(pixel(&img, 1, 1) == WHITE);
+    history_free(&h);
+
+    /* Select all, then move the floating selection 10 times by (5, 3):
+     * what every pointer move of the drag does (tools.c redraw_live). */
+    int32_t ix = width / 2 / 3 * 3, iy = height / 2 / 7 * 7;     /* a coloured pixel */
+    uint32_t corner = pixel(&img, 0, 0), inside = pixel(&img, ix, iy);
+    CHECK(corner != WHITE && inside != WHITE);
+    struct selection sel;
+    memset(&sel, 0, sizeof sel);
+    history_init(&h);
+    CHECK(selection_set_rect(&sel, &img, gfx_surface_rect(&img)));
+    CHECK(history_begin(&h, &img, "Move", true) == 0);
+    CHECK(selection_lift(&sel, &img, true, WHITE) == 0);
+    start = uptime_ms();
+    for (int move = 0; move < 10; move++) {
+        sel.rect.x += 5;
+        sel.rect.y += 3;
+        target_init(&t, &img, &h);
+        selection_redraw(&sel, &t);
+        CHECK(t.error == 0);
+    }
+    uint64_t move_ms = (uptime_ms() - start + 5) / 10;
+    /* The picture shows the hole at the top-left and the pixels moved. */
+    CHECK(pixel(&img, 0, 0) == WHITE && pixel(&img, 50, 30) == corner);
+    CHECK(pixel(&img, ix + 50, iy + 30) == inside);
+    history_cancel(&h, &img);
+    selection_free(&sel);
+    CHECK(pixel(&img, 0, 0) == corner && pixel(&img, ix, iy) == inside);
     printf("paint selftest: %dx%d: one frame %lu ms at 100%%, %lu ms at 12.5%%, %lu ms at "
-           "800%%; fill %lu ms, undo %lu ms\n", (int)width, (int)height,
-           (unsigned long)render_ms[0], (unsigned long)render_ms[1],
-           (unsigned long)render_ms[2], (unsigned long)fill_ms, (unsigned long)undo_ms);
+           "800%%; fill %lu ms, undo %lu ms; a select-all move %lu ms\n", (int)width,
+           (int)height, (unsigned long)render_ms[0], (unsigned long)render_ms[1],
+           (unsigned long)render_ms[2], (unsigned long)fill_ms, (unsigned long)undo_ms,
+           (unsigned long)move_ms);
     /* Generous bounds (an emulator without acceleration is slow); they
      * catch something going quadratic, not a few milliseconds. */
     CHECK(render_ms[0] < 1000 && render_ms[1] < 3000 && render_ms[2] < 1000);
-    CHECK(fill_ms < 20000 && undo_ms < 5000);
+    CHECK(fill_ms < 20000 && undo_ms < 5000 && move_ms < 3000);
     history_free(&h);
     gfx_surface_free(&img);
     gfx_surface_free(&screen);
@@ -938,7 +1046,7 @@ static int save_only(const char *path, const char *number)
         return 1;
     random_picture(&img);
     char detail[300];
-    int err = picture_save(&img, path, 24, detail, sizeof detail);
+    int err = picture_save(&img, path, 24, NULL, detail, sizeof detail);
     if (err < 0)
         printf("paint: %s\n", detail);
     gfx_surface_free(&img);
@@ -1118,7 +1226,7 @@ static bool write_picture(const char *path, int32_t w, int32_t h, uint32_t color
     char detail[200];
     if (image_new(&img, w, h, color) < 0)
         return false;
-    int err = picture_save(&img, path, 24, detail, sizeof detail);
+    int err = picture_save(&img, path, 24, NULL, detail, sizeof detail);
     gfx_surface_free(&img);
     return err == 0;
 }
@@ -1477,15 +1585,15 @@ static bool test_window(void)
     CHECK(win_chosen(a, h, TEST_DIR "/small.bmp"));
     CHECK(app.dialog.kind == DIALOG_NONE && app.img.width == 30 && app.img.height == 20);
     CHECK(strcmp(kui_app_title(a), "small.bmp - Paint") == 0);
-    /* Save as under a .png name: dropped, said, the file untouched. */
+    /* Save as under a .gif name: dropped, said, the file untouched. */
     win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
     CHECK(strncmp(app.scene_log, "choose save", 11) == 0 && strstr(app.scene_log, "small.bmp"));
-    h = file_open(TEST_DIR "/out.png", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    h = file_open(TEST_DIR "/out.gif", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
     CHECK(h >= 0);
-    CHECK(win_chosen(a, h, TEST_DIR "/out.png"));
+    CHECK(win_chosen(a, h, TEST_DIR "/out.gif"));
     CHECK(strcmp(app.scene_log, "save finish drop") == 0);
     CHECK(win_saved(a, -EINVAL));
-    CHECK(app.dialog.purpose == PURPOSE_NOTICE && strstr(app.dialog.text, "BMP pictures only"));
+    CHECK(app.dialog.purpose == PURPOSE_NOTICE && strstr(app.dialog.text, "BMP and PNG"));
     win_key(a, KEY_ENTER, 0);
     /* A good Save as: written, committed, then the picture has its name. */
     win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
@@ -1547,9 +1655,467 @@ static bool test_window(void)
     paint_scene_close(a);
     file_delete(TEST_DIR "/junk.bmp");
     file_delete(TEST_DIR "/small.bmp");
-    file_delete(TEST_DIR "/out.png");
+    file_delete(TEST_DIR "/out.gif");
     file_delete(TEST_DIR "/out.bmp");
     file_delete(TEST_DIR "/dropped.bmp");
+    return true;
+}
+
+/* --------------------------------------------------- audit 18's fixes -- */
+
+/* A pencil line across the picture, as the person draws it. */
+static bool win_stroke(kui_app *a, int32_t px0, int32_t py0, int32_t px1, int32_t py1)
+{
+    int32_t x0, y0, x1, y1;
+    if (!picture_point(a, px0, py0, &x0, &y0) || !picture_point(a, px1, py1, &x1, &y1))
+        return false;
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 1, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x1, y1, 0, 0, 0, 5);
+    win_pointer(a, KUI_EV_POINTER_UP, x1, y1, 1, 0, 0, 5);
+    return true;
+}
+
+/* An 8-bit (paletted) BMP of w x h in grey levels, by hand. */
+static bool write_bmp8(const char *path, int32_t w, int32_t h)
+{
+    uint8_t file[14 + 40 + 256 * 4 + 64 * 64];
+    uint32_t row = ((uint32_t)w + 3) & ~3u, size = 14 + 40 + 1024 + row * (uint32_t)h;
+    if (w > 64 || h > 64)
+        return false;
+    memset(file, 0, sizeof file);
+    uint8_t *p = file;
+    p[0] = 'B'; p[1] = 'M';
+    memcpy(p + 2, &size, 4);
+    uint32_t v = 14 + 40 + 1024;
+    memcpy(p + 10, &v, 4);
+    v = 40;
+    memcpy(p + 14, &v, 4);
+    memcpy(p + 18, &w, 4);
+    memcpy(p + 22, &h, 4);
+    p[26] = 1;
+    p[28] = 8;
+    v = 256;
+    memcpy(p + 46, &v, 4);
+    for (int i = 0; i < 256; i++) {
+        p[54 + 4 * i] = p[55 + 4 * i] = p[56 + 4 * i] = (uint8_t)i;
+    }
+    for (int32_t y = 0; y < h; y++)
+        for (int32_t x = 0; x < w; x++)
+            p[54 + 1024 + (uint32_t)y * row + (uint32_t)x] = (uint8_t)(x * 16 + y);
+    int out = file_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (out < 0)
+        return false;
+    bool ok = file_write(out, file, size) == (long)size;
+    handle_close(out);
+    return ok;
+}
+
+/* What the file at path is, by its first bytes. */
+static enum gfx_image_format file_format(const char *path)
+{
+    uint8_t head[16];
+    int in = file_open(path, FILE_READ);
+    if (in < 0)
+        return GFX_FORMAT_UNKNOWN;
+    long n = file_read(in, head, sizeof head);
+    handle_close(in);
+    return n > 0 ? gfx_image_sniff(head, (size_t)n) : GFX_FORMAT_UNKNOWN;
+}
+
+/* M5, L8: PNG saved (the core); a name Paint can't save refused before
+ * anything is written; a small BMP's depth reported. */
+static bool test_png_files(void)
+{
+    CHECK(picture_format_of("/a/b.png") == PICTURE_PNG);
+    CHECK(picture_format_of("B.PNG") == PICTURE_PNG);
+    CHECK(picture_format_of("x.Bmp") == PICTURE_BMP);
+    CHECK(picture_format_of("photo.jpg") == PICTURE_UNSAVED);
+    CHECK(picture_format_of("photo") == PICTURE_UNSAVED);
+    CHECK(picture_format_of(".png") == PICTURE_UNSAVED);
+    CHECK(picture_format_of("dir.png/x") == PICTURE_UNSAVED);
+
+    struct gfx_surface img, back, other;
+    CHECK(image_new(&img, 123, 45, WHITE) == 0);
+    random_picture(&img);
+    char detail[300];
+    int bits;
+    uint64_t size, written = 0;
+    CHECK(picture_save(&img, TEST_DIR "/round.png", 24, &written, detail, sizeof detail) == 0);
+    struct file_info info;
+    CHECK(file_stat(TEST_DIR "/round.png", &info) == 0 && info.size == written && written > 0);
+    CHECK(file_format(TEST_DIR "/round.png") == GFX_FORMAT_PNG);
+    CHECK(picture_load(TEST_DIR "/round.png", &back, &bits, &size, detail,
+                       sizeof detail) == 0);
+    CHECK(paint_last_format == GFX_FORMAT_PNG && bits == 24 && size == info.size);
+    CHECK(same(&img, &back));
+    gfx_surface_free(&back);
+    /* The chooser's way: into a handle. */
+    int out = file_open(TEST_DIR "/handle.png", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(out >= 0);
+    CHECK(picture_write(out, &img, PICTURE_PNG, 24, &written) == 0 && written > 0);
+    handle_close(out);
+    CHECK(picture_load(TEST_DIR "/handle.png", &back, &bits, &size, detail, sizeof detail) == 0);
+    CHECK(size == written && same(&img, &back));
+    gfx_surface_free(&back);
+    CHECK(file_delete(TEST_DIR "/handle.png") == 0);
+    /* A failing PNG save leaves the old file whole, nothing else. */
+    CHECK(image_new(&other, 10, 10, RED) == 0);
+    for (int step = 1; step <= 3; step++) {
+        paint_save_fail_step = step;
+        CHECK(picture_save(&other, TEST_DIR "/round.png", 24, NULL, detail, sizeof detail) < 0);
+        paint_save_fail_step = 0;
+        CHECK(picture_load(TEST_DIR "/round.png", &back, &bits, &size, detail,
+                           sizeof detail) == 0);
+        CHECK(same(&img, &back));
+        gfx_surface_free(&back);
+        CHECK(entries() == 1);
+    }
+    /* JPEG and GIF: refused with the true reason, nothing written. */
+    CHECK(picture_save(&img, TEST_DIR "/photo.jpg", 24, &written, detail, sizeof detail) ==
+          -EINVAL);
+    CHECK(written == 0 && strstr(detail, "BMP and PNG") != NULL);
+    CHECK(strstr(detail, "no PNG") == NULL);
+    CHECK(entries() == 1);
+    CHECK(file_delete(TEST_DIR "/round.png") == 0);
+    /* L8: an 8-bit BMP says so (its bits), and saves as 24-bit. */
+    CHECK(write_bmp8(TEST_DIR "/grey8.bmp", 5, 3));
+    CHECK(picture_load(TEST_DIR "/grey8.bmp", &back, &bits, &size, detail, sizeof detail) == 0);
+    CHECK(bits == 8 && back.width == 5 && back.height == 3);
+    gfx_surface_free(&back);
+    CHECK(file_delete(TEST_DIR "/grey8.bmp") == 0);
+    gfx_surface_free(&img);
+    gfx_surface_free(&other);
+    return true;
+}
+
+/* M5, L2, L8 in the window: an opened PNG saved in place as a PNG; Save
+ * as .png through the chooser; a .jpg name refused with the true reason;
+ * a new file named x.jpg asks for a name; an 8-bit BMP is said. */
+static bool test_png_window(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    app.scene_chooser = true;
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    /* Save as under a .png name: written as a PNG, committed. */
+    win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    CHECK(strncmp(app.scene_log, "choose save", 11) == 0);
+    file_delete(TEST_DIR "/w.png");
+    int h = file_open(TEST_DIR "/w.png", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/w.png"));
+    CHECK(strcmp(app.scene_log, "save finish commit") == 0);
+    CHECK(win_saved(a, 0));
+    CHECK(strcmp(app.path, TEST_DIR "/w.png") == 0 && !history_modified(&app.hist));
+    CHECK(file_format(TEST_DIR "/w.png") == GFX_FORMAT_PNG);
+    struct file_info info;
+    CHECK(file_stat(TEST_DIR "/w.png", &info) == 0 && app.file_size == info.size);
+    /* Drawn on, then Ctrl+S: the PNG is replaced by a PNG, in place. */
+    CHECK(win_stroke(a, 100, 100, 300, 140));
+    CHECK(history_modified(&app.hist));
+    win_chord(a, 's', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_NONE && !history_modified(&app.hist));
+    CHECK(strncmp(app.status, "Saved", 5) == 0);
+    CHECK(file_format(TEST_DIR "/w.png") == GFX_FORMAT_PNG);
+    struct gfx_surface back;
+    int bits;
+    uint64_t size;
+    char detail[300];
+    CHECK(picture_load(TEST_DIR "/w.png", &back, &bits, &size, detail, sizeof detail) == 0);
+    CHECK(same(&app.img, &back));
+    gfx_surface_free(&back);
+    /* A .jpg name: dropped, and the notice says what Paint saves. */
+    win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    h = file_open(TEST_DIR "/w.jpg", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/w.jpg"));
+    CHECK(strcmp(app.scene_log, "save finish drop") == 0);
+    CHECK(win_saved(a, -EINVAL));
+    CHECK(app.dialog.purpose == PURPOSE_NOTICE && strstr(app.dialog.text, "BMP and PNG"));
+    CHECK(strstr(app.dialog.text, "no PNG") == NULL);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(strcmp(app.path, TEST_DIR "/w.png") == 0);
+    /* The typed Save as: .jpg refused with the same reason. */
+    app.scene_chooser = false;
+    win_chord(a, 's', MOD_LEFT_CTRL | MOD_LEFT_SHIFT);
+    CHECK(app.dialog.kind == DIALOG_PROMPT && app.dialog.purpose == PURPOSE_SAVE_AS);
+    CHECK(win_field(a, ui_dialog_field_id(), TEST_DIR "/typed.jpg") == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(app.dialog.purpose == PURPOSE_SAVE_AS && strstr(app.dialog.error, "BMP and PNG"));
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(app.dialog.kind == DIALOG_NONE);
+    /* L2: a new file named on the command line as x.jpg (it doesn't
+     * exist): Save asks for a name, suggests x.png, writes nothing. */
+    strlcpy(app.path, TEST_DIR "/new.jpg", sizeof app.path);
+    app.file_size = 0;
+    app.scene_chooser = true;
+    CHECK(win_stroke(a, 50, 50, 90, 60));
+    win_chord(a, 's', MOD_LEFT_CTRL);
+    CHECK(strncmp(app.scene_log, "choose save", 11) == 0 && strstr(app.scene_log, "new.png"));
+    CHECK(file_stat(TEST_DIR "/new.jpg", &info) == -ENOENT);
+    CHECK(win_chosen(a, -ECANCELED, NULL));
+    app.scene_chooser = false;
+    win_chord(a, 's', MOD_LEFT_CTRL);
+    CHECK(app.dialog.purpose == PURPOSE_SAVE_AS && strstr(app.dialog.field, "new.png"));
+    win_key(a, KEY_ESCAPE, 0);
+    CHECK(file_stat(TEST_DIR "/new.jpg", &info) == -ENOENT);
+    /* L8: an 8-bit BMP opened is said, and its save says 24-bit. */
+    CHECK(write_bmp8(TEST_DIR "/grey8.bmp", 6, 4));
+    win_chord(a, 'n', MOD_LEFT_CTRL);
+    if (app.dialog.purpose == PURPOSE_ASK_SAVE)
+        win_type(a, "d");
+    app.scene_chooser = true;
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    h = file_open(TEST_DIR "/grey8.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/grey8.bmp"));
+    CHECK(app.img.width == 6 && strstr(app.status, "8 bits a pixel") != NULL);
+    CHECK(win_stroke(a, 0, 0, 5, 3));
+    win_chord(a, 's', MOD_LEFT_CTRL);
+    CHECK(strstr(app.status, "as a 24-bit BMP") != NULL);
+    CHECK(picture_load(TEST_DIR "/grey8.bmp", &back, &bits, &size, detail, sizeof detail) == 0);
+    CHECK(bits == 24);
+    gfx_surface_free(&back);
+    paint_scene_close(a);
+    file_delete(TEST_DIR "/w.png");
+    file_delete(TEST_DIR "/w.jpg");
+    file_delete(TEST_DIR "/grey8.bmp");
+    return true;
+}
+
+/* M1: the chooser is not modal; what the person drew while it was up is
+ * not thrown away by its answer. */
+static bool test_chooser_changes(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    app.scene_chooser = true;
+    CHECK(write_picture(TEST_DIR "/m1.bmp", 30, 20, gfx_rgb(0x10, 0x20, 0x30)));
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    /* Nothing unsaved: Ctrl+O asks the chooser at once; the person draws
+     * on; the answer comes - the question comes first. */
+    CHECK(!history_modified(&app.hist));
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    CHECK(strncmp(app.scene_log, "choose open", 11) == 0);
+    CHECK(win_stroke(a, 100, 100, 300, 140));
+    CHECK(history_modified(&app.hist));
+    int h = file_open(TEST_DIR "/m1.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/m1.bmp"));
+    CHECK(app.dialog.purpose == PURPOSE_ASK_SAVE);
+    CHECK(app.img.width == 800 && history_modified(&app.hist));
+    win_type(a, "c");                       /* Cancel: the drawing stays */
+    CHECK(app.dialog.kind == DIALOG_NONE && app.img.width == 800 && history_can_undo(&app.hist));
+    /* The same, and "Don't save": the chosen picture opens. */
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    win_type(a, "d");                       /* the unsaved stroke may go */
+    CHECK(strncmp(app.scene_log, "choose open", 11) == 0);
+    CHECK(win_stroke(a, 100, 200, 300, 240));
+    h = file_open(TEST_DIR "/m1.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/m1.bmp"));
+    CHECK(app.dialog.purpose == PURPOSE_ASK_SAVE);
+    win_type(a, "d");
+    CHECK(app.img.width == 30 && !history_modified(&app.hist));
+    /* Nothing drawn meanwhile: it opens at once, as before. */
+    win_chord(a, 'o', MOD_LEFT_CTRL);
+    h = file_open(TEST_DIR "/m1.bmp", FILE_READ);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/m1.bmp"));
+    CHECK(app.dialog.kind == DIALOG_NONE && app.img.width == 30);
+    /* Save first, then New: drawn on between the write and SAVED - New
+     * asks again instead of throwing the stroke away. */
+    win_chord(a, 'n', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_NONE && app.img.width == 800);
+    CHECK(win_stroke(a, 10, 10, 200, 40));
+    win_chord(a, 'n', MOD_LEFT_CTRL);
+    CHECK(app.dialog.purpose == PURPOSE_ASK_SAVE);
+    win_type(a, "s");                       /* Untitled: the Save chooser */
+    CHECK(strncmp(app.scene_log, "choose save", 11) == 0);
+    file_delete(TEST_DIR "/m1-saved.bmp");
+    h = file_open(TEST_DIR "/m1-saved.bmp", FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    CHECK(win_chosen(a, h, TEST_DIR "/m1-saved.bmp"));
+    CHECK(strcmp(app.scene_log, "save finish commit") == 0);
+    CHECK(win_stroke(a, 10, 300, 200, 340));    /* while "Saving..." */
+    CHECK(win_saved(a, 0));
+    CHECK(app.dialog.purpose == PURPOSE_ASK_SAVE);
+    CHECK(app.img.width == 800 && history_modified(&app.hist));
+    win_type(a, "c");
+    CHECK(app.dialog.kind == DIALOG_NONE && history_modified(&app.hist));
+    paint_scene_close(a);
+    file_delete(TEST_DIR "/m1.bmp");
+    file_delete(TEST_DIR "/m1-saved.bmp");
+    return true;
+}
+
+/* M2: an agent's change may not push the person's steps out of the undo
+ * history. The rule itself (bytes and steps), then the window. */
+static bool test_agent_keeps_undo(void)
+{
+    struct history h;
+    history_init(&h);
+    struct step steps[3];
+    memset(steps, 0, sizeof steps);
+    steps[0].bytes = steps[1].bytes = 60u * 1024 * 1024;
+    steps[2].bytes = 10u * 1024 * 1024;         /* a redo step */
+    h.steps = steps;
+    h.count = 3;
+    h.position = 2;
+    CHECK(history_keeps_undo(&h, 40u * 1024 * 1024));     /* 160 MB: fits */
+    CHECK(!history_keeps_undo(&h, 41u * 1024 * 1024));    /* would drop step 0 */
+    h.position = 0;
+    CHECK(history_keeps_undo(&h, 500u * 1024 * 1024));    /* nothing to lose */
+    h.position = HISTORY_MAX_STEPS;
+    h.steps = NULL;
+    CHECK(!history_keeps_undo(&h, 1));                    /* (only counted) */
+    memset(&h, 0, sizeof h);
+
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    /* The person: a small picture, then flips up to the step limit. */
+    win_chord(a, 'e', MOD_LEFT_CTRL);
+    CHECK(app.dialog.kind == DIALOG_PROPERTIES);
+    CHECK(win_field(a, ui_form_field_id(FF_WIDTH), "20") == 0);
+    CHECK(win_field(a, ui_form_field_id(FF_HEIGHT), "10") == 0);
+    win_key(a, KEY_ENTER, 0);
+    CHECK(app.img.width == 20 && app.img.height == 10);
+    while (app.hist.position < HISTORY_MAX_STEPS)
+        command_run(CMD_FLIP_HORIZONTAL);
+    CHECK(app.hist.position == HISTORY_MAX_STEPS);
+    CHECK(strcmp(app.hist.steps[0].name, "Canvas size") == 0);
+    paint_scene_poke(a);
+    /* An agent's flip would push "Canvas size" out: refused, said. */
+    struct gfx_surface before;
+    CHECK(copy_of(&app.img, &before));
+    CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_FLIP_VERTICAL), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(same(&app.img, &before) && app.hist.position == HISTORY_MAX_STEPS);
+    CHECK(strcmp(app.hist.steps[0].name, "Canvas size") == 0);
+    CHECK(strstr(app.status, "earlier changes") != NULL);
+    CHECK(win_meaning_has(a, "earlier changes"));
+    /* Its rotation of a selection: the same. */
+    CHECK(win_act(a, ui_menu_title_id(1), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_SELECT_ALL), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(tools_has_selection());
+    CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_ROTATE_180), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(same(&app.img, &before) && !app.sel.floating && !app.hist.open);
+    CHECK(app.hist.position == HISTORY_MAX_STEPS && strstr(app.status, "earlier changes"));
+    tools_cancel();
+    /* The person's own flip is never refused (the oldest step goes). */
+    command_run(CMD_FLIP_VERTICAL);
+    CHECK(!same(&app.img, &before) && strcmp(app.hist.steps[0].name, "Flip") == 0);
+    /* After one undo there is room (the redo step goes): allowed. */
+    CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+    win_chord(a, 'z', MOD_LEFT_CTRL);
+    CHECK(app.hist.position == HISTORY_MAX_STEPS - 1);
+    CHECK(win_act(a, ui_menu_title_id(3), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(win_act(a, ui_menu_item_id(CMD_FLIP_VERTICAL), KUI_ACT_PRESS, KUI_SOURCE_AGENT) == 0);
+    CHECK(app.hist.position == HISTORY_MAX_STEPS && strstr(app.status, "An agent flipped"));
+    gfx_surface_free(&before);
+    paint_scene_close(a);
+    return true;
+}
+
+/* M6: a skewed free-form selection: the corners the skew adds are not
+ * selected, whatever colour 2 is (white: the default). */
+static bool test_skew_mask(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    static const uint32_t colour2[2] = { 0xFFFFFFu, 0x000080u };
+    for (int round = 0; round < 2; round++) {
+        app.color[1] = colour2[round];
+        tool_select(TOOL_SELECT_FREE);
+        static const struct fpoint diamond[] = {
+            { 200, 100 }, { 300, 200 }, { 200, 300 }, { 100, 200 },
+        };
+        CHECK(selection_set_lasso(&app.sel, &app.img, diamond, 4));
+        CHECK(app.sel.mask != NULL);
+        paint_scene_poke(a);
+        CHECK(win_act(a, ui_canvas_id(), KUI_ACT_FOCUS, KUI_SOURCE_PROGRAM) == 0);
+        win_chord(a, 'w', MOD_LEFT_CTRL);
+        CHECK(app.dialog.kind == DIALOG_RESIZE);
+        CHECK(win_field(a, ui_form_field_id(FF_SKEW_H), "30") == 0);
+        CHECK(win_click(a, ui_dialog_button_id(0)));
+        CHECK(app.dialog.kind == DIALOG_NONE && app.sel.floating && app.sel.mask != NULL);
+        int32_t w = app.sel.pixels.width, h = app.sel.pixels.height;
+        CHECK(w > 201);                         /* it was skewed */
+        const uint8_t *m = app.sel.mask;
+        CHECK(m[0] == 0 && m[w - 1] == 0);
+        CHECK(m[(size_t)(h - 1) * w] == 0 && m[(size_t)(h - 1) * w + w - 1] == 0);
+        CHECK(m[(size_t)(h / 2) * w + w / 2] == 1);     /* the middle stays */
+        tools_cancel();
+    }
+    paint_scene_close(a);
+    return true;
+}
+
+/* L3 (text): a big text box dragged far past the picture is drawn, not
+ * refused as "not enough memory"; the clipboard's failures say what they
+ * were. */
+static bool test_honest_errors(void)
+{
+    char text[200];
+    clipboard_problem_text(-EINVAL, "paste", text, sizeof text);
+    CHECK(strstr(text, "damaged") != NULL && strstr(text, "memory") == NULL);
+    clipboard_problem_text(-EACCES, "paste", text, sizeof text);
+    CHECK(strstr(text, "refused") != NULL && strstr(text, "memory") == NULL);
+    clipboard_problem_text(-ENOMEM, "copy", text, sizeof text);
+    CHECK(strstr(text, "memory") != NULL);
+
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    CHECK(win_act(a, ui_tool_id(TOOL_TEXT), KUI_ACT_PRESS, KUI_SOURCE_PERSON) == 0);
+    app.text_size = text_sizes[TEXT_SIZE_COUNT - 1];        /* scaled up */
+    int32_t x0, y0;
+    CHECK(picture_point(a, 20, 20, &x0, &y0));
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0, y0, 0, 0, 0, 600);
+    win_pointer(a, KUI_EV_POINTER_DOWN, x0, y0, 1, 0, 0, 1);
+    win_pointer(a, KUI_EV_POINTER_MOVE, x0 + 300, y0 + 200, 0, 0, 0, 5);
+    win_pointer(a, KUI_EV_POINTER_UP, x0 + 300, y0 + 200, 1, 0, 0, 5);
+    CHECK(app.text.active);
+    win_type(a, "ab");
+    /* As a drag at 12.5% can make it: far wider and taller than the
+     * picture (a scratch of the whole box would be over 2 GB). */
+    app.text.box = gfx_rect_make(20, 20, 50000, 50000);
+    app.status[0] = '\0';
+    tools_refresh_live();
+    CHECK(strstr(app.status, "memory") == NULL && strstr(app.status, "could not") == NULL);
+    bool inked = false;
+    for (int32_t y = 20; y < 200 && !inked; y++)
+        for (int32_t x = 20; x < 300 && !inked; x++)
+            inked = (gfx_get_pixel(&app.img, x, y) & 0xFFFFFFu) == 0;
+    CHECK(inked);
+    tools_cancel();
+    paint_scene_close(a);
+    return true;
+}
+
+/* L7: a paste deleted again changes nothing: no undo step, no "*". */
+static bool test_no_op_steps(void)
+{
+    kui_app *a = NULL;
+    CHECK(paint_scene_open(&a, true) == 0);
+    CHECK(!history_modified(&app.hist) && !history_can_undo(&app.hist));
+    tool_select(TOOL_SELECT_RECT);
+    CHECK(selection_set_rect(&app.sel, &app.img, gfx_rect_make(250, 200, 100, 80)));
+    command_run(CMD_COPY);
+    tools_cancel();
+    command_run(CMD_PASTE);
+    CHECK(app.sel.floating);
+    command_run(CMD_DELETE);
+    CHECK(!app.sel.active && !app.hist.open);
+    CHECK(!history_modified(&app.hist) && !history_can_undo(&app.hist));
+    paint_scene_poke(a);
+    CHECK(strcmp(kui_app_title(a), "Untitled - Paint") == 0);
+    /* A real change still is one. */
+    command_run(CMD_PASTE);
+    tools_commit();
+    CHECK(history_can_undo(&app.hist));
+    paint_scene_close(a);
     return true;
 }
 
@@ -1689,11 +2255,19 @@ int paint_selftest(int argc, char **argv)
         { "flood fill", test_flood_fill },
         { "undo and redo", test_history },
         { "selection", test_selection },
+        { "selection drawn exactly", test_selection_draw_exact },
         { "zoom", test_zoom },
         { "files", test_files },
         { "out of memory", test_out_of_memory },
         { "recent files and numbers", test_recent_label },
         { "the window", test_window },
+        { "PNG files", test_png_files },
+        { "PNG in the window", test_png_window },
+        { "the chooser and changes meanwhile", test_chooser_changes },
+        { "agents keep the person's undo", test_agent_keeps_undo },
+        { "a skewed free-form selection", test_skew_mask },
+        { "honest errors", test_honest_errors },
+        { "no-op steps", test_no_op_steps },
         { "colours folded", test_colours_fold },
         { "high contrast workspace", test_contrast_workspace },
         { "pictures", test_pictures },
