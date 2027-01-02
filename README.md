@@ -1741,6 +1741,10 @@ uninstall hello-window                    the app goes; ~/AppData stays
 uninstall hello-window --delete-data      ... and everyone's AppData too
 ```
 
+`--delete-data` deletes beneath a handle to `/home` and never follows a
+link: a home whose data folder is (or becomes) a link is skipped and
+named, and the command ends with exit code 9 when any data was kept.
+
 In Files, right-click a `.kapp`: *Install* opens Settings' install
 window - the app's name, version, title, description and size, and the
 version it replaces - where you type root's password and watch it

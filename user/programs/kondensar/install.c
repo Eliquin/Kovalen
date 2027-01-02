@@ -61,7 +61,8 @@
  * EXIT CODES: 0 done; 1 not done (the answer was no, or cancelled);
  * 2 a wrong command line; 3 not root; 4 no persistent partition; 5 the
  * package is refused; 6 it failed while installing (nothing changed);
- * 7 no such app; 8 `apps check`: the app has changed.
+ * 7 no such app; 8 `apps check`: the app has changed; 9 uninstalled, but
+ * --delete-data left some data (each place said, with why).
  */
 #include "kovalen.h"
 #include "kondensar.h"
@@ -69,11 +70,13 @@
 #include "security.h"
 #include "apppackage.h"
 #include "kapp.h"
+#include "fileops/fileops.h"
+#include "lib/safe_name.h"
 
 enum {
     EXIT_DONE = 0, EXIT_NOT_DONE = 1, EXIT_BAD_USAGE = 2, EXIT_NOT_ROOT = 3,
     EXIT_NO_PARTITION = 4, EXIT_REFUSED = 5, EXIT_FAILED = 6, EXIT_NO_APP = 7,
-    EXIT_CHANGED = 8,
+    EXIT_CHANGED = 8, EXIT_PARTLY = 9,
 };
 
 static const char *const no_partition_text =
@@ -138,7 +141,7 @@ static bool am_root(void)
     return identity(&me) == 0 && me.uid == 0;
 }
 
-static void format_size(uint64_t bytes, char *out, size_t size)
+static void package_size(uint64_t bytes, char *out, size_t size)
 {
     if (bytes < 1024)
         snprintf(out, size, "%lu bytes", (unsigned long)bytes);
@@ -305,7 +308,7 @@ static int cmd_install(int argc, char **argv)
         progress_line("checking", 100);
 
     char size[32], old[APPCONF_VERSION_MAX + 1];
-    format_size(bytes, size, sizeof size);
+    package_size(bytes, size, sizeof size);
     kapp_installed_version(conf.name, old, sizeof old);
     printf("App:     %s (%s)\nVersion: %s%s%s%s\nSize:    %s in %lu file%s\n", conf.title,
            conf.name, conf.version, old[0] ? " - replaces version " : "", old,
@@ -374,59 +377,133 @@ static int cmd_install(int argc, char **argv)
 
 /* ------------------------------------------------------------- uninstall -- */
 
-static int delete_tree(const char *path, int depth)
+/*
+ * --delete-data: every home's AppData/NAME. Root deletes in trees that
+ * each account owns and can change while this runs, so nothing is done by
+ * a full path (audit 18 H2, K1871): /home is opened once FILE_NO_LINKS,
+ * and everything below it is looked up BENEATH that handle, where a link
+ * on any part is refused (-ELOOP) - "AppData" or a folder inside the tree
+ * swapped for a link to another account's files, or to /config, leads
+ * nowhere. The tree walk is fileops' tree_remove_beneath (the same as rm
+ * and Files' delete): a link inside the tree is deleted itself, never
+ * followed, and a mount point is never entered. What couldn't be deleted
+ * is said, path and reason, and counted: the summary never says "deleted"
+ * for data that is still there.
+ */
+struct data_delete {
+    const char *shown;              /* the folder being deleted            */
+    unsigned    failures;
+};
+
+static void data_failure(void *arg, const char *verb, const char *path, int err)
 {
-    struct file_info info;
-    int err = file_lstat(path, &info);
-    if (err < 0)
-        return err;
-    if (info.type != FILE_TYPE_DIR)
-        return file_delete(path);
-    if (depth > 32)
-        return -ENAMETOOLONG;
-    for (;;) {
-        int dir = file_open(path, FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW);
-        if (dir < 0)
-            return dir;
-        struct file_entry entry;
-        int r = dir_read(dir, &entry);
-        handle_close(dir);
-        if (r < 0)
-            return r;
-        if (r == 0)
-            break;
-        char child[FILE_PATH_MAX];
-        if ((size_t)snprintf(child, sizeof child, "%s/%s", path, entry.name) >= sizeof child)
-            return -ENAMETOOLONG;
-        if ((err = delete_tree(child, depth + 1)) < 0)
-            return err;
-    }
-    return dir_delete(path);
+    struct data_delete *d = arg;
+    d->failures++;
+    char safe[FILE_PATH_MAX * 2];
+    safe_name(path, safe, sizeof safe);
+    printf("  couldn't %s %s: %s\n", verb, safe,
+           err == -ELOOP ? "a link is in the way (never followed)" : error_name(err));
 }
 
-/* Every home's AppData/NAME (root sees them all). How many went. */
+/* 1 deleted, 0 nothing there, -1 not (or not all) deleted (said). */
+static int delete_one_home(int homes, const char *home, const char *name)
+{
+    char rel[FILE_PATH_MAX], shown[FILE_PATH_MAX];
+    if ((size_t)snprintf(rel, sizeof rel, "%s/AppData/%s", home, name) >= sizeof rel ||
+        (size_t)snprintf(shown, sizeof shown, "/home/%s", rel) >= sizeof shown) {
+        printf("Skipped a home: its name is too long\n");
+        return -1;
+    }
+    char safe[FILE_PATH_MAX * 2];
+    safe_name(shown, safe, sizeof safe);
+    struct file_info info;
+    int err = file_stat_beneath(homes, rel, false, &info);
+    if (err == -ENOENT || err == -ENOTDIR)
+        return 0;                           /* no data of it in this home */
+    if (err < 0) {
+        printf("Skipped %s: %s\n", safe,
+               err == -ELOOP ? "a link is on the way there (never followed)"
+               : err == -EXDEV ? "another volume is mounted on the way"
+               : error_name(err));
+        return -1;
+    }
+    if (info.type != FILE_TYPE_DIR) {
+        /* A file or a link by that name: it goes, a link's target never. */
+        err = file_delete_beneath(homes, rel);
+        if (err < 0) {
+            printf("Couldn't delete %s: %s\n", safe, error_name(err));
+            return -1;
+        }
+        printf("Deleted %s\n", safe);
+        return 1;
+    }
+    struct data_delete d = { shown, 0 };
+    struct tree_remove t = { .failure = data_failure, .arg = &d };
+    err = tree_remove_beneath(homes, rel, shown, &t);
+    if (err < 0 || d.failures > 0) {
+        printf("Not all of %s was deleted (%llu files and %llu folders were)\n", safe,
+               (unsigned long long)t.files, (unsigned long long)t.folders);
+        return -1;
+    }
+    printf("Deleted %s (%llu files, %llu folders)\n", safe, (unsigned long long)t.files,
+           (unsigned long long)t.folders);
+    return 1;
+}
+
+/* Every home's AppData/NAME (root sees them all). 0 when everything there
+ * was is gone, else how many homes kept some of it. */
 static int delete_data(const char *name)
 {
-    int dir = file_open("/home", FILE_READ | FILE_DIRECTORY);
-    if (dir < 0)
-        return 0;
-    static char homes[64][FILE_NAME_MAX];
-    int count = 0;
-    struct file_entry entry;
-    while (count < 64 && dir_read(dir, &entry) == 1)
-        if (entry.type == FILE_TYPE_DIR)
-            snprintf(homes[count++], FILE_NAME_MAX, "%s", entry.name);
-    handle_close(dir);
-    int gone = 0;
-    for (int i = 0; i < count; i++) {
-        char path[FILE_PATH_MAX];
-        snprintf(path, sizeof path, "/home/%s/AppData/%s", homes[i], name);
-        if (delete_tree(path, 0) == 0) {
-            printf("Deleted %s\n", path);
-            gone++;
-        }
+    int homes = file_open("/home", FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS);
+    if (homes < 0) {
+        printf("No data was deleted: /home couldn't be read (%s)\n", error_name(homes));
+        return 1;
     }
-    return gone;
+    /* The homes' names first, then the deleting: no listing of /home
+     * is held open while trees change under it. */
+    char *names = NULL;
+    size_t used = 0, capacity = 0;
+    int r;
+    struct file_entry entry;
+    while ((r = dir_read(homes, &entry)) == 1) {
+        entry.name[FILE_NAME_MAX - 1] = '\0';
+        size_t length = strlen(entry.name) + 1;
+        if (entry.type != FILE_TYPE_DIR || length == 1 || strchr(entry.name, '/') != NULL)
+            continue;
+        if (used + length > capacity) {
+            size_t bigger = capacity ? capacity * 2 : 1024;
+            while (bigger < used + length)
+                bigger *= 2;
+            char *grown = realloc(names, bigger);
+            if (grown == NULL) {
+                r = -ENOMEM;
+                break;
+            }
+            names = grown;
+            capacity = bigger;
+        }
+        memcpy(names + used, entry.name, length);
+        used += length;
+    }
+    int kept = 0, gone = 0;
+    if (r < 0) {
+        printf("Not every home could be listed (%s): data in the rest is kept\n",
+               error_name(r));
+        kept++;
+    }
+    for (size_t at = 0; at < used; at += strlen(names + at) + 1) {
+        int result = delete_one_home(homes, names + at, name);
+        gone += result > 0;
+        kept += result < 0;
+    }
+    free(names);
+    handle_close(homes);
+    if (kept > 0)
+        printf("%d home%s still hold%s data of %s (said above); %d had it deleted.\n", kept,
+               kept == 1 ? "" : "s", kept == 1 ? "s" : "", name, gone);
+    else
+        printf("%s's data: deleted from %d home%s.\n", name, gone, gone == 1 ? "" : "s");
+    return kept;
 }
 
 static int cmd_uninstall(int argc, char **argv)
@@ -455,7 +532,8 @@ static int cmd_uninstall(int argc, char **argv)
     kapp_installed_version(name, version, sizeof version);
     printf("Uninstall %s%s%s. %s\n", name, version[0] ? " " : "", version,
            data ? "Everyone's data of it (~/AppData/" : "People's data (~/AppData/");
-    printf("%s) %s.\n", name, data ? "is deleted too" : "is kept (--delete-data deletes it)");
+    printf("%s) %s.\n", name, data ? "is deleted too, where it can be (what can't is said)"
+                                    : "is kept (--delete-data deletes it)");
     if (!yes && !ask("Uninstall it?")) {
         printf("Not uninstalled.\n");
         return EXIT_NOT_DONE;
@@ -468,8 +546,8 @@ static int cmd_uninstall(int argc, char **argv)
         return err == -ENOENT || err == -ENODEV ? EXIT_NO_APP : EXIT_FAILED;
     }
     printf("%s uninstalled.\n", name);
-    if (data)
-        delete_data(name);
+    if (data && delete_data(name) > 0)
+        return EXIT_PARTLY;
     return EXIT_DONE;
 }
 
@@ -595,6 +673,24 @@ static int cmd_apps(int argc, char **argv)
     return EXIT_DONE;
 }
 
+/* `path` as the real path it names (fileops' path_real), from the
+ * working folder when it is relative. 0 or an error. */
+static int real_path_of(const char *path, char *out)
+{
+    char absolute[FILE_PATH_MAX];
+    if (path[0] == '/') {
+        snprintf(absolute, sizeof absolute, "%s", path);
+    } else {
+        char cwd[FILE_PATH_MAX];
+        if (getcwd(cwd, sizeof cwd) < 0)
+            return -EINVAL;
+        if ((size_t)snprintf(absolute, sizeof absolute, "%s/%s", strcmp(cwd, "/") ? cwd : "",
+                             path) >= sizeof absolute)
+            return -ENAMETOOLONG;
+    }
+    return path_real(absolute, out);
+}
+
 static int cmd_pack(int argc, char **argv)
 {
     if (argc < 3 || argc > 4) {
@@ -614,27 +710,80 @@ static int cmd_pack(int argc, char **argv)
         snprintf(out, sizeof out, "%s", argv[3]);
     else
         snprintf(out, sizeof out, "%s.kapp", conf.name);
-    static char sources[KAPP_MAX_FILES > 256 ? 256 : KAPP_MAX_FILES][FILE_PATH_MAX];
-    static const char *pointers[256];
-    size_t count = 0;
+    /* Everything at the top of FOLDER (audit 18 L5, K1877: only the
+     * first 256 went, silently, and an earlier package in the folder was
+     * packed into the new one): every entry up to what a package may
+     * hold, refused with words above that, and never the package being
+     * written - FOLDER/OUT itself, judged by the real paths. */
+    char real_out[FILE_PATH_MAX];
+    bool know_out = real_path_of(out, real_out) == 0;
     int dir = file_open(folder, FILE_READ | FILE_DIRECTORY);
     if (dir < 0) {
         printf("pack: %s: %s\n", folder, error_name(dir));
         return EXIT_FAILED;
     }
+    char **sources = NULL;
+    size_t count = 0, capacity = 0;
     struct file_entry entry;
-    while (count < 256 && dir_read(dir, &entry) == 1) {
-        snprintf(sources[count], FILE_PATH_MAX, "%s/%s", folder, entry.name);
-        pointers[count] = sources[count];
+    int r_read;
+    err = 0;
+    while ((r_read = dir_read(dir, &entry)) == 1) {
+        entry.name[FILE_NAME_MAX - 1] = '\0';
+        if (entry.name[0] == '\0')
+            continue;
+        char path[FILE_PATH_MAX], real[FILE_PATH_MAX];
+        if ((size_t)snprintf(path, sizeof path, "%s/%s", folder, entry.name) >= sizeof path) {
+            err = -ENAMETOOLONG;
+            break;
+        }
+        if (know_out && real_path_of(path, real) == 0 && strcmp(real, real_out) == 0)
+            continue;                       /* the package itself */
+        if (count == KAPP_MAX_FILES) {
+            err = -EFBIG;
+            break;
+        }
+        if (count == capacity) {
+            size_t bigger = capacity ? capacity * 2 : 64;
+            char **grown = realloc(sources, bigger * sizeof *grown);
+            if (grown == NULL) {
+                err = -ENOMEM;
+                break;
+            }
+            sources = grown;
+            capacity = bigger;
+        }
+        size_t length = strlen(path) + 1;
+        if ((sources[count] = malloc(length)) == NULL) {
+            err = -ENOMEM;
+            break;
+        }
+        memcpy(sources[count], path, length);
         count++;
     }
     handle_close(dir);
+    if (err == 0 && r_read < 0)
+        err = r_read;
+    if (err < 0) {
+        for (size_t i = 0; i < count; i++)
+            free(sources[i]);
+        free(sources);
+        if (err == -EFBIG)
+            printf("pack: %s holds more than %u things at its top; a package holds at most %u "
+                   "files: nothing was packed\n", folder, KAPP_MAX_FILES, KAPP_MAX_FILES);
+        else
+            printf("pack: %s couldn't be read whole (%s): nothing was packed\n", folder,
+                   error_name(err));
+        return EXIT_FAILED;
+    }
     struct kz_create_options o;
     kz_create_options_default(&o);
     o.format = KZ_FORMAT_ZIP;
     o.replace = true;
     struct kz_result r;
-    int status = kz_create(out, pointers, count, &o, &r);
+    int status = kz_create(out, (const char *const *)sources, count, &o, &r);
+    for (size_t i = 0; i < count; i++)
+        free(sources[i]);
+    free(sources);
     if (status != KZ_OK && status != KZ_SKIPPED) {
         printf("pack: %s\n", r.message);
         return EXIT_FAILED;

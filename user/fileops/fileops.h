@@ -372,6 +372,14 @@ struct tree_remove {
     bool     cancelled;
 };
 int  tree_remove(const char *path, struct tree_remove *t);
+/* The same walk for the folder `name` (a path of one or more parts)
+ * looked up BENEATH the folder handle `parent`, never by a full path:
+ * for a caller walking someone else's tree with more rights than its
+ * owner (uninstall --delete-data, as root, in every home: audit 18 H2).
+ * Open `parent` FILE_READ | FILE_DIRECTORY | FILE_NO_LINKS and a link on
+ * any part of `name` is refused (-ELOOP), so the owner can't point a
+ * folder on the way elsewhere. `shown` is the path said in messages. */
+int  tree_remove_beneath(int parent, const char *name, const char *shown, struct tree_remove *t);
 
 /* Move `from` to the new name `to`: a rename when both are on the same
  * volume (instant, nothing copied); otherwise a copy, and the original

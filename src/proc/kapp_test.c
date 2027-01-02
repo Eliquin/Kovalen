@@ -145,6 +145,105 @@ static int records(void)
     return n;
 }
 
+/* A small file made by the kernel, for the tests below. */
+static int kt_put(const char *path, const char *text)
+{
+    struct vfs_file *f;
+    int err = vfs_open(path, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE, &f);
+    if (err < 0)
+        return err;
+    long n = vfs_write(f, text, strlen(text));
+    vfs_close(f);
+    return n == (long)strlen(text) ? 0 : -EIO;
+}
+
+/* --delete-data's race (audit 18 H2): in the middle of the walk, once the
+ * first of sub's two files is gone - between the lookup of the second and
+ * its removal - sub is swapped for a link to the victim folder, which
+ * holds files of the same names. */
+#define KT_HOME2 "/home/ktdata2/AppData/hello-window"
+static struct { int done; int err; } data_race;
+
+static void data_race_hook(void *arg)
+{
+    (void)arg;
+    struct file_info info;
+    if (data_race.done || vfs_lstat(KT_HOME2 "/sub", &info) < 0 || info.type != FILE_TYPE_DIR)
+        return;
+    bool a = vfs_lstat(KT_HOME2 "/sub/a.txt", &info) == 0;
+    bool b = vfs_lstat(KT_HOME2 "/sub/b.txt", &info) == 0;
+    if (a == b)
+        return;                             /* not yet, or both gone */
+    data_race.done = 1;
+    data_race.err = vfs_rename(KT_HOME2 "/sub", "/home/ktdata2/sub_real");
+    if (data_race.err == 0)
+        data_race.err = vfs_symlink("/tmp/ktvictim/hello-window", KT_HOME2 "/sub");
+}
+
+/*
+ * `uninstall --delete-data` runs as root in trees each account owns and
+ * can change meanwhile (audit 18 H2, K1871). Root must never delete
+ * outside them: one account's AppData is a link to another folder (the
+ * old walk, by full paths, followed it and emptied the victim), and
+ * another account swaps a folder of its tree for a link in the middle of
+ * the walk. The victim's files all stay; the real data (`data`, the test
+ * account's) is deleted; the exit code and the words say what was kept.
+ */
+static void delete_data_never_leaves_the_homes(struct ktest_context *ktest_ctx, const char *data)
+{
+    struct file_info info;
+    vfs_mkdir("/tmp/ktvictim");
+    vfs_mkdir("/tmp/ktvictim/hello-window");
+    KCHECK_EQ(kt_put("/tmp/ktvictim/hello-window/keep.txt", "someone else's"), 0);
+    KCHECK_EQ(kt_put("/tmp/ktvictim/hello-window/a.txt", "victim a"), 0);
+    KCHECK_EQ(kt_put("/tmp/ktvictim/hello-window/b.txt", "victim b"), 0);
+    KCHECK_EQ(vfs_mkdir("/home/ktdata1"), 0);
+    KCHECK_EQ(vfs_symlink("/tmp/ktvictim", "/home/ktdata1/AppData"), 0);
+    KCHECK_EQ(vfs_mkdir("/home/ktdata2"), 0);
+    KCHECK_EQ(vfs_mkdir("/home/ktdata2/AppData"), 0);
+    KCHECK_EQ(vfs_mkdir(KT_HOME2), 0);
+    KCHECK_EQ(vfs_mkdir(KT_HOME2 "/sub"), 0);
+    KCHECK_EQ(kt_put(KT_HOME2 "/sub/a.txt", "mine a"), 0);
+    KCHECK_EQ(kt_put(KT_HOME2 "/sub/b.txt", "mine b"), 0);
+
+    data_race.done = 0;
+    data_race.err = 0;
+    vfs_beneath_set_test_hook(data_race_hook, NULL);
+    int code = RUN(CRED_ROOT, "kondensar", "uninstall", "hello-window", "--delete-data", "--yes");
+    vfs_beneath_set_test_hook(NULL, NULL);
+    if (code != 9)
+        kprintf("uninstall --delete-data: exit %d:\n%s\n", code, output ? output : "");
+    KCHECK_EQ(code, 9);                     /* uninstalled; some data kept */
+    KCHECK_EQ(data_race.done, 1);
+    KCHECK_EQ(data_race.err, 0);
+    /* Nothing outside the homes' own trees went. */
+    KCHECK_EQ(vfs_stat("/tmp/ktvictim/hello-window/keep.txt", &info), 0);
+    KCHECK_EQ(vfs_stat("/tmp/ktvictim/hello-window/a.txt", &info), 0);
+    KCHECK_EQ(vfs_stat("/tmp/ktvictim/hello-window/b.txt", &info), 0);
+    /* Said, not hidden: the link on the way, and the tree not all gone. */
+    KCHECK(said("Skipped /home/ktdata1/AppData/hello-window: a link is on the way"));
+    KCHECK(said("Not all of " KT_HOME2 " was deleted"));
+    KCHECK(said("still hold data of hello-window"));
+    /* The real data went. */
+    KCHECK_EQ(vfs_stat(data, &info), -ENOENT);
+
+    /* Put back: the fake homes and the victim. */
+    vfs_unlink(KT_HOME2 "/sub");
+    vfs_unlink("/home/ktdata2/sub_real/a.txt");
+    vfs_unlink("/home/ktdata2/sub_real/b.txt");
+    vfs_rmdir("/home/ktdata2/sub_real");
+    vfs_rmdir(KT_HOME2);
+    vfs_rmdir("/home/ktdata2/AppData");
+    vfs_rmdir("/home/ktdata2");
+    vfs_unlink("/home/ktdata1/AppData");
+    vfs_rmdir("/home/ktdata1");
+    vfs_unlink("/tmp/ktvictim/hello-window/keep.txt");
+    vfs_unlink("/tmp/ktvictim/hello-window/a.txt");
+    vfs_unlink("/tmp/ktvictim/hello-window/b.txt");
+    vfs_rmdir("/tmp/ktvictim/hello-window");
+    vfs_rmdir("/tmp/ktvictim");
+}
+
 KTEST(apps_kapp_install_update_uninstall_end_to_end)
 {
     struct file_info info;
@@ -256,8 +355,7 @@ KTEST(apps_kapp_install_update_uninstall_end_to_end)
     KCHECK_EQ(RUN(CRED_USER, "hello-window", "--selftest"), -ENOENT);
     KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "hello-window", "--yes"), 7);
     KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "install", KAPPS "/hello-window.kapp", "--yes"), 0);
-    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "uninstall", "hello-window", "--delete-data",
-                   "--yes"), 0);
+    delete_data_never_leaves_the_homes(ktest_ctx, data);
     KCHECK_EQ(vfs_stat(data, &info), -ENOENT);
 
     kfree(output);
@@ -1054,4 +1152,43 @@ KTEST(the_c_samples_install_from_kapp_and_pass_their_selftests)
         security_store_detach();
     vfs_unmount(TOP);
     vfs_rmdir(TOP);
+}
+
+/*
+ * `kondensar pack FOLDER` packs everything at FOLDER's top (audit 18 L5,
+ * K1877): it took only the first 256 entries, silently, and a package
+ * already in the folder - the very one being written, on a second run -
+ * went into the new one. Now 300 files all go, the package never packs
+ * itself, and a listing of it shows app.conf and the 300, nothing more.
+ */
+#define KT_PACK "/tmp/ktpack"
+KTEST(kondensar_pack_packs_every_file_and_never_itself)
+{
+    enum { FILES = 300 };
+    vfs_mkdir(KT_PACK);
+    KCHECK_EQ(kt_put(KT_PACK "/app.conf",
+                       "name = kt-pack\nversion = 1.0\nprogram = kt-pack\n"
+                       "title = Pack test\nrequires = 1\n"), 0);
+    char path[FILE_PATH_MAX];
+    for (int i = 0; i < FILES; i++) {
+        ksnprintf(path, sizeof path, KT_PACK "/f%03d.txt", i);
+        KCHECK_EQ(kt_put(path, "x"), 0);
+    }
+    for (int round = 0; round < 2; round++)     /* the second: kt.kapp is there */
+        KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "pack", KT_PACK, KT_PACK "/kt.kapp"), 0);
+    KCHECK_RUN(RUN(CRED_ROOT, "kondensar", "list", "-q", KT_PACK "/kt.kapp"), 0);
+    size_t lines = 0;
+    for (const char *p = output; p != NULL && *p != '\0'; p++)
+        lines += *p == '\n';
+    KCHECK_EQ(lines, (size_t)FILES + 1);
+    KCHECK(said("f299.txt") && said("app.conf"));
+    KCHECK(!said("kt.kapp"));
+
+    vfs_unlink(KT_PACK "/kt.kapp");
+    vfs_unlink(KT_PACK "/app.conf");
+    for (int i = 0; i < FILES; i++) {
+        ksnprintf(path, sizeof path, KT_PACK "/f%03d.txt", i);
+        vfs_unlink(path);
+    }
+    vfs_rmdir(KT_PACK);
 }

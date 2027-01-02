@@ -312,6 +312,69 @@ static void leave_tmp_clean(struct ktest_context *ctx)
 
 /* ------------------------------------------------------------- the tests -- */
 
+/* Does kondensar's output hold a terminal control: a byte below 0x20
+ * other than '\n', DEL, a C1 control in UTF-8 (C2 80..9F) or a bare
+ * 0x80..0x9F? */
+static bool output_has_controls(void)
+{
+    if (output == NULL)
+        return false;
+    for (const unsigned char *p = (const unsigned char *)output; *p != '\0'; p++) {
+        if ((*p < 0x20 && *p != '\n') || *p == 0x7F)
+            return true;
+        if (*p == 0xC2 && p[1] >= 0x80 && p[1] <= 0x9F)
+            return true;
+        if (*p >= 0x80 && *p <= 0x9F && (p == (const unsigned char *)output || p[-1] < 0xC0))
+            return true;
+    }
+    return false;
+}
+
+static size_t output_lines(void)
+{
+    size_t n = 0;
+    for (const char *p = output; p != NULL && *p != '\0'; p++)
+        n += *p == '\n';
+    return n;
+}
+
+/*
+ * Names from an archive reach the terminal as text (audit 18 M5, K1874):
+ * ESC sequences (erase a line, move up), a C1 CSI and a newline in entry
+ * names are printed escaped by every command that shows them - list,
+ * list -q, test, a dry-run extract's progress - so a name can't hide
+ * other entries or forge a line.
+ */
+KZ_TEST(kondensar_prints_archive_names_without_terminal_controls)
+{
+    static const char *const lists[][3] = {
+        { "list", NULL, NULL }, { "list", "-q", NULL }, { "test", NULL, NULL },
+    };
+    for (size_t i = 0; i < sizeof lists / sizeof lists[0]; i++) {
+        if (lists[i][1] != NULL)
+            KCHECK_RUN(KZ(CRED_ROOT, lists[i][0], lists[i][1], at(kz, "ctlnames.zip")), EXIT_OK);
+        else
+            KCHECK_RUN(KZ(CRED_ROOT, lists[i][0], at(kz, "ctlnames.zip")), EXIT_OK);
+        if (output_has_controls())
+            kprintf("kondensar %s printed a control:\n%s\n", lists[i][0], output);
+        KCHECK(!output_has_controls());
+    }
+    /* list -q: one line per entry, the newline in a name written \x0a. */
+    KCHECK_RUN(KZ(CRED_ROOT, "list", "-q", at(kz, "ctlnames.zip")), EXIT_OK);
+    KCHECK_EQ(output_lines(), 3);
+    KCHECK(said("hide\\x1b[2K\\x1b[1Aevil.txt"));
+    KCHECK(said("c1-\\u009b2J.txt"));
+    KCHECK(said("two\\x0alines.txt"));
+    /* A dry run: names FAT or ext4 can't hold may be renamed (a note,
+     * exit 0) or skipped (exit 1); either way only escaped words. */
+    int code = KZ(CRED_ROOT, "extract", at(kz, "ctlnames.zip"), "-C", OUT_DIR "/ctl",
+                  "--dry-run");
+    if (code != EXIT_OK && code != EXIT_SKIPPED)
+        kprintf("kondensar extract --dry-run: exit %d:\n%s\n", code, output ? output : "");
+    KCHECK(code == EXIT_OK || code == EXIT_SKIPPED);
+    KCHECK(!output_has_controls());
+}
+
 KZ_TEST(kondensar_reads_and_extracts_the_hosts_archives)
 {
     KCHECK_RUN(KZ(CRED_ROOT), EXIT_OK);                   /* help */

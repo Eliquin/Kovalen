@@ -25,6 +25,8 @@ made at test time (nothing binary is committed):
     fatnames.zip        names FAT can't hold: what?.txt, CON.txt, "trail."
     cp437.zip           a CP437 name (caf\\x82.txt is "cafe" with an e-acute)
     utf8.zip            a UTF-8 name (flag bit 11)
+    ctlnames.zip        names with terminal controls: ESC sequences, a C1
+                        CSI (UTF-8), a newline (audit 18 M5)
     names.txt           the list of src/ (sorted), for the checks
 
 The 4 GiB and 100 MiB entries are cheap: one megabyte of zeros deflated
@@ -263,6 +265,9 @@ def main():
     raw_zip(f'{out}/fatnames.zip', [stored('what?.txt', b'what\n'), stored('CON.txt', b'con\n'),
                                     stored('trail.', b'trail\n'), ok])
     raw_zip(f'{out}/cp437.zip', [stored(b'caf\x82.txt', b'cafe\n')])
+    raw_zip(f'{out}/ctlnames.zip', [stored(b'hide\x1b[2K\x1b[1Aevil.txt', b'esc\n'),
+                                    stored(b'c1-\xc2\x9b2J.txt', b'c1\n', flags=1 << 11),
+                                    stored(b'two\nlines.txt', b'nl\n')])
     raw_zip(f'{out}/utf8.zip', [stored('caf\u00e9-\u540d\u524d.txt'.encode(), b'utf8\n',
                                        flags=1 << 11)])
 

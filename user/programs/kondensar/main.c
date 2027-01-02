@@ -23,8 +23,41 @@
 #include "kondensar.h"
 #include "lib/time.h"
 #include "kapp.h"
+#include "lib/safe_name.h"
 
 #define EXIT_USAGE 2
+
+/*
+ * Every line that holds something from an archive or a command line - an
+ * entry's name, a link's target, the library's messages (which quote
+ * names), a path - is printed through say(): safe_vformat writes each %s
+ * argument with every control byte escaped (\x1b, \u009b, and \n too), so
+ * a name can't move the cursor, erase lines, forge a "fine" line or make
+ * the overwrite question show another file (audit 18 M5, K1874; the same
+ * rule as the other commands, lib/safe_name.h).
+ */
+static void say(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char *format, ...)
+{
+    va_list args, copy;
+    va_start(args, format);
+    va_copy(copy, args);
+    int raw = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    /* Made safe, a byte grows to at most 6 ("\u009b" for a C1 pair). */
+    size_t size = raw > 0 ? (size_t)raw * 6 + 1 : 1;
+    static char fallback[1024];
+    char *out = malloc(size);
+    if (out == NULL) {
+        out = fallback;                     /* cut short, still safe */
+        size = sizeof fallback;
+    }
+    safe_vformat(out, size, format, args);
+    va_end(args);
+    printf("%s", out);
+    if (out != fallback)
+        free(out);
+}
 
 /* ------------------------------------------------------------ the help -- */
 
@@ -115,7 +148,8 @@ static int help(const char *topic)
     else if (strcmp(topic, "create") == 0 || strcmp(topic, "add") == 0)
         printf("%s", help_create);
     else {
-        printf("kondensar: no help on \"%s\"\n\n%s", topic, help_general);
+        say("kondensar: no help on \"%s\"\n\n", topic);
+        printf("%s", help_general);
         return EXIT_USAGE;
     }
     return 0;
@@ -123,7 +157,7 @@ static int help(const char *topic)
 
 static int usage(const char *what, const char *command)
 {
-    printf("kondensar: %s (see `kondensar help%s%s`)\n", what, command ? " " : "",
+    say("kondensar: %s (see `kondensar help%s%s`)\n", what, command ? " " : "",
            command ? command : "");
     return EXIT_USAGE;
 }
@@ -259,7 +293,7 @@ static bool on_progress(const struct kz_progress *p, void *user)
         if (percent == ui->last_percent)
             return true;
         ui->last_percent = percent;
-        printf("%-8s %3d%%  %s\n", phase_word(p->phase), percent, name);
+        say("%-8s %3d%%  %s\n", phase_word(p->phase), percent, name);
     } else {
         uint64_t mib = p->done_bytes >> 20;
         if (mib == ui->last_mib && p->done_bytes != 0)
@@ -267,7 +301,7 @@ static bool on_progress(const struct kz_progress *p, void *user)
         ui->last_mib = mib;
         char size[24];
         format_size(p->done_bytes, size, sizeof size);
-        printf("%-8s %s  %s\n", phase_word(p->phase), size, name);
+        say("%-8s %s  %s\n", phase_word(p->phase), size, name);
     }
     return true;
 }
@@ -278,9 +312,9 @@ static void on_report(enum kz_severity severity, const char *name, int status,
     (void)user; (void)status;
     const char *word = severity == KZ_NOTE ? "note" : severity == KZ_WARNING ? "skipped" : "refused";
     if (name != NULL && name[0] != '\0' && strstr(message, name) == NULL)
-        printf("%s: %s: %s\n", word, name, message);
+        say("%s: %s: %s\n", word, name, message);
     else
-        printf("%s: %s\n", word, message);
+        say("%s: %s\n", word, message);
 }
 
 static enum kz_answer on_existing(const char *path, const struct kz_entry *entry, void *user)
@@ -288,12 +322,12 @@ static enum kz_answer on_existing(const char *path, const struct kz_entry *entry
     (void)entry;
     struct ui *ui = user;
     for (;;) {
-        printf("%s exists. [s]kip, [o]verwrite, [r]ename (keep both); S, O, R: for all; "
+        say("%s exists. [s]kip, [o]verwrite, [r]ename (keep both); S, O, R: for all; "
                "[c]ancel? ", path);
         char line[16];
         long n = readline(line, sizeof line);
         if (n < 0 || interrupted) {
-            printf("\n");
+            say("\n");
             ui->cancelled = true;
             return KZ_ANSWER_CANCEL;
         }
@@ -329,17 +363,17 @@ static int finish(const char *verb, int status, const struct kz_result *r)
     char size[24];
     format_size(r->bytes, size, sizeof size);
     if (status == KZ_OK || status == KZ_SKIPPED) {
-        printf("%s: %lu files, %lu folders, %s", verb, (unsigned long)r->files,
+        say("%s: %lu files, %lu folders, %s", verb, (unsigned long)r->files,
                (unsigned long)r->folders, size);
         if (r->renamed)
-            printf(", %lu renamed", (unsigned long)r->renamed);
+            say(", %lu renamed", (unsigned long)r->renamed);
         if (r->skipped)
-            printf(", %lu skipped", (unsigned long)r->skipped);
-        printf("\n");
+            say(", %lu skipped", (unsigned long)r->skipped);
+        say("\n");
     } else if (status == KZ_ERR_CANCELLED) {
-        printf("cancelled: %s\n", r->message[0] ? r->message : "nothing half-written was left");
+        say("cancelled: %s\n", r->message[0] ? r->message : "nothing half-written was left");
     } else {
-        printf("kondensar: %s\n", r->message[0] ? r->message : kz_status_name(status));
+        say("kondensar: %s\n", r->message[0] ? r->message : kz_status_name(status));
     }
     return status;
 }
@@ -491,7 +525,7 @@ static bool select_entries(const kz_archive *archive, const struct args *a, size
             name[--n] = '\0';
         long at = kz_find(archive, name);
         if (at < 0) {
-            printf("kondensar: %s: not in %s\n", a->items[i], a->archive);
+            say("kondensar: %s: not in %s\n", a->items[i], a->archive);
             return false;
         }
         indices[i] = (size_t)at;
@@ -512,11 +546,11 @@ static int cmd_list(const struct args *a)
     size_t count = kz_entry_count(archive);
     uint64_t total = 0, files = 0;
     if (!quiet)
-        printf("%s, %s:\n", a->archive, kz_format_name(kz_archive_format(archive)));
+        say("%s, %s:\n", a->archive, kz_format_name(kz_archive_format(archive)));
     for (size_t i = 0; i < count; i++) {
         const struct kz_entry *e = kz_entry_at(archive, i);
         if (quiet) {
-            printf("%s%s\n", e->name, e->type == KZ_ENTRY_FOLDER ? "/" : "");
+            say("%s%s\n", e->name, e->type == KZ_ENTRY_FOLDER ? "/" : "");
             continue;
         }
         char size[24] = "";
@@ -541,7 +575,7 @@ static int cmd_list(const struct args *a)
             append(marks, sizeof marks, "  [unsupported]");
         if (e->flags & KZ_ENTRY_UNSAFE)
             append(marks, sizeof marks, "  [unsafe name]");
-        printf("%10s  %s  %s%s%s\n", size, when, e->name,
+        say("%10s  %s  %s%s%s\n", size, when, e->name,
                e->type == KZ_ENTRY_FOLDER ? "/" : "", marks);
         if (e->type == KZ_ENTRY_FILE) {
             total += e->size;
@@ -551,7 +585,7 @@ static int cmd_list(const struct args *a)
     if (!quiet) {
         char size[24];
         format_size(total, size, sizeof size);
-        printf("%lu entries, %lu files, %s\n", (unsigned long)count, (unsigned long)files, size);
+        say("%lu entries, %lu files, %s\n", (unsigned long)count, (unsigned long)files, size);
     }
     kz_close(archive);
     return KZ_OK;
@@ -573,7 +607,7 @@ static int cmd_test(const struct args *a)
     status = kz_test(archive, a->item_count ? indices : NULL, a->item_count, &a->limits, &c, &r);
     kz_close(archive);
     if (status == KZ_OK)
-        printf("%s is fine.\n", a->archive);
+        say("%s is fine.\n", a->archive);
     return finish("tested", status, &r);
 }
 
@@ -613,7 +647,7 @@ static int cmd_extract(const struct args *a)
     if (a->target != NULL && !a->dry_run) {
         int err = make_target(target);
         if (err < 0) {
-            printf("kondensar: can't make %s: %s\n", target, error_name(err));
+            say("kondensar: can't make %s: %s\n", target, error_name(err));
             kz_close(archive);
             return KZ_ERR_IO;
         }
@@ -651,7 +685,7 @@ static int cmd_create(const struct args *a, bool add)
     if (status != KZ_OK && status != KZ_SKIPPED && the_ui.cancelled)
         status = KZ_ERR_CANCELLED;
     if (status == KZ_OK || status == KZ_SKIPPED)
-        printf("%s: %s%s\n", add ? "updated" : "created", a->archive,
+        say("%s: %s%s\n", add ? "updated" : "created", a->archive,
                o.verify ? " (tested)" : "");
     return finish(add ? "added" : "packed", status, &r);
 }
@@ -674,7 +708,7 @@ int main(int argc, char **argv)
                  strcmp(command, "create") == 0 || strcmp(command, "c") == 0 ||
                  strcmp(command, "add") == 0 || strcmp(command, "a") == 0;
     if (!known) {
-        printf("kondensar: no command \"%s\"\n\n", command);
+        say("kondensar: no command \"%s\"\n\n", command);
         help(NULL);
         return EXIT_USAGE;
     }

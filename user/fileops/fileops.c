@@ -618,6 +618,34 @@ int tree_remove(const char *path, struct tree_remove *t)
     return 0;
 }
 
+int tree_remove_beneath(int parent, const char *name, const char *shown, struct tree_remove *t)
+{
+    struct tree_walk w = { .t = t, .top = shown };
+    t->files = t->folders = 0;
+    t->cancelled = false;
+    if (t->max_depth <= 0)
+        t->max_depth = MAX_DEPTH;
+    /* Looked up beneath `parent`: with `parent` opened FILE_NO_LINKS, a
+     * link anywhere on `name` is refused (-ELOOP), not only at its end. */
+    w.base = file_open_beneath(parent, name,
+                               FILE_READ | FILE_DIRECTORY | FILE_NOFOLLOW | FILE_NO_LINKS);
+    if (w.base < 0) {
+        walk_failure(&w, "read the folder", "", w.base);
+        return w.base;
+    }
+    int err = walk_level(&w, "", 0);
+    handle_close(w.base);
+    if (err < 0)
+        return err;
+    err = dir_delete_beneath(parent, name);
+    if (err < 0) {
+        walk_failure(&w, "delete the folder", "", err);
+        return err;
+    }
+    t->folders++;
+    return 0;
+}
+
 /* delete_tree's report and progress, for tree_remove's calls. */
 struct delete_state {
     struct op_report  *r;

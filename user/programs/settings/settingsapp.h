@@ -340,9 +340,11 @@ enum uninstall_result {
     UNINSTALL_FAILED,           /* anything else                          */
 };
 /* `*data_deleted` (may be NULL): how many homes' AppData/NAME went
- * ("Deleted /home/..." lines), when it was done. */
+ * ("Deleted /home/..." lines), when it was done; `*data_kept` (may be
+ * NULL): how many homes kept some of it ("Skipped /home/...", "Not all
+ * of /home/...": a link in the way, a failure; audit 18 H2). */
 enum uninstall_result uninstall_verdict(const char *text, size_t length, const char *name,
-                                        int *data_deleted);
+                                        int *data_deleted, int *data_kept);
 /* The result in words, for the sheet. */
 const char *uninstall_result_text(enum uninstall_result r);
 

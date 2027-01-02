@@ -1414,7 +1414,7 @@ static void test_apps(void)
     CHECK(!uninstall_command("hello-window", true, command, 20));    /* doesn't fit */
     CHECK(!uninstall_command(NULL, false, command, sizeof command));
 
-#define VERDICT(t, name, d) uninstall_verdict((t), strlen(t), (name), (d))
+#define VERDICT(t, name, d) uninstall_verdict((t), strlen(t), (name), (d), NULL)
     int deleted = -1;
     const char *done =
         "root@kovalen:/# uninstall hello-window --yes\n"
@@ -1437,6 +1437,18 @@ static void test_apps(void)
         "alice@kovalen:/home/alice> ";
     CHECK_EQ(VERDICT(with_data, "hello-window", &deleted), UNINSTALL_DONE);
     CHECK_EQ(deleted, 2);
+    /* Data a home kept (a link in the way): counted, never called deleted
+     * (audit 18 H2, K1871). */
+    int kept = -1;
+    const char *partly =
+        "hello-window uninstalled.\n"
+        "Deleted /home/alice/AppData/hello-window (3 files, 1 folders)\n"
+        "Skipped /home/bob/AppData/hello-window: a link is on the way there (never followed)\n"
+        "1 home still holds data of hello-window (said above); 1 had it deleted.\n";
+    CHECK_EQ(uninstall_verdict(partly, strlen(partly), "hello-window", &deleted, &kept),
+             UNINSTALL_DONE);
+    CHECK_EQ(deleted, 1);
+    CHECK_EQ(kept, 1);
     CHECK_EQ(VERDICT("alice@kovalen:/> sudo uninstall x --yes\nroot's password: \n"
                      "Wrong password.\nalice@kovalen:/> ", "x", &deleted),
              UNINSTALL_WRONG_PASSWORD);

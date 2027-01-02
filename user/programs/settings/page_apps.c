@@ -246,12 +246,17 @@ static void job_done(bool finished, const char *answer)
 {
     size_t length;
     const char *text = shell_output(&length);
-    int deleted = 0;
-    job.result = finished ? uninstall_verdict(text, length, job.name, &deleted)
+    int deleted = 0, kept = 0;
+    job.result = finished ? uninstall_verdict(text, length, job.name, &deleted, &kept)
                           : UNINSTALL_FAILED;
     job.over = true;
     if (job.result == UNINSTALL_DONE) {
-        if (!job.delete_data)
+        if (job.delete_data && kept > 0)
+            snprintf(job.message, sizeof job.message,
+                     "%s was uninstalled; its data in %d home%s deleted, but %d home%s "
+                     "kept some (a link in the way, or it couldn't be deleted).", job.title,
+                     deleted, deleted == 1 ? "" : "s", kept, kept == 1 ? "" : "s");
+        else if (!job.delete_data)
             snprintf(job.message, sizeof job.message,
                      "%s was uninstalled. People's data of it is kept in ~/AppData/%s.",
                      job.title, job.name);
@@ -295,8 +300,8 @@ static void root_done(int status)
     reload();
     if (status == 0) {
         if (job.delete_data)
-            app_toast(false, "%s was uninstalled, and everyone's data of it deleted.",
-                      job.title);
+            app_toast(false, "%s was uninstalled, and its data deleted where it could be "
+                      "(the dialog said anything kept).", job.title);
         else
             app_toast(false, "%s was uninstalled. People's data of it is kept in ~/AppData/%s.",
                       job.title, job.name);

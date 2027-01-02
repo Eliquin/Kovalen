@@ -875,11 +875,11 @@ static bool line_has(const char *line, size_t n, const char *part)
 }
 
 enum uninstall_result uninstall_verdict(const char *text, size_t length, const char *name,
-                                        int *data_deleted)
+                                        int *data_deleted, int *data_kept)
 {
     enum uninstall_result result = UNINSTALL_FAILED;
     bool done = false;
-    int deleted = 0;
+    int deleted = 0, kept = 0;
     char done_line[APPCONF_NAME_MAX + 16];
     snprintf(done_line, sizeof done_line, "%s uninstalled.", name != NULL ? name : "");
     size_t done_n = strlen(done_line);
@@ -897,6 +897,12 @@ enum uninstall_result uninstall_verdict(const char *text, size_t length, const c
             done = true;
         } else if (line_starts(line, n, "Deleted /home/")) {
             deleted++;
+        } else if (line_starts(line, n, "Skipped /home/") ||
+                   line_starts(line, n, "Not all of /home/") ||
+                   line_starts(line, n, "Couldn't delete /home/") ||
+                   line_starts(line, n, "Not every home could be listed") ||
+                   line_starts(line, n, "No data was deleted")) {
+            kept++;                         /* audit 18 H2: said, never hidden */
         } else if (line_starts(line, n, "Wrong password")) {
             result = UNINSTALL_WRONG_PASSWORD;
         } else if (line_starts(line, n, "Too many wrong passwords")) {
@@ -911,6 +917,8 @@ enum uninstall_result uninstall_verdict(const char *text, size_t length, const c
     }
     if (data_deleted != NULL)
         *data_deleted = done ? deleted : 0;
+    if (data_kept != NULL)
+        *data_kept = done ? kept : 0;
     return done ? UNINSTALL_DONE : result;
 }
 
