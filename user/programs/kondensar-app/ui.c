@@ -609,7 +609,8 @@ static void sheet(kui_ui *ui, int32_t width, int32_t height)
                 kui_button(ui, sh->buttons[i], .key = kui_key_n("button", (uint64_t)i),
                            .msg = MSG_BUTTON, .value = i, .variant = style,
                            .width = KUI_FIXED(bw), .height = KUI_FIXED(LOOK_BUTTON_H),
-                           .flags = sh->button_off[i] ? KUI_DISABLED : 0);
+                           .flags = (sh->button_off[i] ? KUI_DISABLED : 0) |
+                                    (sh->button_person[i] ? KUI_PERSON_ONLY : 0));
             }
         }
     }

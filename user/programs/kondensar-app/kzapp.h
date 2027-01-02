@@ -133,58 +133,7 @@ void format_size(uint64_t bytes, char *out, size_t size);
 /* "2026-12-03 14:05", or "" when unknown. */
 void format_date(int64_t seconds, char *out, size_t size);
 
-/* ----------------------------------------------------------- the tree -- */
-
-/*
- * The archive's entries as a tree. Names are split at '/'; a leading
- * "./" and empty parts vanish; folders the archive doesn't list itself
- * ("a/b.txt" without "a/") are made up. Node 0 is the (hidden) root.
- * Children are sorted: folders first, then by name (ignoring case). A
- * folder's size and packed size are those of everything in it. Names
- * are not copied: they point into the entries, which must outlive the
- * tree (kz_close after tree_free).
- */
-struct tree_node {
-    const char *name;               /* this part of the entry's name      */
-    uint32_t name_length;
-    int32_t  parent, first_child, next_sibling;     /* -1: none            */
-    int32_t  entry;                 /* the archive's index, -1: made up    */
-    bool     folder, expanded, selected;
-    uint8_t  depth;                 /* 0 at the top (capped at 255)        */
-    uint32_t flags;                 /* KZ_ENTRY_* of the entry; a folder:
-                                     * those of anything in it            */
-    enum kz_entry_type type;
-    uint64_t files;                 /* a folder: the files inside          */
-    uint64_t size, packed;
-    int64_t  modified;
-};
-
-struct tree {
-    struct tree_node *nodes;
-    size_t count, capacity;
-    /* The rows shown: nodes in order, folders' children only when they
-     * are expanded (tree_flatten). */
-    int32_t *rows;
-    size_t row_count;
-    uint64_t files, folders, size, packed;      /* the whole archive       */
-};
-
-/* Build from `count` entries (the archive's, in order: entries[i] is
- * index i). 0 or -ENOMEM (the tree is then empty). Top-level folders
- * start expanded when there are few of them. */
-int  tree_build(struct tree *t, const struct kz_entry *const *entries, size_t count);
-void tree_free(struct tree *t);
-/* Recompute the rows after expanding or collapsing. 0 or -ENOMEM. */
-int  tree_flatten(struct tree *t);
-/* How many things are at the top. */
-size_t tree_top_count(const struct tree *t);
-/* The entries the selection stands for, a folder bringing everything in
- * it (made-up folders too), in archive order, into a new array (free it).
- * 0 with *count 0 when nothing is selected (all); -ENOMEM. */
-int  tree_selected_entries(const struct tree *t, size_t entry_count, size_t **out,
-                           size_t *count);
-/* Selected nodes. */
-size_t tree_selected_count(const struct tree *t);
+#include "tree.h"
 
 /* -------------------------------------------------- the dry run's summary -- */
 
@@ -284,9 +233,14 @@ struct job {
 /* A new job of `kind` (zeroed, existing ASK, level 6, wake -1). NULL:
  * no memory. */
 struct job *job_new(enum job_kind kind);
-/* Start it on a thread (on this thread, to the end, if no thread can be
- * made). 0 or a negative error. */
+/* Start it on its own thread. 0, or a negative error when no thread can
+ * be made: then nothing was done (never run on the window's thread, where
+ * a question would wait for an answer the window can't give). */
 int  job_start(struct job *j);
+/* How job_start makes the thread: thread_create_sized; the self-test
+ * puts a failing one in its place. */
+extern int (*job_thread_create)(thread_t *thread, int (*fn)(void *), void *arg,
+                                size_t stack_size);
 bool job_done(struct job *j);
 /* Wait up to timeout_ms for it to end or to ask something. */
 void job_wait(struct job *j, uint64_t timeout_ms);
@@ -395,6 +349,11 @@ struct sheet {
     char  buttons[SHEET_BUTTONS][24];
     int   button_count;
     bool  button_off[SHEET_BUTTONS];
+    /* KUI_PERSON_ONLY (audit 18 M6, K1875): a button that destroys the
+     * person's files for good - Overwrite (one or all), Replace the
+     * archive - is the person's alone: kui refuses an agent (-EACCES),
+     * and sheet_message drops a press that isn't the person's. */
+    bool  button_person[SHEET_BUTTONS];
     int   default_button, cancel_button;    /* Enter, Esc (-1: none)       */
     bool  danger;                           /* the default button is red   */
     struct field field;                     /* PROMPT                      */

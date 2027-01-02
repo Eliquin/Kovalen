@@ -4,8 +4,11 @@
  *
  *   0 zip, 1 tar, 2 gzip  the input is an archive: opened from memory
  *                         (the format told by its content, as always),
- *                         listed, tested, each entry read, and a dry-run
- *                         extraction planned (names, limits, space)
+ *                         listed, built into Kondensar's window tree
+ *                         (user/programs/kondensar-app/tree.c: hostile
+ *                         names, audit 18 H1), tested, each entry read,
+ *                         and a dry-run extraction planned (names,
+ *                         limits, space)
  *   3 inflate             the input is raw DEFLATE: inflated to the end
  *
  * The three archive targets run the same code; their seeds differ, so
@@ -13,6 +16,7 @@
  * bomb is refused in milliseconds instead of being unpacked.
  */
 #include "kz_internal.h"
+#include "tree.h"
 #include <sys/stat.h>
 
 #ifndef FUZZ_KIND
@@ -40,6 +44,28 @@ static void fuzz_archive(const uint8_t *data, size_t size)
             __builtin_trap();               /* every listed name is found */
         char why[96];
         kz_check_name(e->name, why, sizeof why);
+    }
+    /* The window's tree of the same entries: it must finish (the driver's
+     * time limit catches a spin) and stay consistent. */
+    const struct kz_entry **list = malloc((count ? count : 1) * sizeof *list);
+    if (list != NULL) {
+        for (size_t i = 0; i < count; i++)
+            list[i] = kz_entry_at(a, i);
+        struct tree t;
+        if (tree_build(&t, list, count) == 0) {
+            if (t.count == 0 || t.files > count || t.row_count >= t.count)
+                __builtin_trap();
+            for (size_t k = 1; k < t.count; k++)
+                if (t.nodes[k].parent < 0 || (size_t)t.nodes[k].parent >= k)
+                    __builtin_trap();       /* parents come first */
+            if (t.count > 1)
+                t.nodes[t.nodes[0].first_child].selected = true;
+            size_t *taken = NULL, n = 0;
+            tree_selected_entries(&t, count, &taken, &n);
+            free(taken);
+            tree_free(&t);
+        }
+        free(list);
     }
     kz_test(a, NULL, 0, &oo.limits, NULL, &r);
     for (size_t i = 0; i < count && i < 16; i++) {

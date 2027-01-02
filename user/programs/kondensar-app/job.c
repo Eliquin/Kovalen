@@ -176,16 +176,22 @@ struct job *job_new(enum job_kind kind)
     return j;
 }
 
+int (*job_thread_create)(thread_t *thread, int (*fn)(void *), void *arg,
+                         size_t stack_size) = thread_create_sized;
+
 int job_start(struct job *j)
 {
-    int err = thread_create_sized(&j->thread, run, j, WORKER_STACK);
+    int err = job_thread_create(&j->thread, run, j, WORKER_STACK);
     if (err == 0) {
         j->threaded = true;
         return 0;
     }
-    /* No thread to be had: do it here (the window waits, but it works). */
-    run(j);
-    return 0;
+    /* No thread to be had: the job fails, nothing done (audit 18 L4,
+     * K1876). Running it here, on the window's thread, hung the window
+     * for good at the first "already there" question: the answer comes
+     * from the window, which was blocked inside the job waiting for it,
+     * and Cancel could never be pressed. */
+    return err < 0 ? err : -EAGAIN;
 }
 
 bool job_done(struct job *j)

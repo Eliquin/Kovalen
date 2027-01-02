@@ -400,6 +400,90 @@ static void test_tree(void)
     free(names);
 }
 
+/* Hostile names (audit 18 H1, K1870): the folder index was sized from
+ * the ENTRY count, so one entry 300 folders deep, or a few entries each
+ * with many distinct folders, filled every slot and the index's probe
+ * spun forever on the window thread. Now the tree is built (or refused
+ * as damaged) at once, and selecting the top of a deep chain is O(n). */
+static void test_tree_hostile(void)
+{
+    enum { DEEP = 300, WIDE_ENTRIES = 10, WIDE_FOLDERS = 40, CHAIN = 20000 };
+    struct tree t;
+    /* One entry "a/a/.../a/f.txt", 300 folders deep. */
+    char *deep = malloc(DEEP * 2 + 8);
+    struct kz_entry one = { 0 };
+    const struct kz_entry *one_list[1] = { &one };
+    if (deep != NULL) {
+        for (size_t i = 0; i < DEEP; i++)
+            memcpy(deep + i * 2, "a/", 2);
+        memcpy(deep + DEEP * 2, "f.txt", 6);
+        one.name = deep;
+        one.type = KZ_ENTRY_FILE;
+        one.size = 7;
+        uint64_t t0 = uptime_ms();
+        CHECK(tree_build(&t, one_list, 1) == 0 && t.count == DEEP + 2 && t.folders == DEEP &&
+              t.files == 1 && t.nodes[t.count - 1].depth == 255,
+              "one entry %d folders deep: %lu nodes", DEEP, (unsigned long)t.count);
+        CHECK(uptime_ms() - t0 < 2000, "built at once");
+        tree_free(&t);
+    }
+    free(deep);
+
+    /* Ten entries, each 40 distinct folders deep: 400 folders from 10
+     * entries (the old index had 128 slots). */
+    char *wide = malloc(WIDE_ENTRIES * (WIDE_FOLDERS * 8 + 8));
+    struct kz_entry *entries = calloc(WIDE_ENTRIES, sizeof *entries);
+    const struct kz_entry **list = calloc(WIDE_ENTRIES, sizeof *list);
+    if (wide != NULL && entries != NULL && list != NULL) {
+        for (size_t e = 0; e < WIDE_ENTRIES; e++) {
+            char *name = wide + e * (WIDE_FOLDERS * 8 + 8);
+            size_t at_ = 0;
+            for (size_t f = 0; f < WIDE_FOLDERS; f++)
+                at_ += (size_t)snprintf(name + at_, 8, "%c%02lu/", (char)('a' + e),
+                                        (unsigned long)f);
+            snprintf(name + at_, 8, "x");
+            entries[e].name = name;
+            entries[e].type = KZ_ENTRY_FILE;
+            list[e] = &entries[e];
+        }
+        CHECK(tree_build(&t, list, WIDE_ENTRIES) == 0 &&
+              t.folders == WIDE_ENTRIES * WIDE_FOLDERS && t.files == WIDE_ENTRIES,
+              "10 entries x 40 folders: %lu folders", (unsigned long)t.folders);
+        tree_free(&t);
+    }
+    free(wide);
+    free(entries);
+    free(list);
+
+    /* A chain 20 000 folders deep (40 KB, under the library's 64 KiB
+     * name limit), the top selected: which entries it stands for is
+     * worked out in one pass, not by walking up from every node. */
+    char *chain = malloc(CHAIN * 2 + 8);
+    if (chain != NULL) {
+        for (size_t i = 0; i < CHAIN; i++)
+            memcpy(chain + i * 2, "b/", 2);
+        memcpy(chain + CHAIN * 2, "z", 2);
+        one.name = chain;
+        uint64_t t0 = uptime_ms();
+        if (tree_build(&t, one_list, 1) == 0) {
+            CHECK(t.count == CHAIN + 2, "the chain: %lu nodes", (unsigned long)t.count);
+            t.nodes[t.nodes[0].first_child].selected = true;
+            size_t *taken = NULL, count = 0;
+            CHECK(tree_selected_entries(&t, 1, &taken, &count) == 0 && count == 1 &&
+                  taken[0] == 0, "the top of the chain brings its one file");
+            free(taken);
+            tree_free(&t);
+        } else {
+            CHECK(false, "the chain builds");
+        }
+        uint64_t spent = uptime_ms() - t0;
+        CHECK(spent < 2000, "the chain in %lu ms", (unsigned long)spent);
+        printf("kondensar-app selftest: a chain %d folders deep in %lu ms\n", CHAIN,
+               (unsigned long)spent);
+    }
+    free(chain);
+}
+
 /* ------------------------------------------------------------ the summary -- */
 
 static bool target_exists(const char *path, void *context)
@@ -455,6 +539,31 @@ static void test_summary(void)
 }
 
 /* -------------------------------------------------------------- the jobs -- */
+
+static int no_thread(thread_t *thread, int (*fn)(void *), void *arg, size_t stack_size)
+{
+    (void)thread; (void)fn; (void)arg; (void)stack_size;
+    return -EAGAIN;
+}
+
+/* No worker thread to be had (audit 18 L4, K1876): the job fails and
+ * nothing runs - it used to run on the caller's thread, where the window
+ * hung at the first question. */
+static void test_job_without_a_thread(void)
+{
+    struct job *j = job_new(JOB_TEST);
+    CHECK(j != NULL, "a job");
+    if (j == NULL)
+        return;
+    int (*saved)(thread_t *, int (*)(void *), void *, size_t) = job_thread_create;
+    job_thread_create = no_thread;
+    int err = job_start(j);
+    job_thread_create = saved;
+    CHECK(err == -EAGAIN, "no thread: refused (%d)", err);
+    CHECK(!job_done(j) && !j->threaded, "and nothing ran");
+    job_free(j);
+}
+
 
 /* Run a job to its end, answering "exists" with `answer`; how many times
  * it asked in *asks. Returns the job's status. */
@@ -933,6 +1042,45 @@ static void test_window(void)
     win_key(a, KUI_KEY_ESCAPE);
     CHECK(app.sheet.kind == SHEET_NONE, "Esc closes the message");
 
+    /* The same again: build.sh is there (changed by the person). An
+     * agent can't answer Overwrite - the person's file would go for good
+     * (audit 18 M6, K1875) - but may see the question; the person skips
+     * everything, and their file stays as it was. */
+    CHECK(write_file(at("win-out/build.sh"), "mine\n", 5), "the person's own build.sh");
+    CHECK(press(a, tool_id(TOOL_EXTRACT)) == 0 && app.sheet.kind == SHEET_PROMPT, "Extract again");
+    CHECK(type(a, sheet_part("path", -1, "field"), out) == 0, "the same folder");
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0,
+          "Continue");
+    win_job(a);
+    CHECK(app.sheet.kind == SHEET_DRY_RUN, "the dry run again");
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0))) == 0,
+          "Extract");
+    for (int i = 0; i < 1000 && app.sheet.kind != SHEET_EXISTS && app.job != NULL; i++) {
+        sleep_ms(10);
+        win_time += 100;
+        win_step(a);
+    }
+    CHECK(app.sheet.kind == SHEET_EXISTS, "asked about a file that is there");
+    kui_id overwrite = kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 0));
+    int refused = kui_act(kui_app_ui(a), overwrite, KUI_ACT_PRESS, KUI_SOURCE_AGENT, 7);
+    win_step(a);
+    CHECK(refused == -EACCES, "an agent's Overwrite is refused: %d", refused);
+    CHECK(app.sheet.kind == SHEET_EXISTS, "the question still waits for the person");
+    /* Even a press that got past kui is dropped unless it is the person's. */
+    struct kui_msg forged = { .size = sizeof forged, .msg = MSG_BUTTON, .value = 0,
+                              .source = KUI_SOURCE_AGENT, .agent = 7 };
+    kz_update(a, &app, &forged, NULL);
+    CHECK(app.sheet.kind == SHEET_EXISTS, "a forged agent press does nothing");
+    CHECK(press(a, sheet_part("all", -1, NULL)) == 0 && app.sheet.for_all, "for every file");
+    CHECK(press(a, kui_child_id(sheet_part("buttons", -1, NULL), kui_key_n("button", 2))) == 0,
+          "the person skips them all");
+    win_job(a);
+    char kept[16];
+    CHECK(read_file(at("win-out/build.sh"), kept, sizeof kept) == 5 && strcmp(kept, "mine\n") == 0,
+          "the person's build.sh is untouched");
+    win_key(a, KUI_KEY_ESCAPE);
+    CHECK(app.sheet.kind == SHEET_NONE, "Esc closes the message");
+
     /* Test */
     CHECK(press(a, tool_id(TOOL_TEST)) == 0, "Test");
     win_job(a);
@@ -1000,10 +1148,12 @@ int kzapp_selftest(const char *golden_out)
     test_args();
     test_names();
     test_tree();
+    test_tree_hostile();
     test_summary();
     if (exists(root)) {
         test_list_file();
         test_jobs();
+        test_job_without_a_thread();
         test_pictures();
         test_window();
     }

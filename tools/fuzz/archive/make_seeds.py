@@ -92,6 +92,25 @@ def main():
         tf.addfile(info)
     put(f'{out}/tar', 'python-pax.tar', b.getvalue())
 
+    # Names that make far more folders than entries (audit 18 H1, K1870):
+    # one entry 300 folders deep, and 10 entries of 40 distinct folders
+    # each. Kondensar's window once hung building the tree of these; the
+    # fuzzer builds every archive's tree (tools/fuzz/archive/fuzz_archive.c).
+    deep = 'a/' * 300 + 'f.txt'
+    wide = [''.join(f'{chr(97 + e)}{f:02d}/' for f in range(40)) + 'x' for e in range(10)]
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, 'w', zipfile.ZIP_STORED) as zf:
+        zf.writestr(deep, b'deep')
+        for name in wide:
+            zf.writestr(name, b'')
+    put(f'{out}/zip', 'many-folders.zip', b.getvalue())
+    b = io.BytesIO()
+    with tarfile.open(fileobj=b, mode='w', format=tarfile.PAX_FORMAT) as tf:
+        for name in [deep] + wide:
+            info = tarfile.TarInfo(name)
+            tf.addfile(info, io.BytesIO(b''))
+    put(f'{out}/tar', 'many-folders.tar', b.getvalue())
+
     put(f'{out}/gzip', 'two-members.gz', gzip.compress(b'one\n') + gzip.compress(b'two\n'))
     b = io.BytesIO()
     with gzip.GzipFile('named.txt', 'wb', fileobj=b, mtime=0) as gf:

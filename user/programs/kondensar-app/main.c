@@ -119,7 +119,8 @@ static bool job_begin(struct job *j)
     if (job_start(j) != 0) {
         app.job = NULL;
         job_free(j);
-        message(FOR_NOTHING, "Can't start", "The work couldn't be started.");
+        message(FOR_NOTHING, "Can't start", "No worker thread could be made, so nothing was "
+                "done. Close some programs and try again.");
         return false;
     }
     sheet_open(SHEET_PROGRESS, FOR_NOTHING,
@@ -368,6 +369,7 @@ static void create_start(bool replace)
         sheet_open(SHEET_MESSAGE, FOR_REPLACE, "Replace the archive?", text);
         sheet_buttons(2, "Replace", "Cancel", NULL, NULL);
         app.sheet.danger = true;
+        app.sheet.button_person[0] = true;      /* the old archive goes for good */
         return;
     }
     struct job *j = job_new(JOB_CREATE);
@@ -404,9 +406,14 @@ static void install_archive(kz_archive *a, const char *path)
     app.entry_count = kz_entry_count(a);
     for (size_t i = 0; i < app.entry_count; i++)
         app.entries[i] = kz_entry_at(a, i);
-    if (tree_build(&app.tree, app.entries, app.entry_count) < 0) {
+    int built = tree_build(&app.tree, app.entries, app.entry_count);
+    if (built < 0) {
         close_archive();
-        message(FOR_NOTHING, "Not enough memory", "There isn't enough memory to show it.");
+        if (built == -EINVAL)
+            message(FOR_NOTHING, "Damaged archive",
+                    "Its names make more folders than it can show. Nothing was extracted.");
+        else
+            message(FOR_NOTHING, "Not enough memory", "There isn't enough memory to show it.");
         return;
     }
     app.focus = app.tree.row_count > 0 ? 0 : -1;
@@ -594,6 +601,9 @@ static void poll_job(void)
         sheet_open(SHEET_EXISTS, FOR_NOTHING, "Already there", text);
         sheet_buttons(4, "Overwrite", "Rename", "Skip", "Cancel");
         app.sheet.default_button = 2;
+        /* Overwrite (and "for every file") replaces the person's file for
+         * good: theirs alone. Rename, Skip and Cancel keep everything. */
+        app.sheet.button_person[0] = true;
     }
     if (!app.view.done)
         return;
@@ -947,8 +957,13 @@ static void sheet_message(const struct kui_msg *m)
             sheet_choose(sh->cancel_button);
         return;
     case MSG_BUTTON:
-        if (m->value >= 0 && m->value < sh->button_count)
-            sheet_choose((int)m->value);
+        if (m->value < 0 || m->value >= sh->button_count)
+            return;
+        /* kui already refused an agent (KUI_PERSON_ONLY); a press that
+         * still isn't the person's never overwrites. */
+        if (sh->button_person[m->value] && m->source != KUI_SOURCE_PERSON)
+            return;
+        sheet_choose((int)m->value);
         return;
     case MSG_FIELD:
         if (sh->kind == SHEET_PROMPT)

@@ -18,10 +18,13 @@ FUZZ_ARCHIVE_KIND_tar     := 1
 FUZZ_ARCHIVE_KIND_gzip    := 2
 FUZZ_ARCHIVE_KIND_inflate := 3
 FUZZ_ARCHIVE_LIB  := $(filter-out %/kz_platform.c,$(wildcard user/lib/kondensar/*.c)) \
-                     tests/host/kondensar_platform.c src/lib/crc32.c
+                     tests/host/kondensar_platform.c src/lib/crc32.c \
+                     user/programs/kondensar-app/tree.c
 FUZZ_ARCHIVE_DEPS := $(wildcard user/lib/kondensar/*.h user/lib/kondensar/miniz/*) \
-                     user/include/kondensar.h $(FUZZ_ARCHIVE_SRC)/fuzz.mk
-FUZZ_ARCHIVE_FLAGS := -DKZ_HOST -Iuser/include -Iuser/lib/kondensar -Wno-format-truncation
+                     user/include/kondensar.h user/programs/kondensar-app/tree.h \
+                     $(FUZZ_ARCHIVE_SRC)/fuzz.mk
+FUZZ_ARCHIVE_FLAGS := -DKZ_HOST -Iuser/include -Iuser/lib/kondensar -Iuser/programs/kondensar-app \
+                      -Wno-format-truncation
 
 define fuzz_archive_target
 $(FUZZ_DIR)/fuzz-archive-$(1): $(FUZZ_ARCHIVE_SRC)/fuzz_archive.c $(FUZZ_ARCHIVE_LIB) \
