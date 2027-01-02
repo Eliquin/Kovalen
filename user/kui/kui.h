@@ -68,7 +68,7 @@
  * release that adds something raises KUI_VERSION_MINOR, so a program can
  * ask at run time whether the kui it runs with has what it needs. */
 #define KUI_VERSION       1             /* kui_version(): the major version  */
-#define KUI_VERSION_MINOR 14            /* kui_version_minor(): 1.x's x      */
+#define KUI_VERSION_MINOR 15            /* kui_version_minor(): 1.x's x      */
 uint32_t kui_version(void);
 uint32_t kui_version_minor(void);
 
@@ -1405,6 +1405,10 @@ enum kui_drop_phase {
  * the platform's record (Kovalen: struct wm_media_event, wm/wm.h), .value
  * its `what` (WM_MEDIA_EV_*), source PERSON - or PROGRAM for a refusal. */
 #define KUI_WHAT_MEDIA      35
+/* 1.15: the program is asked to end from outside - the system's shut
+ * down or restart, the person's End task (kui_on_terminate). Source
+ * PROGRAM; the app ends when update returns. */
+#define KUI_WHAT_TERMINATE  36
 /* (KUI_WHAT_PRESS on such a list: choose only .value, which is current.) */
 
 /* What a text control's message says (kui_msg.value). */
@@ -2094,6 +2098,24 @@ uint32_t kui_app_snipper(const kui_app *app);
  * nothing comes. -EINVAL for msg 0. */
 int      kui_media_listener(kui_app *app, uint32_t msg);
 uint32_t kui_app_media_listener(const kui_app *app);
+/* 1.15: ENDED FROM OUTSIDE (audit 18 H1; docs/TOOLKIT.md section 6,
+ * 1.15). kui_on_terminate (in setup, or later from update): when the
+ * program is asked to end from outside - the system shutting down or
+ * restarting, the person's End task in Task Manager (on Kovalen: SIGTERM,
+ * docs/POWER.md) - update gets `msg` once (KUI_WHAT_TERMINATE, source
+ * PROGRAM, which no element and no agent can send), on the UI thread, in
+ * order with the rest. It is the app's moment to keep unsaved work
+ * somewhere it is offered back (a recovery file): no dialog it opens will
+ * be seen, and the shutdown kills a program that is still running about
+ * 5 s after it asked. When update returns, the app ends as a close that
+ * quits would (kui_run returns 0, or the code of a kui_quit update made).
+ * Without it the platform's default applies (on Kovalen the program ends
+ * at once, unsaved work lost). kui_run installs its own SIGTERM handler
+ * for such an app (and puts the default back when it returns without one
+ * having come); a program that doesn't call this keeps whatever SIGTERM
+ * handling it set itself (Music has its own). -EINVAL for msg 0. */
+int      kui_on_terminate(kui_app *app, uint32_t msg);
+uint32_t kui_app_on_terminate(const kui_app *app);
 int      kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s);
 uint32_t kui_app_snip_asked(const kui_app *app, uint32_t *mode, uint32_t *delay_s);
 
@@ -2276,6 +2298,12 @@ void     kui_app_close(kui_app *app);
  * answer): to update now, unless the app is done or inside update
  * (false: not delivered). */
 bool     kui_app_deliver(kui_app *app, const struct kui_msg *m);
+/* 1.15: the program was asked to end from outside (kui_on_terminate):
+ * its msg to update (if it set one), then the app is done as kui_quit(app,
+ * 0) makes it, keeping a code update gave. kui_run calls it for SIGTERM; a
+ * self-test may. True if the app is done now; false when it was done
+ * already or inside update (nothing happens then). */
+bool     kui_app_terminate(kui_app *app);
 /* 1.1 (TK7): a platform key event (on Kovalen a struct input_event, any
  * action, modifiers included), before kui translates it. When a
  * KUI_RAW_KEYS element has the keyboard it goes to update untouched

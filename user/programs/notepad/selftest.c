@@ -1587,6 +1587,28 @@ static bool test_disk(void)
     CHECK(doc_disk_check(&doc) == DISK_GONE);
     CHECK(doc_save(&doc, path, detail, sizeof detail) == 0);
     CHECK(file_is(path, "xmine", 5) && doc_disk_check(&doc) == DISK_SAME);
+    /* Audit 18 M1: the document's own file is replaced only while it is
+     * the version Notepad knows - another program's write just before the
+     * save is refused (-ESTALE), theirs kept whole. */
+    doc_move(&doc, 0, false, false);
+    CHECK(doc_type(&doc, "z", 1) == 0 && text_is(&doc, "zxmine"));
+    CHECK(put_file(path, "theirs, newer", 13) == 0);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == -ESTALE);
+    CHECK(file_is(path, "theirs, newer", 13) && no_leftovers(path) && doc_modified(&doc));
+    CHECK(strstr(detail, "changed by another program") != NULL);
+    doc_disk_refresh(&doc);                         /* the person: "Replace" */
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0 && !doc_modified(&doc));
+    CHECK(file_is(path, "zxmine", 6));
+    /* M2: deleted, then a file at the path again: that one is another
+     * program's (DISK_CHANGED), not silently ours. */
+    CHECK(file_delete(path) == 0 && doc_disk_check(&doc) == DISK_GONE);
+    doc_disk_gone(&doc);
+    CHECK(doc_disk_check(&doc) == DISK_GONE);       /* still gone */
+    CHECK(put_file(path, "recreated", 9) == 0);
+    CHECK(doc_disk_check(&doc) == DISK_CHANGED);
+    doc_disk_refresh(&doc);
+    CHECK(doc_disk_check(&doc) == DISK_SAME && !doc.disk.gone);
+    CHECK(doc_save(&doc, path, detail, sizeof detail) == 0 && file_is(path, "zxmine", 6));
     /* Save keeps the file's permissions (where the disk has them). */
     if (file_chmod(path, 0640) == 0) {
         CHECK(doc_type(&doc, "y", 1) == 0);
@@ -1695,6 +1717,83 @@ static bool test_recovery(void)
     CHECK(recovery_job_start(&job, &doc, orphan) == 0);
     recovery_job_cancel(&job);
     CHECK(recovery_find(found, RECOVERY_MAX) == 1);
+    recovery_delete(orphan);
+
+    /* Audit 18 L4: private, never through a link at its name, and a path
+     * with a line break (or a backslash) comes back whole. */
+    doc_free(&doc);
+    CHECK(doc_with(&doc, "odd name\n"));
+    static const char odd[] = TEST_DIR "/two\nlines\\back.txt";
+    strlcpy(doc.path, odd, sizeof doc.path);
+    const char *target = TEST_DIR "/link-target.txt";
+    CHECK(put_file(target, "untouched", 9) == 0);
+    char planted[FILE_PATH_MAX];
+    snprintf(planted, sizeof planted, "%s.new", orphan);
+    bool linked = file_symlink(target, planted) == 0;
+    CHECK(recovery_write(&doc, orphan) == 0);
+    CHECK(file_is(target, "untouched", 9));         /* the link was not followed */
+    struct file_info kept;
+    CHECK(file_stat(orphan, &kept) == 0 && kept.type == FILE_TYPE_FILE);
+    if (kept.mode != 0)
+        CHECK((kept.mode & 0777) == 0600);
+    n = recovery_find(found, RECOVERY_MAX);
+    CHECK(n == 1 && strcmp(found[0].path, odd) == 0 && found[0].disk_line &&
+          !found[0].disk_known);
+    doc_free(&doc);
+    doc_init(&doc);
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0 && text_is(&doc, "odd name\n"));
+    CHECK(strcmp(doc.path, odd) == 0);
+    if (linked)
+        file_delete(planted);
+    file_delete(target);
+    recovery_delete(orphan);
+
+    /* M3: the original's version is kept with the text; restored, a file
+     * changed since is noticed (and Save asks: the window test). */
+    const char *original = TEST_DIR "/report.txt";
+    CHECK(put_file(original, "as it was", 9) == 0);
+    doc_free(&doc);
+    doc_init(&doc);
+    CHECK(doc_load(&doc, original, detail, sizeof detail) == 0);
+    CHECK(doc_type(&doc, "edited, ", 8) == 0);
+    CHECK(recovery_write(&doc, orphan) == 0);
+    doc_free(&doc);
+    CHECK(recovery_find(found, RECOVERY_MAX) == 1 && found[0].disk_known &&
+          found[0].disk_size == 9);
+    doc_init(&doc);
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0);
+    CHECK(doc.disk.known && doc_disk_check(&doc) == DISK_SAME);     /* unchanged: fine */
+    doc_free(&doc);
+    CHECK(put_file(original, "changed after the crash", 23) == 0);
+    doc_init(&doc);
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0);
+    CHECK(doc_disk_check(&doc) == DISK_CHANGED && doc_modified(&doc));
+    CHECK(doc_save(&doc, original, detail, sizeof detail) == -ESTALE);
+    CHECK(file_is(original, "changed after the crash", 23));
+    doc_free(&doc);
+    /* A version 1 file (no disk line): any file at the path counts as
+     * another program's. */
+    static const char v1[] = "KOVALEN-NOTEPAD-RECOVERY 1\npath=" TEST_DIR "/report.txt\n"
+                             "eol=0\nbom=0\nsaved=1\nlength=3\n\nold";
+    CHECK(put_file(orphan, v1, sizeof v1 - 1) == 0);
+    doc_init(&doc);
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0 && text_is(&doc, "old"));
+    CHECK(!doc.disk.known && doc.disk.gone && doc_disk_check(&doc) == DISK_CHANGED);
+    doc_free(&doc);
+    recovery_delete(orphan);
+    file_delete(original);
+
+    /* L7: restored text never keeps what the old document's file said
+     * about itself (read-only, binary, the last encoding refusal). */
+    CHECK(doc_with(&doc, "plain"));
+    CHECK(recovery_write(&doc, orphan) == 0);
+    doc_free(&doc);
+    doc_init(&doc);
+    doc.read_only = doc.binary = doc.file_read_only = true;
+    doc.encode_bad = 7;
+    CHECK(recovery_load(&doc, orphan, detail, sizeof detail) == 0);
+    CHECK(!doc.read_only && !doc.binary && !doc.file_read_only && doc.encode_bad == 0);
+    CHECK(doc_type(&doc, "!", 1) == 0);             /* editable */
     recovery_delete(orphan);
     recovery_delete(own);
     doc_free(&doc);
@@ -2517,6 +2616,187 @@ static bool test_window(void)
     return true;
 }
 
+/* The person's click on a dialog button (the window's message, as kui
+ * sends it for a press): the dialog's answer. */
+static bool win_button(kui_app *a, int index, enum kui_source source)
+{
+    return win_act(a, ui_dialog_button_id(index), KUI_ACT_PRESS, source) == 0;
+}
+
+static bool dialog_is(const char *title)
+{
+    return app.dialog.kind == DIALOG_MESSAGE && strcmp(app.dialog.title, title) == 0;
+}
+
+/* Audit 18 M1, M2, M5's twin and L5, through the window as a person uses
+ * it: Save never replaces another program's newer file unasked; the path
+ * of a deleted file is still watched; the chooser's Open answer never
+ * drops text typed while it was up, nor does Exit after a chooser's Save;
+ * a recovery file that can't be written is said in the status bar. */
+static bool test_window_disk(void)
+{
+    const char *path = TEST_DIR "/shared.txt";
+    CHECK(put_file(path, "ours\n", 5) == 0);
+    kui_app *a = NULL;
+    CHECK(notepad_scene_open(&a, "ours\n", 5, path) == 0);
+    doc_disk_refresh(&app.doc);             /* as loaded from the file */
+    win_step(a);
+
+    /* M1: another program writes while Notepad is not looking (the
+     * window inactive: no poll), then Ctrl+S: asked, theirs untouched. */
+    win_type(a, "mine ");
+    CHECK(put_file(path, "theirs, newer\n", 14) == 0);
+    win_chord(a, 's', MOD_CTRL);
+    CHECK(dialog_is("File changed") && app.dialog.person_only);
+    CHECK(file_is(path, "theirs, newer\n", 14) && doc_modified(&app.doc));
+    CHECK(!win_button(a, 0, KUI_SOURCE_AGENT));     /* an agent can't say Replace */
+    CHECK(dialog_is("File changed") && file_is(path, "theirs, newer\n", 14));
+    CHECK(win_button(a, 2, KUI_SOURCE_PERSON));     /* Cancel: nothing happens */
+    CHECK(app.dialog.kind == DIALOG_NONE && file_is(path, "theirs, newer\n", 14));
+    win_chord(a, 's', MOD_CTRL);
+    CHECK(dialog_is("File changed"));
+    CHECK(win_button(a, 0, KUI_SOURCE_PERSON));     /* Replace */
+    CHECK(app.dialog.kind == DIALOG_NONE && file_is(path, "mine ours\n", 10) &&
+          !doc_modified(&app.doc));
+    /* Reload takes theirs. */
+    win_type(a, "x");
+    CHECK(put_file(path, "theirs again\n", 13) == 0);
+    win_chord(a, 's', MOD_CTRL);
+    CHECK(dialog_is("File changed") && win_button(a, 1, KUI_SOURCE_PERSON));
+    CHECK(doc_starts(&app.doc, "theirs again") && !doc_modified(&app.doc));
+
+    /* M2: deleted (the poll says so), then another program makes it
+     * again before the next look: Save asks; the look after asks too. */
+    struct kui_msg front = { .size = sizeof front, .msg = MSG_SHOWN, .value = 1,
+                             .source = KUI_SOURCE_PROGRAM };
+    CHECK(kui_app_deliver(a, &front));
+    win_step(a);
+    CHECK(file_delete(path) == 0);
+    win_time += 2100;
+    win_step(a);
+    CHECK(strstr(app.status, "deleted or moved") != NULL && app.doc.disk.gone);
+    CHECK(put_file(path, "made again\n", 11) == 0);
+    win_chord(a, 's', MOD_CTRL);
+    CHECK(dialog_is("File changed") && file_is(path, "made again\n", 11));
+    CHECK(win_button(a, 2, KUI_SOURCE_PERSON));
+    win_time += 2100;
+    win_step(a);
+    CHECK(dialog_is("File changed"));               /* the poll's question */
+    CHECK(win_button(a, 1, KUI_SOURCE_PERSON));     /* Keep mine */
+    CHECK(app.dialog.kind == DIALOG_NONE && !app.doc.disk.gone);
+    win_chord(a, 's', MOD_CTRL);                    /* decided: it saves */
+    CHECK(app.dialog.kind == DIALOG_NONE && file_is(path, "theirs again\n", 13));
+    struct kui_msg back = front;
+    back.value = 0;
+    CHECK(kui_app_deliver(a, &back));
+    notepad_scene_close(a);
+
+    /* The chooser's Open answer after typing while it was up: "Save
+     * changes?" first; Cancel keeps the text and lets the file go. */
+    CHECK(notepad_scene_open(&a, "saved\n", 6, NULL) == 0);
+    app.scene_chooser = true;
+    win_step(a);
+    win_chord(a, 'o', MOD_CTRL);                    /* nothing unsaved: asked at once */
+    CHECK(strncmp(app.scene_log, "choose open", 11) == 0);
+    win_type(a, "typed ");
+    static const char other[] = TEST_DIR "/other.txt";
+    CHECK(put_file(other, "other file\n", 11) == 0);
+    int h = file_open(other, FILE_READ);
+    CHECK(h >= 0);
+    struct kui_msg answer = { .size = sizeof answer, .msg = MSG_CHOOSER,
+                              .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_CHOSEN,
+                              .value = h, .last = app.scene_requests, .x = WM_CHOOSE_OPEN,
+                              .text = other, .text_len = sizeof other - 1 };
+    CHECK(kui_app_deliver(a, &answer));
+    win_step(a);
+    CHECK(dialog_is("Notepad") && app.dialog.person_only);
+    CHECK(doc_starts(&app.doc, "typed saved"));
+    CHECK(win_button(a, 2, KUI_SOURCE_PERSON));     /* Cancel */
+    CHECK(doc_starts(&app.doc, "typed saved") && app.dialog.kind == DIALOG_NONE);
+    CHECK(file_delete(other) == 0);                 /* let go: not held open */
+    /* Again, and Don't save: the chosen file opens. */
+    CHECK(put_file(other, "other file\n", 11) == 0);
+    win_chord(a, 'o', MOD_CTRL);                    /* unsaved now: asked first */
+    CHECK(dialog_is("Notepad") && win_button(a, 1, KUI_SOURCE_PERSON));
+    win_type(a, "more ");                           /* (the chooser is up) */
+    h = file_open(other, FILE_READ);
+    CHECK(h >= 0);
+    answer.value = h;
+    answer.last = app.scene_requests;
+    CHECK(kui_app_deliver(a, &answer));
+    win_step(a);
+    CHECK(dialog_is("Notepad"));                    /* typed after "Don't save" */
+    CHECK(win_button(a, 1, KUI_SOURCE_PERSON));     /* Don't save */
+    CHECK(doc_starts(&app.doc, "other file") && !doc_modified(&app.doc));
+    CHECK(file_delete(other) == 0);
+    notepad_scene_close(a);
+
+    /* Exit after "Save" through the chooser, with typing while the file
+     * is put in place: not quit - asked again about the newer text. */
+    CHECK(notepad_scene_open(&a, "draft\n", 6, NULL) == 0);
+    app.scene_chooser = true;
+    win_step(a);
+    win_type(a, "x");
+    win_chord(a, 'q', MOD_CTRL);
+    CHECK(dialog_is("Notepad") && win_button(a, 0, KUI_SOURCE_PERSON));    /* Save */
+    CHECK(strncmp(app.scene_log, "choose save", 11) == 0);
+    static const char target[] = TEST_DIR "/target.txt";
+    h = file_open(target, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    CHECK(h >= 0);
+    struct kui_msg chosen = { .size = sizeof chosen, .msg = MSG_CHOOSER,
+                              .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_CHOSEN,
+                              .value = h, .last = app.scene_requests, .x = WM_CHOOSE_SAVE,
+                              .text = target, .text_len = sizeof target - 1 };
+    CHECK(kui_app_deliver(a, &chosen));
+    CHECK(strcmp(app.scene_log, "save finish commit") == 0);
+    win_type(a, "y");                               /* while "Saving..." */
+    struct kui_msg done = { .size = sizeof done, .msg = MSG_CHOOSER,
+                            .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_SAVED, .value = 0,
+                            .last = app.scene_requests };
+    CHECK(kui_app_deliver(a, &done));
+    win_step(a);
+    CHECK(!kui_app_done(a, NULL) && dialog_is("Notepad") && doc_modified(&app.doc));
+    CHECK(win_button(a, 1, KUI_SOURCE_PERSON));     /* Don't save: now it quits */
+    CHECK(kui_app_done(a, NULL));
+    notepad_scene_close(a);
+    file_delete(target);
+
+    /* L5: the recovery file can't be written (its folder is a file):
+     * after three tries the status bar says so, until one succeeds. */
+    const char *saved_dir = recovery_dir;
+    static const char blocker[] = TEST_DIR "/not-a-folder";
+    CHECK(put_file(blocker, "x", 1) == 0);
+    recovery_dir = blocker;
+    CHECK(notepad_scene_open(&a, "text\n", 5, NULL) == 0);
+    notepad_scene_recovery_file(TEST_DIR "/not-a-folder/notepad-1-1.recovery");
+    win_step(a);
+    win_type(a, "unsaved ");
+    bool error = false;
+    for (int i = 0; i < 2; i++) {
+        win_time += 16000;
+        win_step(a);
+    }
+    CHECK(strstr(app_status_text(&error), "not kept for recovery") == NULL);
+    win_time += 16000;
+    win_step(a);
+    CHECK(strstr(app_status_text(&error), "not kept for recovery") != NULL && error);
+    CHECK(win_meaning_has(a, "not kept for recovery"));
+    /* the folder can be made now: the next write works, the line goes */
+    CHECK(file_delete(blocker) == 0);
+    recovery_dir = TEST_DIR "/recovery-l5";
+    notepad_scene_recovery_file(TEST_DIR "/recovery-l5/notepad-1-1.recovery");
+    win_time += 16000;
+    win_step(a);
+    win_step(a);
+    CHECK(strstr(app_status_text(&error), "not kept for recovery") == NULL);
+    CHECK(app.recovery_fails == 0);
+    notepad_scene_close(a);
+    recovery_delete(TEST_DIR "/recovery-l5/notepad-1-1.recovery");
+    dir_delete(TEST_DIR "/recovery-l5");
+    recovery_dir = saved_dir;
+    return true;
+}
+
 /*
  * The window with a 5 MB file: opening it (read, the line index, the
  * first frame through kui), the first key in its middle and the keys
@@ -2727,6 +3007,7 @@ int notepad_selftest(void)
         { "replace all speed",      test_replace_speed },
         { "recent file labels",     test_recent_label },
         { "the window",             test_window },
+        { "the window and the disk (audit 18)", test_window_disk },
         { "high contrast selection", test_contrast_selection },
         { "the window with 5 MB",   test_window_speed },
         { "golden pictures",        test_pictures },

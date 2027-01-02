@@ -1323,6 +1323,30 @@ session itself is sent with wm.h's `wm_media_set` / `wm_media_art` /
 **`kui_app_media_listener(app)`** reads it back (for tests). Additions
 only; `kui_version_minor()` is 14.
 
+1.15 (2 January 2027, audit 18 H1, ended from outside):
+**`kui_on_terminate(app, msg)`** (in setup, or later from update): when
+the program is asked to end from outside - the system shutting down or
+restarting, the person's End task in Task Manager; on Kovalen SIGTERM
+(docs/POWER.md) - update gets `msg` once, `what` KUI_WHAT_TERMINATE (36),
+source PROGRAM (no element and no agent can send it), on the UI thread
+in order with the rest. It is the app's moment to keep unsaved work where
+it is offered back (Notepad writes its recovery file, whole, there and
+then): no dialog it opens would be seen, and the shutdown kills a program
+still running about 5 s after it asked. When update returns, the app ends
+as a close that quits would: kui_run returns 0, or the code of a
+`kui_quit` update made. kui_run installs a SIGTERM handler for such an app
+that only notes the signal and writes a byte to the loop's wake pipe (a
+signal that interrupts the wait, or comes just before it, is seen at
+once); it puts the default back when it returns without one having come.
+A program that doesn't call it keeps its own SIGTERM handling (Music has
+its own handler). **`kui_app_on_terminate(app)`** reads it back, and
+**`kui_app_terminate(app)`** does what kui_run does on SIGTERM (for
+self-tests and other platforms). Tested on the host (kui_core_test.c,
+test_terminate) and on Kovalen (`kuitodo --terminate-test`, the KTEST
+the_toolkit_gives_an_app_ended_from_outside_its_last_message). The
+shutdown's own "X has unsaved changes" prompt stays the desktop's step
+(audit 15 r3 F2). Additions only; `kui_version_minor()` is 15.
+
 **The additions this asks for**, each a later step's, none needed for the
 freeze:
 

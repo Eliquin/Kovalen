@@ -772,6 +772,12 @@ void doc_replace_text(struct document *doc, struct text_buffer *text)
     doc->save_point = 0;
     doc->save_point_lost = false;
     doc->format_changed = false;
+    /* Audit 18 L7: what the old text's file said about itself is not the
+     * new text's. A loader sets these again from its own file. */
+    doc->read_only = false;
+    doc->binary = false;
+    doc->file_read_only = false;
+    doc->encode_bad = 0;
     doc->change_line = 0;
     doc->change_multiline = true;
     doc->generation++;

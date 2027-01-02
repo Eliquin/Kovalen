@@ -51,6 +51,8 @@
 
 struct app app;
 static bool quitting;                   /* Exit was chosen (not the desktop gone) */
+/* `notepad --selftest terminate DIR` (src/proc/notepad_test.c): its folder. */
+static char terminate_test_dir[FILE_PATH_MAX];
 
 /* What the open dialog is for (struct dialog's `purpose`). */
 enum purpose {
@@ -64,6 +66,8 @@ enum purpose {
     PURPOSE_SAVE_FAILED,    /* can't write there: Save as / Cancel            */
     PURPOSE_CHANGED,        /* changed on the disk: Reload / Keep mine        */
     PURPOSE_RECOVER,        /* unsaved text found: Restore / Discard / Later  */
+    PURPOSE_OVERWRITE,      /* Save, but another program changed the file:
+                               Replace / Reload / Cancel (audit 18 M1)        */
 };
 
 /*
@@ -74,6 +78,7 @@ enum purpose {
  */
 enum action {
     ACTION_NONE, ACTION_NEW, ACTION_OPEN, ACTION_OPEN_RECENT, ACTION_RELOAD, ACTION_EXIT,
+    ACTION_OPEN_CHOSEN,     /* the file the chooser handed over (chosen_handle) */
 };
 static enum action pending;
 /* ACTION_OPEN_RECENT: which file. */
@@ -104,6 +109,7 @@ static struct {
 } mouse;
 
 static uint64_t last_input_ms;      /* for the idle-time work                */
+static uint64_t next_disk_check;    /* when the file on the disk is looked at */
 static char title_shown[KUI_TITLE_MAX];
 
 #define DOUBLE_CLICK_MS   500
@@ -120,6 +126,10 @@ static char title_shown[KUI_TITLE_MAX];
  * this often. */
 #define RECOVERY_IDLE_MS  1500
 #define RECOVERY_EVERY_MS 15000
+/* Failed recovery writes in a row before the status bar says so (L5):
+ * one can be a passing thing (a busy disk), three at least 30 s apart
+ * are not. */
+#define RECOVERY_FAILS_SAY 3
 /* How often the file on the disk is checked for changes by others. */
 #define DISK_CHECK_MS     2000
 /* A field that appears with a dialog or the find bar is laid out a frame
@@ -273,6 +283,14 @@ const char *app_status_text(bool *error)
         *error = app.status_is_error;
         return app.status;
     }
+    if (doc_modified(doc) && app.recovery_problem[0] != '\0') {
+        /* L5: until a recovery write succeeds again */
+        static char line[sizeof app.status];
+        snprintf(line, sizeof line, "Modified - not kept for recovery: %s",
+                 app.recovery_problem);
+        *error = true;
+        return line;
+    }
     return doc->read_only ? "Read-only"
          : doc->file_read_only ? (doc_modified(doc) ? "Modified - the file is read-only"
                                                     : "The file is read-only")
@@ -334,6 +352,9 @@ static bool recovery_exists;            /* ours is on the disk              */
 static uint64_t recovery_generation;    /* the text it holds                */
 static uint64_t recovery_last_ms;       /* when the last one was started     */
 
+/* --selftest terminate: no recovery file but the one the end writes. */
+static bool recovery_paused;
+
 /* The text is saved or thrown away on purpose: no recovery needed. */
 static void recovery_forget(void)
 {
@@ -347,7 +368,7 @@ static void recovery_forget(void)
 /* Should a recovery file be written now? */
 static bool recovery_due(uint64_t now)
 {
-    if (recovery_file[0] == '\0')
+    if (recovery_file[0] == '\0' || recovery_paused)
         return false;                   /* (a scene keeps none) */
     if (!doc_modified(&app.doc) || app.doc.read_only || recovery_job.active)
         return false;
@@ -355,6 +376,25 @@ static bool recovery_due(uint64_t now)
         return false;
     return now >= last_input_ms + RECOVERY_IDLE_MS &&
            (recovery_last_ms == 0 || now >= recovery_last_ms + RECOVERY_EVERY_MS);
+}
+
+/* A recovery write ended (audit 18 L5): after RECOVERY_FAILS_SAY
+ * failures in a row the status bar says the text is not kept, and why,
+ * until one succeeds; the log has each failure. -EAGAIN (an edit
+ * cancelled it) is neither. */
+static void recovery_result(int err)
+{
+    if (err == -EAGAIN)
+        return;
+    if (err >= 0) {
+        app.recovery_fails = 0;
+        app.recovery_problem[0] = '\0';
+        return;
+    }
+    (void)program_log(LOG_PROBLEM, "notepad: the recovery file %s can't be written: %s",
+                      recovery_file, error_name(-err));
+    if (++app.recovery_fails >= RECOVERY_FAILS_SAY)
+        strlcpy(app.recovery_problem, np_error_text(err), sizeof app.recovery_problem);
 }
 
 static void recovery_tick(uint64_t now)
@@ -366,8 +406,11 @@ static void recovery_tick(uint64_t now)
     }
     if (recovery_due(now)) {
         recovery_last_ms = now;
-        if (recovery_job_start(&recovery_job, &app.doc, recovery_file) < 0)
-            return;                     /* no room for it: try again later */
+        int err = recovery_job_start(&recovery_job, &app.doc, recovery_file);
+        if (err < 0) {
+            recovery_result(err);       /* try again later */
+            return;
+        }
     }
     if (recovery_job.active) {
         int r = recovery_job_step(&recovery_job, &app.doc, RECOVERY_SLICE);
@@ -375,6 +418,8 @@ static void recovery_tick(uint64_t now)
             recovery_exists = true;
             recovery_generation = app.doc.generation;
         }
+        if (r != 0)
+            recovery_result(r == 1 ? 0 : r);
     }
 }
 /* ------------------------------------------------------------ the frame -- */
@@ -764,6 +809,7 @@ static int save_to(const char *path, char *detail, size_t size)
 
 static void perform(enum action action);
 static bool open_file(const char *path, char *detail, size_t size);
+static void open_chosen(int handle, const char *path);
 
 /*
  * THE SYSTEM FILE CHOOSER (TK5; kui_choose). Open and Save as ask the
@@ -782,6 +828,17 @@ static unsigned choose_mode;
 static int      saving_error;           /* writing the chosen file failed */
 static char     saving_path[FILE_PATH_MAX];
 static uint32_t saving_identity;        /* the document being saved     */
+/* The document when the chooser was asked (audit 18; Paint's M1 twin):
+ * the chooser is not modal, so the person may go on typing while it is
+ * up. An Open answer then must not replace text changed meanwhile
+ * unasked. */
+static uint32_t choose_identity;
+static uint64_t choose_generation;
+static bool     choose_modified;
+/* An Open answer waiting for "Save changes?" (ACTION_OPEN_CHOSEN): the
+ * file handed over, kept open until then; closed when nothing waits. */
+static int      chosen_handle = -1;
+static char     chosen_path[FILE_PATH_MAX];
 
 /* Where the chooser starts: current_folder() as an absolute path
  * without the '/' at its end, or "" (the chooser's first place). */
@@ -827,6 +884,9 @@ static bool ask_chooser(unsigned mode, const char *start, const char *name)
     }
     choose_request = (uint32_t)r;
     choose_mode = mode;
+    choose_identity = doc_identity;
+    choose_generation = app.doc.generation;
+    choose_modified = doc_modified(&app.doc);
     return true;
 }
 
@@ -873,6 +933,21 @@ static void save_failed(int err, const char *detail)
     notice(ICON_ERROR, "Save", detail);
 }
 
+/* Save, but another program changed the file since Notepad loaded or
+ * last saved it (audit 18 M1, M2, M3): the person decides - replace it
+ * with this text, take theirs (this text is lost), or neither. Only the
+ * person: an agent's answer is refused (purpose_person_only). What was
+ * pending (New, Open, Exit after "Save") waits for a replace. */
+static void ask_overwrite(void)
+{
+    char text[600];
+    snprintf(text, sizeof text, "%s was changed by another program after Notepad opened or "
+             "last saved it. Replace it with your text (theirs is lost), reload theirs (your "
+             "changes are lost), or cancel?", doc_name(&app.doc));
+    static const char *const buttons[] = { "Replace", "Reload", "Cancel" };
+    dialog_message(PURPOSE_OVERWRITE, ICON_WARNING, "File changed", text, buttons, 3, 2, 2);
+}
+
 /* Ctrl+S: save under the current name, or ask for one. True if saved. */
 static bool save_command(void)
 {
@@ -880,10 +955,20 @@ static bool save_command(void)
         open_save_as(NULL);
         return false;                       /* continues in the dialog */
     }
+    /* Whatever the poll saw or missed (the window inactive, a dialog
+     * open, a change in the last 2 s): is it still our version? */
+    if (doc_disk_check(&app.doc) == DISK_CHANGED) {
+        ask_overwrite();
+        return false;                       /* continues in the dialog */
+    }
     char detail[400];
     int err = save_to(app.doc.path, detail, sizeof detail);
     if (err == 0)
         return true;
+    if (err == -ESTALE) {
+        ask_overwrite();                    /* changed between the look and the save */
+        return false;
+    }
     save_failed(err, detail);
     return false;
 }
@@ -997,6 +1082,13 @@ static void perform(enum action action)
             notice(ICON_ERROR, "Reload", detail);
         else
             set_status("Reloaded from the disk.", false);
+        break;
+    }
+    case ACTION_OPEN_CHOSEN: {
+        int handle = chosen_handle;
+        chosen_handle = -1;
+        if (handle >= 0)
+            open_chosen(handle, chosen_path);   /* closes it */
         break;
     }
     case ACTION_EXIT:
@@ -1122,6 +1214,16 @@ static void recover(void)
         recovery_generation = app.doc.generation;
         recovery_delete(offered.file);
     }
+    /* M3: the file may have moved on since Notepad stopped. Save asks
+     * then (save_command), and the disk check offers Reload. */
+    if (doc_disk_check(&app.doc) == DISK_CHANGED) {
+        char text[sizeof app.status];
+        snprintf(text, sizeof text, "The unsaved text was restored. %s changed on the disk "
+                 "since: saving asks before it replaces it.", doc_name(&app.doc));
+        set_status(text, false);
+        next_disk_check = 0;            /* the question, at the next look */
+        return;
+    }
     set_status("The unsaved text was restored. Save it to keep it.", false);
 }
 /* ----------------------------------------------------- dialog answers -- */
@@ -1228,6 +1330,24 @@ static void dialog_answer(int button)
             doc_disk_refresh(&app.doc);     /* don't ask again for this change */
         }
         break;
+    case PURPOSE_OVERWRITE:
+        dialog_close();
+        if (button == 0) {
+            /* Replace: the file as it is now is the one to replace (the
+             * save still refuses one changed again meanwhile: asks again). */
+            doc_disk_refresh(&app.doc);
+            if (save_command()) {
+                enum action next = pending;
+                pending = ACTION_NONE;
+                perform(next);
+            }
+        } else if (button == 1) {
+            pending = ACTION_NONE;
+            perform(ACTION_RELOAD);
+        } else {
+            pending = ACTION_NONE;
+        }
+        break;
     case PURPOSE_RECOVER:
         dialog_close();
         if (button == 0) {
@@ -1245,8 +1365,6 @@ static void dialog_answer(int button)
 
 /* ----------------------------------------------------- the disk's file -- */
 
-static uint64_t next_disk_check;
-
 /* Has another program changed or deleted our file? */
 static void check_disk(void)
 {
@@ -1257,8 +1375,12 @@ static void check_disk(void)
         return;
     char text[400];
     if (change == DISK_GONE) {
-        /* Keep the text, and make sure closing asks to save it. */
-        app.doc.disk.known = false;
+        if (app.doc.disk.gone)
+            return;                         /* still gone: said already */
+        /* Keep the text, and make sure closing asks to save it. The path
+         * is still watched (audit 18 M2): a file that appears there again
+         * is another program's, and a question before Save replaces it. */
+        doc_disk_gone(&app.doc);
         app.doc.save_point_lost = true;
         snprintf(text, sizeof text, "%s was deleted or moved by another program. Save to "
                  "write it again.", doc_name(&app.doc));
@@ -2298,7 +2420,8 @@ static uint64_t next_timeout(uint64_t now)
         SOONER(last_input_ms + IDLE_MS);
     if (recovery_job.active)
         SOONER(now);
-    else if (recovery_file[0] != '\0' && doc_modified(&app.doc) && !app.doc.read_only &&
+    else if (recovery_file[0] != '\0' && !recovery_paused && doc_modified(&app.doc) &&
+             !app.doc.read_only &&
              !(recovery_exists && recovery_generation == app.doc.generation))
         SOONER(recovery_last_ms == 0 ? last_input_ms + RECOVERY_IDLE_MS
                : (last_input_ms + RECOVERY_IDLE_MS > recovery_last_ms + RECOVERY_EVERY_MS
@@ -2306,7 +2429,7 @@ static uint64_t next_timeout(uint64_t now)
                       : recovery_last_ms + RECOVERY_EVERY_MS));
     else if (!doc_modified(&app.doc) && recovery_exists)
         SOONER(now);
-    if (app.doc.disk.known && app.window_active)
+    if ((app.doc.disk.known || app.doc.disk.gone) && app.window_active)
         SOONER(next_disk_check);
 #undef SOONER
     return wait;
@@ -2341,7 +2464,8 @@ static void tick(uint64_t now)
     if (app.doc.widest_stale && now >= last_input_ms + IDLE_MS)
         doc_recount_widest_step(&app.doc, WIDEST_SLICE);    /* refresh() fixes the bar */
     recovery_tick(now);
-    if (app.doc.disk.known && app.window_active && now >= next_disk_check) {
+    if ((app.doc.disk.known || app.doc.disk.gone) && app.window_active &&
+        now >= next_disk_check) {
         next_disk_check = now + DISK_CHECK_MS;
         check_disk();
     }
@@ -2409,6 +2533,25 @@ static void apply_focus(void)
 
 /* ------------------------------------------- the chooser's answers -- */
 
+/* Load the file the chooser handed over for Open (`handle`, closed here). */
+static void open_chosen(int handle, const char *path)
+{
+    char detail[400];
+    int tab = (int)app.doc.tab_width;
+    int err = doc_load_handle(&app.doc, handle, path, detail, sizeof detail);
+    handle_close(handle);
+    if (err < 0) {
+        notice(ICON_ERROR, "Open", detail);
+        return;
+    }
+    recovery_forget();
+    doc_set_tab_width(&app.doc, (size_t)tab);
+    reset_view();
+    remember_file(app.doc.path);
+    if (detail[0] != '\0')
+        notice(app.doc.read_only ? ICON_WARNING : ICON_INFO, "Open", detail);
+}
+
 /* The chooser answered (ask_chooser): KUI_WHAT_CHOSEN. */
 static void chosen(const struct kui_msg *m)
 {
@@ -2443,19 +2586,21 @@ static void chosen(const struct kui_msg *m)
     char detail[400];
     if (choose_mode == WM_CHOOSE_OPEN) {
         choose_request = 0;
-        int tab = (int)app.doc.tab_width;
-        int err = doc_load_handle(&app.doc, handle, path, detail, sizeof detail);
-        handle_close(handle);
-        if (err < 0) {
-            notice(ICON_ERROR, what, detail);
+        /* Typed into (or replaced) while the chooser was up: the person
+         * is asked about those changes first (audit 18; the question
+         * asked before the chooser was about what was there then). */
+        bool changed_since = choose_identity != doc_identity ||
+                             choose_generation != app.doc.generation ||
+                             (!choose_modified && doc_modified(&app.doc));
+        if (doc_modified(&app.doc) && changed_since) {
+            if (chosen_handle >= 0)
+                handle_close(chosen_handle);
+            chosen_handle = handle;
+            strlcpy(chosen_path, path, sizeof chosen_path);
+            request(ACTION_OPEN_CHOSEN);
             return;
         }
-        recovery_forget();
-        doc_set_tab_width(&app.doc, (size_t)tab);
-        reset_view();
-        remember_file(app.doc.path);
-        if (detail[0] != '\0')
-            notice(app.doc.read_only ? ICON_WARNING : ICON_INFO, what, detail);
+        open_chosen(handle, path);
         return;
     }
     /* Save: the whole text into the file we were given, closed (it can't
@@ -2531,7 +2676,13 @@ static void saved(const struct kui_msg *m)
     view_damage_all(&app.view);
     enum action next = pending;
     pending = ACTION_NONE;
-    perform(next);
+    /* Typed while the chooser's file was put in place: what was saved is
+     * not all of it, so New, Open or Exit asks again (audit 18; Paint's
+     * M1 twin) instead of dropping the newer text. */
+    if (next != ACTION_NONE && doc_modified(&app.doc))
+        request(next);
+    else
+        perform(next);
 }
 
 /* ------------------------------------------------------ the messages -- */
@@ -2611,6 +2762,9 @@ static void on_find_field(const struct kui_msg *m, bool with)
     else
         find_typed(m);
 }
+
+static void ended_from_outside(void);
+static void terminate_test_ready(void);
 
 void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user)
 {
@@ -2755,8 +2909,22 @@ void notepad_update(kui_app *a, void *state, const struct kui_msg *m, void *user
         break;
     case MSG_FOCUS:
         break;                              /* apply_focus, below */
+    case MSG_TERMINATE:
+        if (m->what == KUI_WHAT_TERMINATE && m->source == KUI_SOURCE_PROGRAM)
+            ended_from_outside();           /* kui ends the app after this */
+        break;
+    case MSG_TEST_READY:
+        if (m->source == KUI_SOURCE_PROGRAM)
+            terminate_test_ready();
+        break;
     default:
         break;
+    }
+    /* An Open answer kept for "Save changes?" that nothing waits for any
+     * more (Cancel, another action): its file is let go. */
+    if (chosen_handle >= 0 && pending != ACTION_OPEN_CHOSEN) {
+        handle_close(chosen_handle);
+        chosen_handle = -1;
     }
     refresh();
     apply_focus();
@@ -2772,7 +2940,12 @@ static int setup(kui_app *a, void *user)
     kui_ui *ui = kui_app_ui(a);
     app.scale = kui_scale(ui);
     apply_font();
-    return 0;
+    /* --selftest terminate: the kernel test may send SIGTERM once the
+     * loop runs - which a timer's message proves */
+    if (terminate_test_dir[0] != '\0' && kui_timer_start(a, MSG_TEST_READY, 100, false) <= 0)
+        return -EIO;
+    /* kui 1.15: ended from outside, the text is kept (audit 18 H1) */
+    return kui_on_terminate(a, MSG_TERMINATE);
 }
 
 struct kui_app_def notepad_app_def(int32_t width, int32_t height)
@@ -2789,34 +2962,67 @@ struct kui_app_def notepad_app_def(int32_t width, int32_t height)
 /* --------------------------------------------------- the desktop gone -- */
 
 /*
- * The desktop (or the screen) went away and nothing can be asked any
- * more. Unsaved text is not thrown away: it goes into the recovery file
- * - the next Notepad offers it back - and the console, which is what
- * the person sees now, says so.
+ * The desktop (or the screen) went away, or the program is asked to end
+ * (the shutdown, Task Manager's End: SIGTERM), and nothing can be asked
+ * any more. Unsaved text is not thrown away: it goes into the recovery
+ * file - the next Notepad offers it back - at once and whole (the
+ * shutdown kills a program still running about 5 s after asking), and
+ * the console and the log say so. `why` starts the sentence.
  */
-static void rescue_unsaved(void)
+static bool rescued;                    /* done: main doesn't do it again */
+
+static void rescue_unsaved(const char *why)
 {
-    if (!doc_modified(&app.doc) || app.doc.read_only)
-        return;
-    if (recovery_job.active)
-        recovery_job_cancel(&recovery_job);
-    int err = recovery_write(&app.doc, recovery_file);
-    if (err == 0) {
-        printf("notepad: the window was closed from outside; your unsaved text was kept in "
-               "%s and will be offered back the next time Notepad starts\n", recovery_file);
+    rescued = true;
+    if (!doc_modified(&app.doc) || app.doc.read_only) {
+        recovery_forget();              /* nothing unsaved: none left behind */
         return;
     }
+    if (recovery_job.active)
+        recovery_job_cancel(&recovery_job);
+    int err = recovery_file[0] != '\0' ? recovery_write(&app.doc, recovery_file) : -ENOENT;
+    if (err == 0) {
+        recovery_exists = true;
+        recovery_generation = app.doc.generation;
+        printf("notepad: %s; your unsaved text was kept in %s and will be offered back the "
+               "next time Notepad starts\n", why, recovery_file);
+        (void)program_log(LOG_INFO, "notepad: %s; the unsaved text was kept in %s", why,
+                          recovery_file);
+        return;
+    }
+    (void)program_log(LOG_PROBLEM, "notepad: %s; the recovery file %s can't be written (%s)",
+                      why, recovery_file, error_name(-err));
     /* No room there: /tmp, as a plain file. */
     char path[FILE_PATH_MAX], detail[400];
     snprintf(path, sizeof path, "/tmp/notepad-recovered-%ld.txt", (long)getpid());
-    if (doc_save(&app.doc, path, detail, sizeof detail) == 0)
-        printf("notepad: the window was closed from outside; your unsaved text was saved "
-               "to %s\n", path);
-    else
-        printf("notepad: the window was closed from outside and the unsaved text could not "
-               "be saved: %s\n", detail);
+    if (doc_save(&app.doc, path, detail, sizeof detail) == 0) {
+        printf("notepad: %s; your unsaved text was saved to %s\n", why, path);
+        (void)program_log(LOG_PROBLEM, "notepad: the unsaved text was saved to %s", path);
+    } else {
+        printf("notepad: %s and the unsaved text could not be saved: %s\n", why, detail);
+        (void)program_log(LOG_PROBLEM, "notepad: the unsaved text could not be saved: %s",
+                          detail);
+    }
 }
 
+/* kui 1.15 (audit 18 H1): the program is asked to end - the system shuts
+ * down or restarts, or the person chose End in Task Manager. No question
+ * can be answered now: the text is kept for recovery, then kui ends the
+ * app. (The shutdown's "X has unsaved changes" prompt is the desktop's
+ * own step: audit 15 r3 F2.) */
+static void ended_from_outside(void)
+{
+    dialog_close();
+    rescue_unsaved("Notepad was ended from outside (shut down, restart or End task)");
+    if (terminate_test_dir[0] != '\0') {
+        /* --selftest terminate: say what was done, for the kernel test */
+        char done[FILE_PATH_MAX + 16];
+        snprintf(done, sizeof done, "%s/terminated", terminate_test_dir);
+        int h = file_open(done, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        if (h >= 0)
+            handle_close(h);
+    }
+}
 
 /* ------------------------------------------------------------ the state -- */
 
@@ -2905,6 +3111,14 @@ static void scene_reset(void)
     recovery_exists = false;
     recovery_last_ms = 0;
     recovery_file[0] = '\0';
+    recovery_paused = false;
+    rescued = false;
+    if (chosen_handle >= 0)
+        handle_close(chosen_handle);
+    chosen_handle = -1;
+    choose_identity = 0;
+    choose_generation = 0;
+    choose_modified = false;
 }
 
 void notepad_scene_step(kui_app *a, uint64_t now)
@@ -2959,6 +3173,11 @@ int notepad_scene_open(kui_app **out, const char *text, size_t length, const cha
     }
     notepad_scene_step(*out, app.scene_now);
     return 0;
+}
+
+void notepad_scene_recovery_file(const char *file)
+{
+    strlcpy(recovery_file, file, sizeof recovery_file);
 }
 
 void notepad_scene_close(kui_app *a)
@@ -3217,10 +3436,56 @@ static void open_argument(const char *argument, char *message, size_t size,
 }
 
 
+/*
+ * `notepad --selftest terminate DIR` (src/proc/notepad_test.c; audit 18
+ * H1): the real window with typed, unsaved text, its recovery files in
+ * DIR and none written on the way (recovery_paused). Once kui_run's loop
+ * runs it writes DIR/ready; the kernel test sends SIGTERM. The text must
+ * then be in a recovery file in DIR, written as the program ended
+ * (ended_from_outside also writes DIR/terminated), and the exit code 0 -
+ * before kui 1.15 SIGTERM ended Notepad at once, the text lost.
+ */
+#define TERMINATE_TEST_TEXT "Typed just before the shutdown, never saved.\n"
+
+static void terminate_test_ready(void)
+{
+    if (terminate_test_dir[0] == '\0')
+        return;
+    char ready[FILE_PATH_MAX + 16];
+    snprintf(ready, sizeof ready, "%s/ready", terminate_test_dir);
+    int h = file_open(ready, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    if (h >= 0)
+        handle_close(h);
+}
+
+static int terminate_test(const char *dir)
+{
+    if (strlen(dir) + 16 >= sizeof terminate_test_dir)
+        return 2;
+    strlcpy(terminate_test_dir, dir, sizeof terminate_test_dir);
+    recovery_dir = terminate_test_dir;
+    recovery_paused = true;
+    init_state();                       /* the defaults: prefs stays NULL */
+    recovery_own_path(recovery_file, sizeof recovery_file);
+    if (doc_type(&app.doc, TERMINATE_TEST_TEXT, sizeof TERMINATE_TEST_TEXT - 1) != 0)
+        return 1;
+    last_input_ms = uptime_ms();
+    struct kui_app_def def = notepad_app_def(WINDOW_W_DEFAULT, WINDOW_H_DEFAULT);
+    int r = kui_run_app(&def);
+    app.kui = NULL;
+    bool ok = r == 0 && rescued && recovery_exists;
+    printf("notepad: terminate test %s (kui_run %d, kept %d)\n", ok ? "passed" : "failed",
+           r, recovery_exists);
+    doc_free(&app.doc);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 5 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "save") == 0)
         return notepad_save_only(argv[3], argv[4]);
+    if (argc == 4 && strcmp(argv[1], "--selftest") == 0 && strcmp(argv[2], "terminate") == 0)
+        return terminate_test(argv[3]);
     if (argc >= 2 && strcmp(argv[1], "--selftest") == 0) {
         /* --selftest [--golden-out DIR] */
         int i = 2;
@@ -3276,9 +3541,12 @@ int main(int argc, char **argv)
     app.kui = NULL;
     if (r < 0) {
         printf("notepad: can't open the window: %s\n", error_name(-r));
-        rescue_unsaved();
+        rescue_unsaved("Notepad's window could not be opened");
+    } else if (rescued) {
+        /* ended from outside: kept already (ended_from_outside) */
     } else if (!quitting) {
-        rescue_unsaved();               /* the desktop went: nothing could be asked */
+        /* the desktop went: nothing could be asked */
+        rescue_unsaved("the window was closed from outside");
     } else {
         recovery_forget();              /* closed on purpose */
         remember_window(app.window_w, app.window_h);

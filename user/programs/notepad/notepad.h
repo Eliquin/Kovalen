@@ -287,11 +287,19 @@ struct undo_record {
 };
 
 /* What Notepad knows about the file on the disk, to notice when another
- * program changed or deleted it. */
+ * program changed or deleted it (audit 18 M1-M3). The size and the
+ * modified time to the nanosecond, taken together (FILE_TIMES_STAT): a
+ * rewrite within the same second is seen too, and a save replaces the
+ * file only while it still is this version (FILE_REPLACE_EXPECT). */
 struct disk_state {
     bool     known;                 /* the fields below are valid           */
+    bool     gone;                  /* no version at `path` is ours: it was
+                                       deleted or moved, or restored text
+                                       had none - one that appears there is
+                                       another program's (DISK_CHANGED)   */
     uint64_t size;
     int64_t  modified;              /* seconds since 1970                   */
+    uint32_t modified_ns;           /* ... and the nanoseconds              */
 };
 
 struct document {
@@ -353,7 +361,9 @@ struct document {
 
 void   doc_init(struct document *doc);
 void   doc_free(struct document *doc);
-/* Swap in a new text (from fileio.c), forgetting undo; the old one freed. */
+/* Swap in a new text (from fileio.c), forgetting undo; the old one freed.
+ * What the old file said about itself (read-only, binary, the last
+ * encoding refusal) goes with it: the loader sets its own (audit 18 L7). */
 void   doc_replace_text(struct document *doc, struct text_buffer *text);
 
 static inline size_t doc_length(const struct document *doc) { return tb_length(&doc->text); }
@@ -539,16 +549,20 @@ int  doc_load_handle(struct document *doc, int handle, const char *path, char *d
                      size_t detail_size);
 
 /*
- * Save the document to `path` SAFELY:
- *   1. write everything to a new temporary file next to it, and make sure
- *      it reached the disk (sync),
- *   2. move the old file (if any) aside to a backup name,
- *   3. move the temporary file to `path` (with the old file's permissions),
- *   4. delete the backup.
- * If anything fails, what was done is undone: the old file is never
- * lost or half-written. 0 or a negative error, with `detail` saying
- * what went wrong in words. On success the document remembers `path`
- * and is no longer modified.
+ * Save the document to `path` SAFELY (docs/SAFE_SAVING.md, through
+ * user/lib/safesave.c):
+ *   1. write everything to a new private file next to it (made with
+ *      FILE_EXCLUSIVE | FILE_NOFOLLOW) and make sure it reached the disk
+ *      (sync), with the old file's permissions;
+ *   2. put it in the old file's place in one step (file_replace): a power
+ *      cut leaves the whole old file or the whole new one. Saving the
+ *      document's own file, the step happens only while that file is
+ *      still the version Notepad knows (FILE_REPLACE_EXPECT, audit 18
+ *      M1): if another program changed it meanwhile, nothing is replaced
+ *      and the error is -ESTALE, for the person to decide.
+ * If anything fails the old file is untouched and the new one gone. 0 or
+ * a negative error, with `detail` saying what went wrong in words. On
+ * success the document remembers `path` and is no longer modified.
  */
 int  doc_save(struct document *doc, const char *path, char *detail, size_t detail_size);
 
@@ -558,12 +572,17 @@ int  doc_save(struct document *doc, const char *path, char *detail, size_t detai
  * text; doc_encode_problem says it in words). */
 int  doc_write_contents(struct document *doc, int handle);
 
-/* Has the file changed on the disk since it was loaded or saved? */
+/* Has the file changed on the disk since it was loaded or saved? While
+ * disk.gone, DISK_GONE as long as nothing is there, DISK_CHANGED once a
+ * file (another program's) is. */
 enum disk_change { DISK_SAME, DISK_CHANGED, DISK_GONE };
 enum disk_change doc_disk_check(const struct document *doc);
 /* Remember the file's current state as "ours" (after the user chose to
  * keep their version of a changed file). */
 void doc_disk_refresh(struct document *doc);
+/* No version at the path is ours any more (it was deleted or moved):
+ * keep watching it, and take whatever appears there as a change. */
+void doc_disk_gone(struct document *doc);
 
 /* For the self-test: make save step N fail (0 = none). 1 = writing the
  * new file (the disk is full), 2 = its sync, 3 = the replace. */
@@ -592,6 +611,13 @@ struct recovery_info {
     char     path[FILE_PATH_MAX];       /* the document's file ("" Untitled) */
     int64_t  saved;                     /* when it was written (Unix time)  */
     uint64_t length;                    /* bytes of text                    */
+    /* The document's file as Notepad knew it when the text was kept
+     * (version 2 files; audit 18 M3). */
+    bool     disk_line;                 /* the file said (version 2)        */
+    bool     disk_known;                /* ... and there was a known version */
+    uint64_t disk_size;
+    int64_t  disk_modified;
+    uint32_t disk_modified_ns;
 };
 
 /* This Notepad's recovery file name (by its pid). */
@@ -650,6 +676,9 @@ void notepad_scene_step(kui_app *a, uint64_t now);
 void notepad_scene_poke(kui_app *a);
 void notepad_scene_close(kui_app *a);
 const char *notepad_scene_text(size_t *length);
+/* A scene keeps no recovery file; a test that checks the recovery job's
+ * health (audit 18 L5) gives it one. */
+void notepad_scene_recovery_file(const char *file);
 /* `notepad --json` into out (size bytes): its length, or -E2BIG (nothing:
  * refused whole) or -EINVAL. Reads the settings, the recent files and
  * the recovery folder; changes nothing. */
@@ -860,6 +889,8 @@ enum message {
     MSG_FIND_PREVIOUS, MSG_FIND_NEXT, MSG_FIND_CLOSE, MSG_REPLACE_ONE, MSG_REPLACE_ALL,
     MSG_DIALOG, MSG_DIALOG_BUTTON, MSG_DIALOG_FIELD, MSG_CHOOSER, MSG_TICK, MSG_FOCUS, MSG_SHOWN,
     MSG_FONT, MSG_FONT_SIZE, MSG_FONT_WRAP, MSG_FONT_OK, MSG_FONT_CANCEL,
+    MSG_TERMINATE,          /* kui 1.15: ended from outside (SIGTERM; audit 18 H1) */
+    MSG_TEST_READY,         /* --selftest terminate: the loop runs (a timer) */
 };
 
 /* Format > Font: the choice being made (applied on OK). The font pack
@@ -891,6 +922,11 @@ struct app {
                                            zoom (text_size) is on top      */
     char            status[200];        /* a passing message in the status bar */
     bool            status_is_error;
+    /* Audit 18 L5: the recovery file couldn't be written RECOVERY_FAILS_SAY
+     * times in a row (why, in words): the status bar says so until a
+     * write succeeds, so nobody believes their text is kept when it isn't. */
+    int             recovery_fails;
+    char            recovery_problem[120];
     bool            status_bar;         /* shown (View > Status bar)        */
     int32_t         text_size;          /* the size shown: font_size zoomed */
     bool            auto_indent;        /* Enter keeps the indentation      */

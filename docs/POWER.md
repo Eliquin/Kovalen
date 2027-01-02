@@ -353,6 +353,15 @@ who asked, and waits for it.
 | hold | "Shutting down..." stays up 2 s from the start of the save (the owner's choice) | 0 |
 | off | power off or reset; without ACPI power-off every CPU halts | 10 s, then "It is now safe to turn off the computer" |
 
+SIGTERM in the programs phase is the moment a program keeps its unsaved
+work. A kui app that asks for it (kui 1.15, `kui_on_terminate`;
+docs/TOOLKIT.md) gets the signal as one last message on its own thread
+and then ends as if closed: Notepad writes its recovery file there, whole,
+and the next Notepad offers the text back (audit 18 H1). The budget is
+short (1 s when urgent), so what is written then must be quick. The
+prompt "X has unsaved changes" before the shutdown goes ahead is the
+desktop's own step (audit 15 r3 F2).
+
 The whole save has a deadline: 120 s, or 30 s when urgent. A phase that
 hangs (a dead USB bridge) is then named in the log, the screen speaks
 again, and the machine switches off or restarts without it - the person

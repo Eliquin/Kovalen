@@ -146,6 +146,7 @@ struct kui_app {
     uint32_t mag_zoom, mag_serial;
     uint32_t snip_msg;
     uint32_t media_msg;                 /* 1.14: kui_media_listener */
+    uint32_t terminate_msg;             /* 1.15: kui_on_terminate */
     uint32_t snip_mode, snip_delay, snip_serial;
     struct { int handle; uint32_t msg; } watches[KUI_WATCH_MAX];
     uint32_t watch_count;
@@ -1237,6 +1238,37 @@ int kui_media_listener(kui_app *app, uint32_t msg)
 uint32_t kui_app_media_listener(const kui_app *app)
 {
     return app != NULL ? app->media_msg : 0;
+}
+
+/* ------------------------------------ 1.15: ended from outside ------- */
+
+int kui_on_terminate(kui_app *app, uint32_t msg)
+{
+    if (app == NULL || msg == 0)
+        return -EINVAL;
+    app->terminate_msg = msg;
+    return 0;
+}
+
+uint32_t kui_app_on_terminate(const kui_app *app)
+{
+    return app != NULL ? app->terminate_msg : 0;
+}
+
+/* The program is asked to end (audit 18 H1): the app's last update, then
+ * done. Nothing can be asked of the person any more, so it is not the
+ * close question (close_msg): the app keeps what it must and ends. */
+bool kui_app_terminate(kui_app *app)
+{
+    if (app == NULL || app->done || app->in_update)
+        return false;
+    if (app->terminate_msg != 0) {
+        struct kui_msg m = { .size = sizeof m, .msg = app->terminate_msg,
+                             .source = KUI_SOURCE_PROGRAM, .what = KUI_WHAT_TERMINATE };
+        run_update(app, &m);
+    }
+    kui_quit(app, 0);                   /* (a code update gave stays) */
+    return true;
 }
 
 int kui_snip(kui_app *app, uint32_t mode, uint32_t delay_s)

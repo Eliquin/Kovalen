@@ -40,6 +40,9 @@
 #include "clipboard.h"
 #include "system_prefs.h"
 #include "gfx/system.h"
+#ifdef KOVALEN_MUSL
+#include <signal.h>                     /* 1.15: sigaction (musl's signals) */
+#endif
 
 #define STANDALONE_NAP_MS 50
 #define LIGHT_THEME_PATH  "/res/themes/light.theme"
@@ -123,6 +126,72 @@ static void wake(void *user)
     char byte = 1;
     (void)file_write(r->wake_pipe[1], &byte, 1);
 }
+
+/*
+ * 1.15: ENDED FROM OUTSIDE (kui_on_terminate; audit 18 H1). The shutdown
+ * (docs/POWER.md) and Task Manager's End send SIGTERM, whose default ends
+ * the program at once - unsaved work lost. For an app that asked, the
+ * handler only notes it and writes a byte to the posts' pipe (a raw
+ * system call: safe in a handler, on whichever thread it runs; the pipe
+ * never blocks, and a full one already wakes the loop). The byte closes
+ * the gap where the signal comes after the loop looked at the flag and
+ * before it sleeps; a wait the signal interrupts (-EINTR) goes round too.
+ * The loop then hands the app its message, on its own thread, and ends it
+ * (kui_app_terminate).
+ */
+static volatile int terminate_signalled;        /* set by the handler only */
+static volatile int terminate_wake = -1;        /* the posts' pipe, write end */
+
+static void terminate_noted(void)
+{
+    terminate_signalled = 1;
+    int fd = terminate_wake;
+    if (fd >= 0) {
+        char byte = 1;
+        (void)file_write(fd, &byte, 1);
+    }
+}
+
+#ifdef KOVALEN_MUSL
+/* The musl bridge (C#, Rust, Lua programs): musl owns the signals. */
+static void on_terminate(int sig)
+{
+    (void)sig;
+    terminate_noted();
+}
+
+static int terminate_install(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_terminate;       /* no SA_RESTART: the wait ends */
+    sigemptyset(&sa.sa_mask);
+    return sigaction(SIGTERM, &sa, NULL) == 0 ? 0 : -EINVAL;
+}
+
+static void terminate_uninstall(void)
+{
+    (void)signal(SIGTERM, SIG_DFL);
+}
+#else
+static void on_terminate(int sig, struct signal_info *info, struct signal_context *context)
+{
+    (void)sig;
+    (void)info;
+    (void)context;
+    terminate_noted();
+}
+
+static int terminate_install(void)
+{
+    return signal_handle(SIGTERM, on_terminate, 0);    /* no SIGNAL_RESTART */
+}
+
+static void terminate_uninstall(void)
+{
+    (void)signal_default(SIGTERM);
+}
+#endif
 
 static void drain_wakes(struct runner *r)
 {
@@ -1160,7 +1229,17 @@ int kui_run_app(const struct kui_app_def *def)
     running = &r;
     kui_set_clipboard(kui_app_ui(r.app), &clipboard);
     int code = 0;
+    bool terminate_handled = false;     /* 1.15: our SIGTERM handler is in */
     for (;;) {
+        /* 1.15: the app asked to hear SIGTERM (in setup or since): from
+         * now on it does. One that came: the app's last update, then done. */
+        if (!terminate_handled && kui_app_on_terminate(r.app) != 0) {
+            terminate_wake = r.wake_pipe[1];
+            if (terminate_install() == 0)
+                terminate_handled = true;
+        }
+        if (terminate_handled && terminate_signalled)
+            (void)kui_app_terminate(r.app);
         /* Each round, before the app's messages are handled: a change the
          * last event made (or a post the full queue refused) goes now. */
         in_front_changed(&r);
@@ -1176,6 +1255,8 @@ int kui_run_app(const struct kui_app_def *def)
             timeout = STANDALONE_NAP_MS;    /* posts can't wake it: look often */
         struct wm_event ev;
         int got = wait_for(&r, &ev, timeout);
+        if (got == -EINTR && terminate_handled && terminate_signalled)
+            continue;                   /* 1.15: SIGTERM woke it: see above */
         if (got < 0)
             break;
         if (wm_standalone())
@@ -1290,6 +1371,15 @@ int kui_run_app(const struct kui_app_def *def)
     }
     kui__app_end_tasks(r.app);          /* no worker wakes a closed pipe */
     kui_app_set_wake(r.app, NULL, NULL);
+    if (terminate_handled) {
+        /* 1.15: the pipe closes now; a SIGTERM that came stays noted (the
+         * program is ending as asked: a second one must not cut its last
+         * steps short, the shutdown's kill is the backstop); else the
+         * default is back for the rest of the program. */
+        terminate_wake = -1;
+        if (!terminate_signalled)
+            terminate_uninstall();
+    }
     running = NULL;
     handle_close(r.wake_pipe[0]);
     handle_close(r.wake_pipe[1]);

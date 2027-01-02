@@ -25,6 +25,8 @@
 #include "sched/thread.h"
 #include "abi/program.h"
 #include "proc/port.h"
+#include "proc/signal.h"
+#include "abi/signal.h"
 #include "mm/kheap.h"
 #include "lib/kprintf.h"
 #include "lib/string.h"
@@ -287,4 +289,64 @@ KTEST(the_toolkit_ends_a_program_whose_task_never_stops)
                 (unsigned long long)took);
     KCHECK_EQ(code, 7);
     KCHECK(took >= 5000);               /* the task had its time */
+}
+
+/* kui 1.15 (audit 18 H1): a kui app ended from outside - the shutdown or
+ * Task Manager's End send SIGTERM - gets its last message and ends as if
+ * closed, instead of dying at once with its unsaved work. `kuitodo
+ * --terminate-test` asks for kui_on_terminate and sleeps in kui_run with
+ * nothing due; SIGTERM must wake it, its update must see the message once
+ * and kui_run must return: exit 0. Before 1.15: EXIT_KILLED. */
+static bool terminate_ready(void)
+{
+    struct file_info info;
+    return vfs_stat("/tmp/kuitodo.terminate-ready", &info) == 0;
+}
+
+KTEST(the_toolkit_gives_an_app_ended_from_outside_its_last_message)
+{
+    if (screen_width() == 0)
+        return;                         /* no screen on this machine */
+    vfs_unlink("/tmp/kuitodo.terminate-ready");
+    static const char *const desktop_argv[] = { "desktop" };
+    struct process *desktop;
+    KCHECK_EQ(process_spawn_flags("desktop", desktop_argv, 1, NULL, "/", SPAWN_FOREGROUND,
+                                  &desktop), 0);
+    if (desktop == NULL)
+        return;
+    for (int i = 0; i < 200; i++) {     /* until it publishes its port */
+        struct port *port = port_lookup("desktop");
+        if (port != NULL) {
+            kobject_put(&port->object);
+            break;
+        }
+        thread_sleep_ms(50);
+    }
+    static const char *const argv[] = { "kuitodo", "--terminate-test" };
+    struct process *app = NULL;
+    KCHECK_EQ(process_spawn("kuitodo", argv, 2, NULL, &app), 0);
+    int code = -1;
+    if (app != NULL) {
+        for (int i = 0; i < 400 && !terminate_ready(); i++)
+            thread_sleep_ms(50);
+        KCHECK(terminate_ready());
+        thread_sleep_ms(300);           /* asleep in kui_run, nothing due */
+        KCHECK_EQ(signal_send_kernel(app, SIGTERM, 0), 0);
+        if (process_wait(app, &code, false, timer_deadline_ms(15000)) != 0) {
+            process_kill(app);
+            process_wait(app, &code, false, WAIT_FOREVER);
+            code = -1;
+        }
+        process_release(app);
+    }
+    if (code != 0)
+        kprintf("kuitodo --terminate-test: exit code %d (EXIT_KILLED is %d)\n", code,
+                EXIT_KILLED);
+    KCHECK_EQ(code, 0);
+    process_kill(desktop);
+    int desktop_code;
+    process_wait(desktop, &desktop_code, false, timer_deadline_ms(5000));
+    process_set_foreground(0);
+    process_release(desktop);
+    vfs_unlink("/tmp/kuitodo.terminate-ready");
 }

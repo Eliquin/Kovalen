@@ -4,7 +4,7 @@
 // headers (`make kui-cs-binding`); never edited by hand. The host check
 // (`make kui-cs-binding-test`) fails when this file differs from what the
 // generator writes, so the binding always matches the catalogue.
-// kui 1.14: 62 elements (56 offered to a binding), 66 properties.
+// kui 1.15: 62 elements (56 offered to a binding), 66 properties.
 // </auto-generated>
 #nullable enable
 using System.Runtime.InteropServices;
@@ -91,7 +91,7 @@ namespace Kovalen.Kui
     internal static class K
     {
         public const int KUI_VERSION = 1;
-        public const int KUI_VERSION_MINOR = 14;
+        public const int KUI_VERSION_MINOR = 15;
         public const int KUI_ELEMENT_LEAF = 0;
         public const int KUI_ELEMENT_OPEN = 1;
         public const int KUI_ELEMENT_SHUT = 2;
@@ -655,7 +655,7 @@ namespace Kovalen.Kui
     public static class KuiCatalog
     {
         public const int Version = 1;
-        public const int VersionMinor = 14;
+        public const int VersionMinor = 15;
         /// <summary>The elements this binding describes, by their catalogue names.</summary>
         public static readonly string[] Offered =
         {

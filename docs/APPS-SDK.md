@@ -386,6 +386,13 @@ Additions keep version 1 (old apps never send or expect them):
   what a program plays is shown on the media island and the person's
   presses there and their media keys come back (docs/NOTIFICATIONS.md
   section 10). Lua and C# have no binding yet (K1373). Not in a lock yet.
+* **Ended from outside (kui 1.15, audit 18 H1, 2 January 2027)**:
+  `kui_on_terminate(app, msg)`, `kui_app_on_terminate(app)`,
+  `kui_app_terminate(app)` and `KUI_WHAT_TERMINATE` (36): the shutdown or
+  Task Manager's End (SIGTERM) reaches a kui app as one last message, on
+  its own thread, and the app then ends as a close would - the moment to
+  keep unsaved work for recovery (docs/TOOLKIT.md, 1.15). kui installs the
+  SIGTERM handler only for an app that asks. Not in a lock yet.
 
 ## 2. The SDK: `make app-sdk`
 

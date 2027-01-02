@@ -6,6 +6,7 @@
  *   kuitodo --window-test  in a window, driven by the kernel test's keys
  *   kuitodo --exit-test    in a window, quits with a task still working
  *   kuitodo --stuck-test   in a window, quits with a task that never returns
+ *   kuitodo --terminate-test  in a window, ended from outside (SIGTERM): kui 1.15
  */
 #include "kovalen.h"
 #include "kui_examples.h"
@@ -181,6 +182,48 @@ static void st_update(kui_app *app, void *state, const struct kui_msg *m, void *
         todo_update(app, state, m, user);
 }
 
+/* --terminate-test (src/proc/kuitest_test.c; kui 1.15, audit 18 H1): the
+ * app asks for kui_on_terminate in setup, writes TT_READY once its first
+ * frame is drawn, and waits with nothing to do (no timer: kui_run sleeps
+ * for ever). The kernel test sends SIGTERM. The app's update must get
+ * its message - KUI_WHAT_TERMINATE from the program, on this thread -
+ * and kui_run must then return 0 here: exit code 0. Before 1.15 SIGTERM's
+ * default ended the program at once (EXIT_KILLED). A second message, or
+ * none, is exit code 1. */
+#define TT_READY "/tmp/kuitodo.terminate-ready"
+enum { TT_END = 9200 };
+static int tt_seen;
+static bool tt_ready;
+
+static int tt_setup(struct kui_app *app, void *user)
+{
+    (void)user;
+    return kui_on_terminate(app, TT_END);
+}
+
+static void tt_view(kui_ui *ui, const void *state, void *user)
+{
+    todo_view(ui, state, user);
+    if (!tt_ready) {
+        int f = file_open(TT_READY, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+        if (f >= 0)
+            handle_close(f);
+        tt_ready = true;
+    }
+}
+
+static void tt_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    if (m->msg == TT_END) {
+        if (m->what == KUI_WHAT_TERMINATE && m->source == KUI_SOURCE_PROGRAM)
+            tt_seen++;
+        else
+            tt_seen = 100;              /* not the message it should be */
+        return;                         /* kui ends the app now */
+    }
+    todo_update(app, state, m, user);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--stuck-test") == 0) {
@@ -192,6 +235,17 @@ int main(int argc, char **argv)
         int code = kui_run_app(&def);
         printf("kuitodo: stuck test: kui_run returned %d\n", code);
         return 3;
+    }
+    if (argc == 2 && strcmp(argv[1], "--terminate-test") == 0) {
+        todo_start(&wt_state);
+        struct kui_app_def def = { .size = sizeof def, .title = "To do - terminate test",
+                                   .state = &wt_state, .state_size = sizeof wt_state,
+                                   .view = tt_view, .update = tt_update, .setup = tt_setup,
+                                   .width = 320, .height = 240 };
+        int code = kui_run_app(&def);
+        printf("kuitodo: terminate test: message %d time(s), kui_run returned %d\n", tt_seen,
+               code);
+        return code == 0 && tt_seen == 1 ? 0 : 1;
     }
     if (argc == 2 && strcmp(argv[1], "--exit-test") == 0) {
         todo_start(&wt_state);

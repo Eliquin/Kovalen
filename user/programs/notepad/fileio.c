@@ -47,7 +47,10 @@
  *   2. it is pushed to the disk (file_sync) - so the next step never puts
  *      an unwritten file in the old one's place;
  *   3. it gets the old one's permissions and takes its place in one step
- *      (file_replace), which a power cut can't leave half done.
+ *      (file_replace), which a power cut can't leave half done - for the
+ *      document's own file only while that is still the version Notepad
+ *      knows (FILE_REPLACE_EXPECT: another program's newer write is never
+ *      replaced unasked, audit 18 M1).
  *
  * Any failure deletes the new file, so the original is untouched; a power
  * cut at any moment leaves the name with the whole old text or the whole
@@ -238,27 +241,56 @@ static bool writable(const char *path, const struct file_info *info)
     return true;
 }
 
+/* The file's size and its modified time to the nanosecond, in one look
+ * (FILE_TIMES_STAT by path, FILE_TIMES_FSTAT by handle when `handle` >= 0):
+ * what FILE_REPLACE_EXPECT compares. 0 or the error. */
+static int disk_look(const char *path, int handle, struct file_details *out)
+{
+    long r = handle >= 0
+           ? syscall4(SYS_FILE_TIMES, FILE_TIMES_FSTAT, (uint64_t)handle, (uintptr_t)out, 0)
+           : syscall4(SYS_FILE_TIMES, FILE_TIMES_STAT, (uintptr_t)path, (uintptr_t)out, 0);
+    return (int)r;
+}
+
+static void disk_take(struct disk_state *disk, const struct file_details *d)
+{
+    disk->known = true;
+    disk->gone = false;
+    disk->size = d->info.size;
+    disk->modified = d->times.modified;
+    disk->modified_ns = d->times.modified_ns;
+}
+
 void doc_disk_refresh(struct document *doc)
 {
-    struct file_info info;
-    doc->disk.known = doc->path[0] != '\0' && file_stat(doc->path, &info) == 0;
-    if (doc->disk.known) {
-        doc->disk.size = info.size;
-        doc->disk.modified = info.modified;
-    }
+    struct file_details d;
+    doc->disk.gone = false;
+    doc->disk.known = doc->path[0] != '\0' && disk_look(doc->path, -1, &d) == 0 &&
+                      d.info.type != FILE_TYPE_DIR;
+    if (doc->disk.known)
+        disk_take(&doc->disk, &d);
+}
+
+void doc_disk_gone(struct document *doc)
+{
+    doc->disk.known = false;
+    doc->disk.gone = doc->path[0] != '\0';
 }
 
 enum disk_change doc_disk_check(const struct document *doc)
 {
-    if (!doc->disk.known || doc->path[0] == '\0')
+    if ((!doc->disk.known && !doc->disk.gone) || doc->path[0] == '\0')
         return DISK_SAME;
-    struct file_info info;
-    int err = file_stat(doc->path, &info);
-    if (err == -ENOENT || err == -ENOTDIR || (err == 0 && info.type == FILE_TYPE_DIR))
+    struct file_details d;
+    int err = disk_look(doc->path, -1, &d);
+    if (err == -ENOENT || err == -ENOTDIR || (err == 0 && d.info.type == FILE_TYPE_DIR))
         return DISK_GONE;
     if (err < 0)
         return DISK_SAME;               /* can't tell (the disk is busy...) */
-    if (info.size != doc->disk.size || info.modified != doc->disk.modified)
+    if (doc->disk.gone)
+        return DISK_CHANGED;            /* a file came back: not ours */
+    if (d.info.size != doc->disk.size || d.times.modified != doc->disk.modified ||
+        d.times.modified_ns != doc->disk.modified_ns)
         return DISK_CHANGED;
     return DISK_SAME;
 }
@@ -292,8 +324,11 @@ int doc_load_handle(struct document *doc, int handle, const char *path, char *de
                     size_t detail_size)
 {
     detail[0] = '\0';
-    struct file_info opened;
-    int err = file_fstat(handle, &opened);
+    /* The version read, as the disk has it before the read (audit 18
+     * M1: a change while reading is seen by the next check). */
+    struct file_details details = { 0 };
+    int err = disk_look(NULL, handle, &details);
+    struct file_info opened = details.info;
     if (err == 0 && opened.type == FILE_TYPE_DIR)
         err = -EISDIR;
     /* A CRLF file is up to twice as big as its text: allow the bytes,
@@ -383,9 +418,7 @@ int doc_load_handle(struct document *doc, int handle, const char *path, char *de
     doc->read_only = c.nuls > 0;
     doc->invalid_utf8 = c.invalid;
     doc->file_read_only = !writable(path, &opened);
-    doc->disk.known = true;
-    doc->disk.size = opened.size;
-    doc->disk.modified = opened.modified;
+    disk_take(&doc->disk, &details);
     if (doc->binary)
         snprintf(detail, detail_size,
                  "%s does not look like a text file (it contains NUL bytes). It was opened "
@@ -573,11 +606,35 @@ int doc_save(struct document *doc, const char *path, char *detail, size_t detail
     }
     /* 2. and 3. Synced, then in the old file's place in one step (with
      * its permissions); on any failure the old file is untouched and the
-     * new one gone. */
-    file_save_fail_step = np_save_fail_step == 2 ? FILE_SAVE_FAIL_SYNC
-                        : np_save_fail_step == 3 ? FILE_SAVE_FAIL_REPLACE : 0;
-    err = file_save_commit(&save);
+     * new one gone. The document's own file is replaced only while it is
+     * still the version Notepad last loaded or saved (audit 18 M1): the
+     * kernel compares its size and time with the change itself, so a
+     * write by another program a moment before is never lost unasked. */
+    bool expect = save.replacing && doc->disk.known && !doc->disk.gone &&
+                  strcmp(path, doc->path) == 0;
+    struct file_replace_expect known = { .size = doc->disk.size,
+                                         .modified = doc->disk.modified,
+                                         .modified_ns = doc->disk.modified_ns };
+    file_save_fail_step = np_save_fail_step == 2 ? FILE_SAVE_FAIL_SYNC : 0;
+    err = file_save_seal(&save);
     file_save_fail_step = 0;
+    if (err == 0) {
+        if (np_save_fail_step == 3)
+            err = -EIO;                 /* self-test: the replace fails */
+        else if (expect)
+            err = file_replace_ex(save.temp, save.path, FILE_REPLACE_EXPECT, &known);
+        else
+            err = file_save_put_in_place(&save);
+        if (err < 0)
+            file_save_abort(&save);     /* the new file goes, the old stays */
+        else
+            save.temp[0] = '\0';
+    }
+    if (err == -ESTALE) {
+        snprintf(detail, detail_size, "%s was changed by another program a moment ago, so "
+                 "Notepad did not replace it. The file was not changed.", name);
+        return err;
+    }
     if (err < 0) {
         snprintf(detail, detail_size, "Notepad can't save %s. %s The file was not changed.",
                  name, np_error_text(err));

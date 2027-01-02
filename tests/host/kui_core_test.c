@@ -5509,6 +5509,64 @@ static void test_begin_move(void)
     kui_app_destroy(app);
 }
 
+/* 1.15 (audit 18 H1): kui_on_terminate - the program asked to end from
+ * outside gets its message once, from the program (no element, no agent),
+ * and is done when update returns, keeping a code update gave; without
+ * one it is simply done; never twice, never from inside update. */
+static int terminate_seen, terminate_nested;
+static uint32_t terminate_what, terminate_source;
+static bool terminate_nested_result;
+static void terminate_update(kui_app *app, void *state, const struct kui_msg *m, void *user)
+{
+    (void)state;
+    (void)user;
+    if (m->msg == 61) {
+        terminate_seen++;
+        terminate_what = m->what;
+        terminate_source = m->source;
+        terminate_nested_result = kui_app_terminate(app);  /* inside update: no */
+        if (terminate_nested++ == 0 && *(const int *)user == 1)
+            kui_quit(app, 9);           /* the app's own code stays */
+    }
+}
+static void test_terminate(void)
+{
+    static int st, quit_with_code = 1;
+    struct kui_app_def def = { .size = sizeof def, .title = "Ends", .state = &st,
+                               .view = move_view, .update = terminate_update,
+                               .user = &quit_with_code };
+    kui_app *app = NULL;
+    CHECK(kui_app_create(&def, &app) == 0, "terminate: kui_app_create");
+    kui_app_frame(app, 200, 100);
+    CHECK(kui_version_minor() >= 15, "1.15");
+    CHECK(KUI_WHAT_TERMINATE == 36, "KUI_WHAT_TERMINATE is 36");
+    CHECK(kui_app_on_terminate(app) == 0 && kui_app_on_terminate(NULL) == 0, "none asked");
+    CHECK(kui_on_terminate(app, 0) == -EINVAL && kui_on_terminate(NULL, 61) == -EINVAL,
+          "msg 0 or no app: refused");
+    CHECK(kui_on_terminate(app, 61) == 0 && kui_app_on_terminate(app) == 61, "asked");
+    CHECK(!kui_app_done(app, NULL), "still running");
+    int code = -1;
+    CHECK(kui_app_terminate(app) && kui_app_done(app, &code), "ended");
+    CHECK(terminate_seen == 1 && terminate_what == KUI_WHAT_TERMINATE &&
+          terminate_source == KUI_SOURCE_PROGRAM, "its message once, from the program "
+          "(seen %d, what %u, source %u)", terminate_seen, terminate_what, terminate_source);
+    CHECK(!terminate_nested_result, "not again from inside update");
+    CHECK(code == 9, "the code update gave stays (%d)", code);
+    CHECK(!kui_app_terminate(app) && terminate_seen == 1, "done already: nothing more");
+    CHECK(!kui_app_terminate(NULL), "no app");
+    kui_app_destroy(app);
+
+    /* Without kui_on_terminate: done at once with 0, update not asked. */
+    terminate_seen = 0;
+    quit_with_code = 0;
+    CHECK(kui_app_create(&def, &app) == 0, "terminate 2: kui_app_create");
+    kui_app_frame(app, 200, 100);
+    code = -1;
+    CHECK(kui_app_terminate(app) && kui_app_done(app, &code) && code == 0 &&
+          terminate_seen == 0, "no message asked: just done (code %d)", code);
+    kui_app_destroy(app);
+}
+
 static void test_window_asks(void)
 {
     static struct asks_state s;
@@ -7680,6 +7738,7 @@ int main(int argc, char **argv)
     test_window_asks();
     test_keyboard_asks();
     test_begin_move();
+    test_terminate();
     test_several_windows();
     test_search_needs();
     test_notepad_needs();

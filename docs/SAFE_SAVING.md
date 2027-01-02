@@ -208,7 +208,7 @@ Every program that saves a file now goes through this path:
 
 | Saver | How |
 |---|---|
-| Notepad (`notepad/fileio.c`), its recovery file (`recovery.c`) | `file_save_*`; recovery: sync, `file_replace` |
+| Notepad (`notepad/fileio.c`), its recovery file (`recovery.c`) | `file_save_*` (begin, write, `file_save_seal`), then for the document's own file `file_replace_ex` with `FILE_REPLACE_EXPECT`: only while the file is still the version Notepad loaded or saved, else -ESTALE and the person decides (audit 18 M1); recovery: a private file made exclusive and nofollow, sync, `file_replace` |
 | Paint (`paint/fileio.c`) | `file_save_*` |
 | The Recorder's takes (`recorder/model.c`, K665) | streamed into `file_save_begin`'s temporary file; sizes written and synced every 10 s; Stop: cut to whole frames, final sizes, sync, rename (a failure keeps the file); the next start finishes a crash's leftover (dead PID, the Recorder's own header) under its name |
 | Photos, the turned picture (`imgview/actions.c`) | writes `PATH.photos~`, syncs it, `file_replace` |
