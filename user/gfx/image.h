@@ -234,6 +234,13 @@ struct gfx_exif {
  * true if there was any. Never allocates; any size of junk is safe. */
 bool gfx_image_exif(const void *data, size_t size, struct gfx_exif *out);
 
+/* The small JPEG a camera embedded in a JPEG's EXIF (IFD1), for quick
+ * previews: true with *jpeg and *length pointing inside data, false if there
+ * is none. Never allocates; any junk is safe. It carries no orientation
+ * of its own: turn it by the main picture's. */
+bool gfx_image_exif_thumbnail(const void *data, size_t size, const uint8_t **jpeg,
+                              size_t *length);
+
 /* Read a TIFF-structured EXIF block (what follows "Exif\0\0"). */
 bool gfx_exif_parse(const void *tiff, size_t size, struct gfx_exif *out);
 

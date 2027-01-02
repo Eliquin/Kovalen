@@ -346,6 +346,61 @@ static void job_full(const uint8_t *data, size_t size, const struct file_info *s
     send_done(r);
 }
 
+/* The camera's own small JPEG inside the photo's EXIF (audit 18 M7):
+ * used for a thumbnail when it is at least as big as the thumbnail wants
+ * and has the photo's shape (some cameras pad a 3:2 photo into a 4:3
+ * preview with black bars: those are not used). It is turned by the
+ * photo's orientation, as it carries none of its own. 1 when *thumb
+ * holds the thumbnail, 0 to decode the photo itself. */
+static int embedded_thumbnail(const uint8_t *data, size_t size, int32_t max_w, int32_t max_h,
+                              const struct gfx_decode_options *o, struct gfx_surface *thumb,
+                              struct gfx_image_info *info)
+{
+    const uint8_t *small;
+    size_t small_size;
+    struct gfx_image_info small_info;
+    if (gfx_image_info(data, size, info) != GFX_IMAGE_OK ||
+        !gfx_image_exif_thumbnail(data, size, &small, &small_size) ||
+        gfx_image_info(small, small_size, &small_info) != GFX_IMAGE_OK)
+        return 0;
+    /* Its stored shape against the photo's stored shape, within 2 %. */
+    int64_t sw = small_info.stored_width, sh = small_info.stored_height;
+    int64_t pw = info->stored_width, ph = info->stored_height;
+    int64_t skew = sw * ph - sh * pw;
+    if (sw <= 0 || sh <= 0 || pw <= 0 || ph <= 0 || (skew < 0 ? -skew : skew) * 50 > sw * ph)
+        return 0;
+    /* Big enough: the thumbnail fitted into max_w x max_h from the photo. */
+    int64_t w = info->width, h = info->height, tw = w, th = h;
+    if (tw > max_w) { th = th * max_w / tw; tw = max_w; }
+    if (th > max_h) { tw = tw * max_h / th; th = max_h; }
+    bool turned = info->orientation >= 5 && info->orientation <= 8;
+    int64_t have_w = turned ? sh : sw, have_h = turned ? sw : sh;
+    if (have_w < tw || have_h < th)
+        return 0;
+    struct gfx_surface plain;
+    struct gfx_image_info got;
+    if (gfx_image_thumbnail_with(small, small_size, (int32_t)(turned ? th : tw),
+                                 (int32_t)(turned ? tw : th), o, &plain, &got) != GFX_IMAGE_OK)
+        return 0;
+    if (info->orientation <= 1 || info->orientation > 8) {
+        *thumb = plain;
+    } else {
+        int32_t ow = turned ? plain.height : plain.width;
+        int32_t oh = turned ? plain.width : plain.height;
+        /* gfx_pixels_alloc, as the decoders use: gfx_image_free frees it. */
+        uint32_t *pixels = gfx_pixels_alloc((size_t)ow * (size_t)oh * 4);
+        if (pixels == NULL || !gfx_surface_init(thumb, pixels, ow, oh, ow)) {
+            if (pixels != NULL)
+                gfx_pixels_free(pixels);
+            gfx_image_free(&plain);
+            return 0;
+        }
+        gfx_image_orient(thumb, &plain, info->orientation);
+        gfx_image_free(&plain);
+    }
+    return 1;
+}
+
 /* A thumbnail or preview: decoded small first (fast for JPEG), then
  * copied into the one block. */
 static void job_scaled(const uint8_t *data, size_t size, const struct file_info *st,
@@ -354,13 +409,16 @@ static void job_scaled(const uint8_t *data, size_t size, const struct file_info 
     struct gfx_surface thumb;
     struct gfx_image_info info;
     memset(&info, 0, sizeof info);
+    memset(&thumb, 0, sizeof thumb);
     /* With the progress function, so a CANCEL stops a slow decode (a big
      * progressive JPEG, a hostile file) instead of waiting it out; the
      * thumbnail's own memory limit applies (gfx/image.h). */
     struct gfx_decode_options o;
     memset(&o, 0, sizeof o);
     o.progress = on_progress;
-    int r = gfx_image_thumbnail_with(data, size, max_w, max_h, &o, &thumb, &info);
+    int r = GFX_IMAGE_OK;
+    if (!embedded_thumbnail(data, size, max_w, max_h, &o, &thumb, &info))
+        r = gfx_image_thumbnail_with(data, size, max_w, max_h, &o, &thumb, &info);
     check_cancel();
     if (r == GFX_IMAGE_OK && cancelled)
         r = GFX_IMAGE_CANCELLED;

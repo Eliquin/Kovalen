@@ -63,6 +63,11 @@ struct folder {
     int64_t  *modified;             /* names[i]'s time (0: unknown)         */
     uint64_t *bytes;                /* ... and size, as the folder said     */
     int    count, capacity;
+    /* How whole the list is (audit 18 L6, K1887): more pictures than
+     * folder_max_files were there (the first ones read are listed), or
+     * the listing failed part way (the error). Photos says so. */
+    bool   truncated;
+    int    read_error;
 };
 
 /* Is this a picture Photos opens (.bmp .png .jpg .jpeg .gif, any case)? */
@@ -71,8 +76,17 @@ bool photo_extension(const char *name);
 /* Natural order, the one Files uses: "img2" before "img10", case ignored. */
 int  photo_name_compare(const char *a, const char *b);
 
-/* Read the pictures of folder `path` (sorted). 0 or -errno. */
+/* Read the pictures of folder `path` (sorted). 0 or -errno; a listing
+ * cut short keeps what was read and says so in truncated / read_error. */
 int  folder_read(struct folder *f, const char *path);
+/* At most this many pictures are listed: FOLDER_MAX_FILES (a self-test
+ * lowers it to check what Photos says past it). */
+extern int folder_max_files;
+/* Read old's folder again into *fresh, in old's order (sort, descending):
+ * 1 when the list changed (fresh holds it), 0 when it is the same, or a
+ * negative error (fresh is left empty both times). For the window's
+ * re-scan when it comes to the front (audit 18 M7). */
+int  folder_rescan(const struct folder *old, struct folder *fresh, int sort, bool descending);
 void folder_free(struct folder *f);
 /* Index of `name`, or -1. */
 int  folder_find(const struct folder *f, const char *name);
@@ -378,6 +392,11 @@ int  loader_spawn_count(void);
 int  loader_kill_helpers(void);
 /* Did a load fail because its helper died (a crash, or killed)? */
 bool loader_status_crashed(int32_t status);
+/* Did a load fail because it passed its deadline (audit 18 M3)? */
+bool loader_status_too_slow(int32_t status);
+/* For the self-test: every job's deadline this many ms after it started
+ * (0: computed from the file's size and the picture's pixels). */
+extern int loader_test_deadline_ms;
 /* A one-off synchronous decode in this process (self-test, small use). */
 
 /* Scenes (the reference pictures, the window's self-test): no helpers;
@@ -406,11 +425,15 @@ struct anim {
     uint64_t next_ms;               /* uptime of the next frame             */
     bool     paused;
     int      index;                 /* folder index it belongs to           */
+    struct anim_load *loading;      /* being read on its own thread         */
 };
 
-/* Start playing picture `index` from `path` if it is an animated GIF that
- * is small enough to play here. false otherwise (shown still). */
+/* Start loading picture `index` from `path` on a thread of its own; it
+ * plays (anim_tick takes it) if it is an animated GIF small enough to
+ * play here, else it stays still. false if no load could be started. */
 bool anim_start(struct anim *a, int index, const char *path);
+/* Is a load still running (the window shows the first frame meanwhile)? */
+bool anim_loading(const struct anim *a);
 void anim_stop(struct anim *a);
 /* Time for the next frame? Advances and returns true if so. */
 bool anim_tick(struct anim *a, uint64_t now);
@@ -429,9 +452,8 @@ bool action_set_background(const struct picture *p, struct turn t, char *message
 bool action_delete(const char *path, char *message, size_t size);
 bool action_save_turn(const char *path, const struct picture *p, struct turn t, char *saved_as,
                       size_t saved_size, char *message, size_t size);
-/* For the self-test: make step N of action_save_turn fail (1 = the sync of
- * the new file, 2 = the replace that puts it in place; 0 = none). */
-extern int photos_save_fail_step;
+/* (The self-test makes a save fail at a step with the safe save's own
+ * file_save_fail_step: action_save_turn is file_save_begin ... commit.) */
 extern const char *photos_transfer_service;   /* the self-test's transferk, or NULL */
 bool action_spawn(const char *program, const char *option, const char *argument, char *message,
                   size_t size);
@@ -549,6 +571,8 @@ enum photos_msg {
                                        describe the window again           */
     PM_FRAME,                       /* kui_frames (1.2): a frame is coming;
                                        the zoom moves with the screen      */
+    PM_SHOWN,                       /* the window is in front (value 1) or
+                                       not (0): the folder is re-scanned  */
 };
 
 #define FILTER_MAX 64
@@ -570,6 +594,7 @@ struct app {
     enum mode mode;
     bool     immersive, slideshow;
     uint64_t slideshow_next;        /* UINT64_MAX: paused                   */
+    uint64_t rescanned_ms;          /* the last re-scan on coming to front  */
     uint64_t chrome_until;          /* the bars show until then             */
     bool     pointer_away;          /* on a bar, or out of the window: the
                                        bars stay                            */
@@ -597,6 +622,11 @@ struct app {
     enum dialog_kind dialog;
     char     dialog_title[64];
     char     dialog_text[400];
+    /* DIALOG_DELETE's target, kept when it opened (audit 18 M1, K1880):
+     * the yes deletes this picture or nothing - never whatever is shown
+     * when it is pressed. */
+    int      delete_index;
+    char     delete_path[FILE_PATH_MAX];
 
     char     toast[300];
     uint64_t toast_until;

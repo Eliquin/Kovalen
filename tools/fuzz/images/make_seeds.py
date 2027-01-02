@@ -12,7 +12,9 @@
 - the hostile files audit 15 found costly: the progressive and baseline
   JPEG "bombs" (65535 x 8192, 400 scans without data), a PNG with 64
   bytes of data claiming 8192 x 4096 of 16-bit RGBA, and a GIF whose
-  1 x 1 frames each ask for disposal 3 on a 8192 x 4096 canvas.
+  1 x 1 frames each ask for disposal 3 on a 8192 x 4096 canvas;
+- JPEGs with an EXIF preview in IFD1 (audit 18 M7): a whole one, and one
+  whose IFD1 points past the block and loops back to IFD0.
 """
 import os
 import re
@@ -89,6 +91,21 @@ for i in range(64):
     gif += b'\x21\xF9\x04\x0C\x02\x00\x00\x00' + b'\x2C' + struct.pack('<HHHH', i, 0, 1, 1) + b'\0'
     gif += b'\x02\x02\x4C\x01\x00'
 seeds.append(gif + b'\x3B')
+
+# --- EXIF previews (audit 18 M7) ------------------------------------------
+def exif_jpeg(main, small, ifd1=26, at=56, length=None):
+    length = len(small) if length is None else length
+    tiff = b'II*\0' + struct.pack('<I', 8)
+    tiff += struct.pack('<HHHII', 1, 0x0112, 3, 1, 6) + struct.pack('<I', ifd1)
+    tiff += struct.pack('<HHHII', 2, 0x0201, 4, 1, at) + struct.pack('<HHII', 0x0202, 4, 1, length)
+    tiff += struct.pack('<I', 0)
+    return b'\xff\xd8' + segment(0xE1, b'Exif\0\0' + tiff + small) + main[2:]
+
+
+jpegs = [s for s in seeds if s[:2] == b'\xff\xd8' and len(s) < 4096]
+if len(jpegs) >= 2:
+    seeds.append(exif_jpeg(jpegs[0], jpegs[1]))
+    seeds.append(exif_jpeg(jpegs[0], jpegs[1], ifd1=8, at=0xFFFFFFF0, length=0x20))
 
 for i, s in enumerate(seeds):
     with open(os.path.join(out, 'seed-%03d' % i), 'wb') as f:

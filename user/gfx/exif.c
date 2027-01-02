@@ -16,6 +16,11 @@
  * Every offset is checked against the block, only those two pointers
  * are followed (no loops possible), and at most 512 entries are read per
  * directory: any junk is safe and quick.
+ *
+ * IFD1, the directory after IFD0, describes the small JPEG cameras embed
+ * for previews (tags 0x0201 where, 0x0202 how long): gfx_image_exif_thumbnail
+ * finds it, so a picture viewer can make a thumbnail without decoding the
+ * whole photo (audit 18 M7). Only that one more pointer is followed.
  */
 #include "gfx/decode.h"
 #include "lib/string.h"
@@ -222,8 +227,8 @@ bool gfx_exif_parse(const void *data, size_t size, struct gfx_exif *out)
 }
 
 /* The EXIF block of a JPEG: an APP1 segment starting "Exif\0\0", among
- * the segments before the first scan. */
-static bool jpeg_exif(const uint8_t *d, size_t n, struct gfx_exif *out)
+ * the segments before the first scan. Where it is (after the six bytes). */
+static bool jpeg_exif_block(const uint8_t *d, size_t n, const uint8_t **block, size_t *block_len)
 {
     size_t pos = 2;
     while (pos + 4 <= n) {
@@ -245,11 +250,68 @@ static bool jpeg_exif(const uint8_t *d, size_t n, struct gfx_exif *out)
         size_t len = dec_be16(d + pos + 2);
         if (len < 2 || len > n - pos - 2)
             return false;
-        if (m == 0xE1 && len >= 8 && memcmp(d + pos + 4, "Exif\0\0", 6) == 0)
-            return gfx_exif_parse(d + pos + 10, len - 8, out);
+        if (m == 0xE1 && len >= 8 && memcmp(d + pos + 4, "Exif\0\0", 6) == 0) {
+            *block = d + pos + 10;
+            *block_len = len - 8;
+            return true;
+        }
         pos += 2 + len;
     }
     return false;
+}
+
+static bool jpeg_exif(const uint8_t *d, size_t n, struct gfx_exif *out)
+{
+    const uint8_t *block;
+    size_t len;
+    return jpeg_exif_block(d, n, &block, &len) && gfx_exif_parse(block, len, out);
+}
+
+bool gfx_image_exif_thumbnail(const void *data, size_t size, const uint8_t **jpeg,
+                              size_t *length)
+{
+    *jpeg = NULL;
+    *length = 0;
+    const uint8_t *block;
+    size_t len;
+    if (gfx_image_sniff(data, size) != GFX_FORMAT_JPEG ||
+        !jpeg_exif_block(data, size, &block, &len) || len < 8)
+        return false;
+    struct tiff t = { block, len, block[0] == 'M' };
+    if ((block[0] != 'M' || block[1] != 'M') && (block[0] != 'I' || block[1] != 'I'))
+        return false;
+    if (u16(&t, 2) != 42)
+        return false;
+    /* IFD1 follows IFD0's entries: its offset is the word after them. */
+    size_t ifd0 = u32(&t, 4);
+    uint32_t count0 = u16(&t, ifd0);
+    size_t next = ifd0 + 2 + 12 * (size_t)count0;
+    if (ifd0 == 0 || next + 4 > len)
+        return false;
+    size_t ifd1 = u32(&t, next);
+    if (ifd1 == 0 || ifd1 == ifd0 || ifd1 + 2 > len)
+        return false;
+    uint32_t count = u16(&t, ifd1);
+    if (count > 512)
+        count = 512;
+    uint32_t at = 0, bytes = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t pos = ifd1 + 2 + 12 * (size_t)i;
+        if (pos + 12 > len)
+            break;
+        struct entry e = read_entry(&t, pos);
+        if (e.tag == 0x0201)
+            at = entry_int(&t, &e, 0);
+        else if (e.tag == 0x0202)
+            bytes = entry_int(&t, &e, 0);
+    }
+    if (at == 0 || bytes < 4 || at > len || bytes > len - at)
+        return false;
+    if (gfx_image_sniff(block + at, bytes) != GFX_FORMAT_JPEG)
+        return false;
+    *jpeg = block + at;
+    *length = bytes;
+    return true;
 }
 
 static bool png_exif(const uint8_t *d, size_t n, struct gfx_exif *out)

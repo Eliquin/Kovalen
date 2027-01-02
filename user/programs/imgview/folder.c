@@ -9,11 +9,19 @@
  * The list is an array of separately allocated names (with each one's
  * time and size, as the folder listing gave them, in two arrays beside
  * it): deleting one only moves pointers. A folder with more than
- * FOLDER_MAX_FILES pictures shows the first ones read. The grid can put
+ * FOLDER_MAX_FILES pictures shows the first ones read, and the window
+ * says so (as it says when the listing failed part way). The grid can put
  * them in another order (folder_sort: by time or size); the arrows then
  * follow that order.
+ *
+ * folder_rescan reads the folder again and tells whether anything changed
+ * (a name, a time or a size): the window does it when it comes to the
+ * front, so pictures added or removed meanwhile show up - and nothing
+ * happens, not even a redraw, when the folder is as it was.
  */
 #include "photos.h"
+
+int folder_max_files = FOLDER_MAX_FILES;
 
 static char lower(char c)
 {
@@ -111,6 +119,8 @@ void folder_free(struct folder *f)
     f->modified = NULL;
     f->bytes = NULL;
     f->count = f->capacity = 0;
+    f->truncated = false;
+    f->read_error = 0;
 }
 
 static bool folder_grow(struct folder *f)
@@ -231,9 +241,18 @@ int folder_read(struct folder *f, const char *path)
         return dir;
     struct file_entry entry;
     int err = 0;
-    while (f->count < FOLDER_MAX_FILES && dir_read(dir, &entry) == 1) {
+    for (;;) {
+        int got = dir_read(dir, &entry);
+        if (got < 0)
+            f->read_error = got;
+        if (got != 1)
+            break;
         if (entry.type == FILE_TYPE_DIR || !photo_extension(entry.name))
             continue;
+        if (f->count >= folder_max_files) {
+            f->truncated = true;        /* one more picture than we list */
+            break;
+        }
         char *name = copy_name(entry.name);
         if (name == NULL || !folder_grow(f)) {
             free(name);
@@ -251,6 +270,32 @@ int folder_read(struct folder *f, const char *path)
         return -ENOMEM;
     }
     return err;
+}
+
+static bool folder_same(const struct folder *a, const struct folder *b)
+{
+    if (a->count != b->count || a->truncated != b->truncated)
+        return false;
+    for (int i = 0; i < a->count; i++)
+        if (strcmp(a->names[i], b->names[i]) != 0 || a->modified[i] != b->modified[i] ||
+            a->bytes[i] != b->bytes[i])
+            return false;
+    return true;
+}
+
+int folder_rescan(const struct folder *old, struct folder *fresh, int sort, bool descending)
+{
+    memset(fresh, 0, sizeof *fresh);
+    int err = folder_read(fresh, old->path);
+    if (err == 0 && fresh->read_error < 0)
+        err = fresh->read_error;        /* half a listing is no answer */
+    if (err == 0)
+        err = folder_sort(fresh, sort, descending);
+    if (err < 0 || folder_same(old, fresh)) {
+        folder_free(fresh);
+        return err < 0 ? err : 0;
+    }
+    return 1;
 }
 
 int folder_find(const struct folder *f, const char *name)

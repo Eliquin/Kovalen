@@ -29,6 +29,7 @@
 #include "clipboard.h"
 #include "fileops/fileops.h"
 #include "transfer/client.h"
+#include "gfx/bmp.h"
 
 #define MAX_CHILDREN 8
 
@@ -67,6 +68,11 @@ void describe_failure(const char *name, int32_t status, uint32_t format, char *o
     if (STATUS_IS_FILE(status)) {
         snprintf(out, size, "%s can't be opened: %s.", name,
                  file_error_text(STATUS_ERRNO(status)));
+        return;
+    }
+    if (loader_status_too_slow(status)) {
+        snprintf(out, size, "%s can't be shown: decoding it took far too long, so it was "
+                 "stopped. The file may be damaged, or on a very slow drive.", name);
         return;
     }
     if (loader_status_crashed(status)) {
@@ -419,7 +425,48 @@ bool action_delete(const char *path, char *message, size_t size)
 
 /* ----------------------------------------------------- save rotation -- */
 
-int photos_save_fail_step;
+/*
+ * The turned picture is saved by the system's safe save (docs/
+ * SAFE_SAVING.md: file_save_begin ... commit): a new private file beside
+ * the old one, synced, given the rights the old one has (its mode, and
+ * its owner when root saves) and put in its place in one step. It used
+ * to be written to "TARGET.photos~" and renamed over the picture (audit
+ * 18 M2, K1881): the new file was the saver's, 0644 - a private 0600
+ * photo became readable by every account - an existing "X.photos~" was
+ * overwritten, and a read-only picture was replaced. Now a read-only
+ * picture is refused (-EACCES), and a new "(turned).bmp" of a picture of
+ * another format gets that picture's mode: as private as it was.
+ */
+static int save_bmp(const char *target, const char *source, bool new_file,
+                    const struct gfx_surface *s, bool alpha)
+{
+    struct gfx_rect r = gfx_surface_rect(s);
+    size_t size = gfx_bmp_encoded_size(r.w, r.h, alpha);
+    if (size == 0)
+        return -EFBIG;
+    int err = 0;
+    uint8_t *data = memory_map(size, &err);
+    if (data == NULL)
+        return err < 0 ? err : -ENOMEM;
+    int64_t length = gfx_bmp_encode(s, r, alpha, data, size);
+    struct file_save save;
+    err = length < 0 ? -EINVAL : file_save_begin(&save, target);
+    if (err == 0) {
+        struct file_info from;
+        /* A new file: the source picture's permissions (FILE_MODE_BITS),
+         * not the default 0644; settled on the still-private temporary
+         * before it gets its name. */
+        if (new_file && file_stat(source, &from) == 0)
+            save.mode = from.mode & FILE_MODE_BITS;
+        err = file_save_write(&save, data, (size_t)length);
+        if (err < 0)
+            file_save_abort(&save);
+        else
+            err = file_save_commit(&save);
+    }
+    memory_unmap(data);
+    return err;
+}
 
 bool action_save_turn(const char *path, const struct picture *p, struct turn t, char *saved_as,
                       size_t saved_size, char *message, size_t size)
@@ -450,32 +497,18 @@ bool action_save_turn(const char *path, const struct picture *p, struct turn t, 
         snprintf(message, size, "There isn't enough memory to turn the picture.");
         return false;
     }
-    /* Into a temporary file first: a failed save leaves the old one. */
-    char temp[FILE_PATH_MAX + 16];
-    snprintf(temp, sizeof temp, "%s.photos~", target);
-    int err = gfx_image_save(temp, &turned, gfx_surface_rect(&turned), p->has_alpha);
+    int err = save_bmp(target, path, !bmp, &turned, p->has_alpha);
     gfx_surface_free(&turned);
-    /* On the disk before any name changes: otherwise the new name can
-     * reach the disk first (the cache writes back later) and a power cut
-     * leaves the picture's name over a short or empty file. */
-    if (err == 0) {
-        int h = photos_save_fail_step == 1 ? -EIO : file_open(temp, FILE_READ);
-        err = h < 0 ? h : file_sync(h);
-        if (h >= 0)
-            handle_close(h);
-    }
-    /* Then in the old picture's place in one step a power cut can't
-     * leave half done (file_replace: the old picture or the new one,
-     * never neither); a new name for a picture of another format. */
-    if (err == 0)
-        err = photos_save_fail_step == 2 ? -EIO : file_replace(temp, target);
     if (err < 0) {
-        file_delete(temp);
         if (err == -EROFS)
             snprintf(message, size, "The turned picture can't be saved: the drive can't be "
                      "changed.");
         else if (err == -EACCES || err == -EPERM)
-            snprintf(message, size, "You don't have permission to save in this folder.");
+            snprintf(message, size, bmp ? "The picture is read-only, or you don't have "
+                     "permission to save in this folder." : "You don't have permission to "
+                     "save in this folder.");
+        else if (err == -EFBIG)
+            snprintf(message, size, "The picture is too large to save as a BMP file.");
         else
             snprintf(message, size, "The turned picture couldn't be saved: %s.",
                      error_name(err));

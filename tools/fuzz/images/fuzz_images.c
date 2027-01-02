@@ -128,6 +128,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 
     struct gfx_exif x;
     (void)gfx_image_exif(file, size, &x);
+    const uint8_t *thumb;
+    size_t thumb_len;
+    if (gfx_image_exif_thumbnail(file, size, &thumb, &thumb_len))
+        MUST(thumb >= file && thumb_len <= size && (size_t)(thumb - file) <= size - thumb_len);
 
     struct gfx_decode_options g_opt = { .max_memory = FUZZ_MEMORY };
     struct gfx_gif g;

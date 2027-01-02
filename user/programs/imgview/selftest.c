@@ -709,8 +709,35 @@ static bool test_folder(void)
     CHECK(at == i9 && f.count == 7);
     for (int i = 1; i < f.count; i++)
         CHECK(photo_name_compare(f.names[i - 1], f.names[i]) < 0);
+    CHECK(!f.truncated && f.read_error == 0);
+    /* The re-scan (audit 18 M7, K1886): nothing changed says 0 and keeps
+     * nothing; a new picture, one gone or one rewritten says 1. */
+    struct folder fresh;
+    CHECK(folder_rescan(&f, &fresh, PHOTO_SORT_NAME, false) == 0 && fresh.count == 0);
+    CHECK(write_file(TEST_DIR "/f/new one.png", "xy", 2));
+    CHECK(folder_rescan(&f, &fresh, PHOTO_SORT_NAME, false) == 1 && fresh.count == 8 &&
+          folder_find(&fresh, "new one.png") >= 0);
+    folder_free(&f);
+    f = fresh;
+    CHECK(folder_rescan(&f, &fresh, PHOTO_SORT_NAME, false) == 0);
+    CHECK(write_file(TEST_DIR "/f/new one.png", "xyz", 3));      /* rewritten */
+    CHECK(folder_rescan(&f, &fresh, PHOTO_SORT_NAME, false) == 1 && fresh.count == 8);
+    folder_free(&fresh);
+    file_delete(TEST_DIR "/f/new one.png");
+    CHECK(folder_rescan(&f, &fresh, PHOTO_SORT_NAME, false) == 1 && fresh.count == 7);
+    folder_free(&fresh);
+    /* More pictures than are listed (audit 18 L6, K1887): the first ones
+     * and the mark that says so; a re-scan sees the same cut list. */
+    folder_max_files = 4;
+    CHECK(folder_read(&f, TEST_DIR "/f") == 0 && f.count == 4 && f.truncated);
+    CHECK(folder_rescan(&f, &fresh, PHOTO_SORT_NAME, false) == 0);
+    folder_max_files = 7;
+    CHECK(folder_read(&f, TEST_DIR "/f") == 0 && f.count == 7 && !f.truncated);
+    folder_max_files = FOLDER_MAX_FILES;
     folder_free(&f);
     CHECK(folder_read(&f, TEST_DIR "/no such folder") < 0);
+    CHECK(folder_rescan(&(struct folder){ .path = TEST_DIR "/no such folder" }, &fresh,
+                        PHOTO_SORT_NAME, false) < 0 && fresh.count == 0);
     for (size_t i = 0; i < sizeof folder_files / sizeof folder_files[0]; i++) {
         snprintf(path, sizeof path, TEST_DIR "/f/%s", folder_files[i]);
         file_delete(path);
@@ -1018,6 +1045,146 @@ static bool dying_helper(struct folder *f)
     return true;
 }
 
+/* A decode still wanted but past its deadline (audit 18 M3, K1882): the
+ * picture fails with "took too long" and its helper is replaced; then the
+ * next picture loads as usual. (The self-test's deadline is 1 ms, so the
+ * big photo can't make it; a real one comes from the file and pixels.) */
+static bool too_slow_helper(struct folder *f)
+{
+    int photo = 5, small = 0;
+    int spawns = loader_spawn_count();
+    loader_forget(photo);
+    loader_test_deadline_ms = 1;
+    loader_set_current(photo, 800, 600);
+    bool settled = pump(entry_settled, &photo, 30000);
+    loader_test_deadline_ms = 0;
+    CHECK(settled);
+    const struct cache_entry *e = loader_entry(photo);
+    CHECK(e->state == ENTRY_FAILED && loader_status_too_slow(e->status));
+    char text[400];
+    describe_failure(f->names[photo], e->status, e->format, text, sizeof text);
+    CHECK(strstr(text, "too long") != NULL);
+    loader_forget(small);
+    CHECK(show(f, small));
+    CHECK(loader_entry(small)->state == ENTRY_READY);
+    CHECK(loader_spawn_count() > spawns);
+    return true;
+}
+
+/* A camera's JPEG: a w x h photo of one colour with, in its EXIF, an
+ * orientation and a small sw x sh JPEG of another colour in IFD1 (the
+ * preview cameras embed). The bytes into out (memory_map'd); the size. */
+static size_t camera_jpeg(int32_t w, int32_t h, uint32_t colour, int32_t sw, int32_t sh,
+                          uint32_t small_colour, int orientation, uint8_t **out)
+{
+    struct gfx_surface big, small;
+    if (gfx_surface_alloc(&big, w, h) != 0)
+        return 0;
+    if (gfx_surface_alloc(&small, sw, sh) != 0) {
+        gfx_surface_free(&big);
+        return 0;
+    }
+    fill(&big, colour);
+    fill(&small, small_colour);
+    size_t cap = (size_t)w * h * 3 + (size_t)sw * sh * 3 + 4096;
+    uint8_t *main_jpeg = memory_map(cap, NULL), *small_jpeg = memory_map(cap, NULL);
+    *out = memory_map(cap * 2, NULL);
+    size_t main_size = main_jpeg ? synth_jpeg(&big, main_jpeg, cap) : 0;
+    size_t small_size = small_jpeg ? synth_jpeg(&small, small_jpeg, cap) : 0;
+    gfx_surface_free(&big);
+    gfx_surface_free(&small);
+    size_t n = 0;
+    if (*out != NULL && main_size > 2 && small_size > 0 && small_size < 60000) {
+        /* TIFF, little-endian: IFD0 at 8 (orientation), IFD1 at 26
+         * (where and how long), the small JPEG at 56. */
+        uint8_t tiff[56] = { 'I', 'I', 42, 0, 8, 0, 0, 0,
+                             1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, (uint8_t)orientation, 0, 0, 0,
+                             26, 0, 0, 0,
+                             2, 0, 0x01, 0x02, 4, 0, 1, 0, 0, 0, 56, 0, 0, 0,
+                             0x02, 0x02, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+                             0, 0, 0, 0 };
+        tiff[48] = (uint8_t)small_size;
+        tiff[49] = (uint8_t)(small_size >> 8);
+        size_t app1 = 2 + 6 + sizeof tiff + small_size;
+        uint8_t *o = *out;
+        o[n++] = 0xFF; o[n++] = 0xD8; o[n++] = 0xFF; o[n++] = 0xE1;
+        o[n++] = (uint8_t)(app1 >> 8); o[n++] = (uint8_t)app1;
+        memcpy(o + n, "Exif\0\0", 6); n += 6;
+        memcpy(o + n, tiff, sizeof tiff); n += sizeof tiff;
+        memcpy(o + n, small_jpeg, small_size); n += small_size;
+        memcpy(o + n, main_jpeg + 2, main_size - 2); n += main_size - 2;
+    }
+    if (main_jpeg) memory_unmap(main_jpeg);
+    if (small_jpeg) memory_unmap(small_jpeg);
+    return n;
+}
+
+static bool blue_in_the_middle(const struct gfx_surface *t)
+{
+    uint32_t p = t->pixels[(size_t)(t->height / 2) * t->stride + t->width / 2];
+    return (p & 0xFF) > 200 && ((p >> 16) & 0xFF) < 60;
+}
+
+/* Thumbnails come from the camera's embedded preview when it is big
+ * enough and has the photo's shape (audit 18 M7, K1885): blue here means
+ * it was used, red that the photo itself was decoded. */
+static bool test_embedded_thumbnails(void)
+{
+    static const struct {
+        const char *name;
+        int32_t sw, sh;
+        int orientation;
+        bool embedded;
+        int32_t tw, th;
+    } cases[] = {
+        { "1 camera.jpg", 160, 120, 1, true, 160, 120 },
+        { "2 tiny preview.jpg", 40, 30, 1, false, 160, 120 },
+        { "3 turned.jpg", 160, 120, 6, true, 120, 160 },
+        { "4 padded.jpg", 160, 160, 1, false, 160, 120 },
+    };
+    enum { CASES = sizeof cases / sizeof cases[0] };
+    dir_create(TEST_DIR "/e");
+    for (int i = 0; i < CASES; i++) {
+        uint8_t *bytes = NULL;
+        size_t n = camera_jpeg(800, 600, 0xFFFF0000u, cases[i].sw, cases[i].sh, 0xFF0000FFu,
+                               cases[i].orientation, &bytes);
+        char path[FILE_PATH_MAX];
+        snprintf(path, sizeof path, TEST_DIR "/e/%s", cases[i].name);
+        bool written = n > 0 && write_file(path, bytes, n);
+        if (bytes != NULL)
+            memory_unmap(bytes);
+        CHECK(written);
+    }
+    size_t before = heap_blocks();
+    struct folder f = { 0 };
+    CHECK(folder_read(&f, TEST_DIR "/e") == 0 && f.count == CASES);
+    loader_init("imgview-selftest");
+    loader_set_folder(&f);
+    loader_thumbs_visible(0, f.count - 1);
+    int count = f.count;
+    bool ok = pump(thumbs_settled, &count, 30000);
+    for (int i = 0; ok && i < CASES; i++) {
+        const struct gfx_surface *t = loader_thumb(i, 0);
+        ok = t != NULL && t->width == cases[i].tw && t->height == cases[i].th &&
+             blue_in_the_middle(t) == cases[i].embedded;
+        if (!ok)
+            printf("imgview selftest: thumbnail of \"%s\" %dx%d, %s\n", cases[i].name,
+                   t ? t->width : 0, t ? t->height : 0,
+                   t && blue_in_the_middle(t) ? "the embedded one" : "not the embedded one");
+    }
+    loader_shutdown();
+    folder_free(&f);
+    for (int i = 0; i < CASES; i++) {
+        char path[FILE_PATH_MAX];
+        snprintf(path, sizeof path, TEST_DIR "/e/%s", cases[i].name);
+        file_delete(path);
+    }
+    dir_delete(TEST_DIR "/e");
+    CHECK(ok);
+    CHECK(heap_blocks() == before);
+    return true;
+}
+
 static bool test_helpers(void)
 {
     struct helper_files hf = { 0 };
@@ -1059,6 +1226,8 @@ static bool test_helpers(void)
         ok = ok && spawns >= 1 && spawns <= 2;
         if (ok)
             ok = dying_helper(&f);
+        if (ok)
+            ok = too_slow_helper(&f);
     }
     loader_shutdown();
     folder_free(&f);
@@ -1281,10 +1450,11 @@ static bool test_save_turn(void)
     CHECK(save_turned(path, 1, message, sizeof message));
     long size = file_bytes(path, first, sizeof first);
     CHECK(size > 1000 && size < (long)sizeof first);
-    for (int step = 1; step <= 2; step++) {
-        photos_save_fail_step = step;
+    static const int steps[] = { FILE_SAVE_FAIL_SYNC, FILE_SAVE_FAIL_REPLACE };
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        file_save_fail_step = steps[i];
         CHECK(!save_turned(path, 2, message, sizeof message));
-        photos_save_fail_step = 0;
+        file_save_fail_step = 0;
         CHECK(message[0] != '\0');
         CHECK(file_bytes(path, now, sizeof now) == size && memcmp(now, first, size) == 0);
         CHECK(entries_in(TEST_DIR "/s") == 1);
@@ -1293,8 +1463,77 @@ static bool test_save_turn(void)
     long other = file_bytes(path, now, sizeof now);
     CHECK(other > 1000 && (other != size || memcmp(now, first, size) != 0));
     CHECK(entries_in(TEST_DIR "/s") == 1);
+
+    /* A private picture stays private, and a file named "turn.bmp.photos~"
+     * is nobody's business but its own (audit 18 M2, K1881): the save
+     * used to write that name and rename it over the picture, 0644. */
+    const char *bystander = TEST_DIR "/s/turn.bmp.photos~";
+    CHECK(write_file(bystander, "keep me", 7));
+    CHECK(file_chmod(path, 0600) == 0);
+    CHECK(save_turned(path, 3, message, sizeof message));
+    struct file_info info;
+    CHECK(file_stat(path, &info) == 0 && (info.mode & 0777) == 0600);
+    char kept[16] = "";
+    CHECK(file_bytes(bystander, (uint8_t *)kept, sizeof kept - 1) == 7 &&
+          memcmp(kept, "keep me", 7) == 0);
+    file_chmod(path, 0600);
+    file_delete(bystander);
+    CHECK(entries_in(TEST_DIR "/s") == 1);
     file_delete(path);
     dir_delete(TEST_DIR "/s");
+    return true;
+}
+
+/* An animated GIF is read and opened on a thread of its own (audit 18
+ * M4, K1883): anim_start returns at once with the load running, the
+ * window's tick takes the animation when it is there, frames then play;
+ * a load given up halfway (the person moved on) frees itself; a file
+ * that isn't an animation ends the load and stays still. Nothing leaks. */
+static bool anim_plays_when(struct anim *a, uint64_t ms)
+{
+    uint64_t end = uptime_ms() + ms;
+    while (!a->active && anim_loading(a) && uptime_ms() < end) {
+        anim_tick(a, uptime_ms());
+        sleep_ms(5);
+    }
+    return a->active;
+}
+
+static bool test_anim(void)
+{
+    int gif = find_test("gif animation"), png = find_test("png rgba 8-bit");
+    CHECK(gif >= 0 && png >= 0);
+    dir_create(TEST_DIR "/a");
+    const char *moving = TEST_DIR "/a/moving.gif", *still = TEST_DIR "/a/still.png";
+    CHECK(write_file(moving, test_pictures[gif].data, test_pictures[gif].size));
+    CHECK(write_file(still, test_pictures[png].data, test_pictures[png].size));
+    size_t before = heap_blocks();
+    struct anim a;
+    memset(&a, 0, sizeof a);
+    a.index = -1;
+    CHECK(anim_start(&a, 3, moving));
+    CHECK(!a.active && anim_loading(&a) && a.index == 3);   /* not on this thread */
+    CHECK(anim_wait(&a, uptime_ms()) <= 20);
+    CHECK(anim_plays_when(&a, 5000));
+    CHECK(!anim_loading(&a) && a.gif.frame_count >= 2 && a.gif.frame == 0);
+    uint64_t now = a.next_ms;
+    CHECK(anim_tick(&a, now) && a.gif.frame == 1);
+    anim_stop(&a);
+    /* Given up at once: the thread frees what it read. */
+    CHECK(anim_start(&a, 3, moving));
+    anim_stop(&a);
+    CHECK(!anim_loading(&a) && !a.active);
+    /* Not an animation: the load ends, nothing plays. */
+    CHECK(anim_start(&a, 4, still));
+    CHECK(!anim_plays_when(&a, 5000) && !anim_loading(&a));
+    anim_stop(&a);
+    /* The abandoned load's thread ends on its own; then nothing is left. */
+    for (int i = 0; i < 200 && heap_blocks() != before; i++)
+        sleep_ms(10);
+    CHECK(heap_blocks() == before);
+    file_delete(moving);
+    file_delete(still);
+    dir_delete(TEST_DIR "/a");
     return true;
 }
 
@@ -1465,6 +1704,35 @@ static bool window_checks(kui_app *a)
     win_key(a, KUI_KEY_ESCAPE, 0);
     CHECK(app.dialog == DIALOG_NONE && app.folder.count == 12);
 
+    /* The dialog's yes deletes the picture it named, or nothing (audit 18
+     * M1, K1880): a slideshow pauses under it, and when the shown picture
+     * changes anyway, the yes deletes nothing and says why. */
+    int named = app.current;
+    app_command(CMD_SLIDESHOW);
+    CHECK(app.slideshow);
+    win_key(a, KUI_KEY_DELETE, 0);
+    CHECK(app.dialog == DIALOG_DELETE && app.delete_index == named);
+    app.scene_now += (uint64_t)prefs.slideshow_seconds * 3000;
+    win_deliver(a, PM_TICK, 0, KUI_SOURCE_PROGRAM);
+    CHECK(app.current == named && app.dialog == DIALOG_DELETE);
+    app_command(CMD_NEXT);              /* as a change of the folder would */
+    CHECK(app.current != named && app.dialog == DIALOG_DELETE);
+    win_key(a, KUI_KEY_ENTER, 0);
+    CHECK(app.dialog == DIALOG_MESSAGE && app.folder.count == 12);
+    CHECK(win_meaning_has(a, "Nothing was deleted"));
+    win_key(a, KUI_KEY_ESCAPE, 0);
+    /* With no dialog the slideshow does move on (the pause was the
+     * dialog's). */
+    int shown_now = app.current;
+    app.scene_now += (uint64_t)prefs.slideshow_seconds * 1000 + 1;
+    win_deliver(a, PM_TICK, 0, KUI_SOURCE_PROGRAM);
+    CHECK(app.current != shown_now);
+    win_key(a, KUI_KEY_ESCAPE, 0);      /* the slideshow ends */
+    CHECK(!app.slideshow);
+    for (int i = 0; i < 12 && app.current != named; i++)
+        app_command(app.current > named ? CMD_PREV : CMD_NEXT);
+    CHECK(app.current == named);
+
     /* The zoom moves with the screen (kui_frames, 1.2): while it moves
      * the window asks for frames, each frame is one step, and when it
      * is there it asks for none (a still window costs nothing). */
@@ -1612,8 +1880,10 @@ int photos_selftest(bool big)
         { "cache plan", test_cache_plan },
         { "memory layout", test_layout },
         { "helpers", test_helpers },
+        { "embedded thumbnails", test_embedded_thumbnails },
         { "words", test_words },
         { "saving a turn", test_save_turn },
+        { "animation load", test_anim },
         { "order", test_sort },
         { "window, keys and agents", test_window },
         { "golden pictures", test_golden },

@@ -29,6 +29,12 @@
  *     there is work;
  *   - a job no longer wanted is CANCELled; a helper that doesn't stop
  *     within a second and a half is killed and replaced;
+ *   - a job that is still wanted has a deadline too (audit 18 M3, K1882),
+ *     from the file's size and, once the helper said it, the picture's
+ *     pixels (job_deadline): a picture that makes a decoder spin, or a
+ *     huge one on a slow stick, fails with "it took too long" and its
+ *     helper is replaced, so it can't hold up every other picture and
+ *     thumbnail; the window wakes only when a deadline is due;
  *   - if no helper can be started at all, the shown picture is decoded
  *     here, in the window's process (it freezes for that long, but works).
  */
@@ -42,6 +48,17 @@
 #define STATUS_CRASHED     (-100)
 #define STATUS_NO_HELPER   (-101)
 #define STATUS_NO_ROOM     (-102)      /* a neighbour skipped: no memory left */
+#define STATUS_TOO_SLOW    (-103)      /* past its deadline: helper replaced  */
+
+/* A job's deadline: 20 s, plus 1 ms per 8 KB of the file (256 MB: 32 s
+ * more, a slow stick's read) and 1 ms per 4 000 pixels of the result
+ * (64 megapixels: 16 s more), at most 5 minutes. Generous: a real decode
+ * on the Legion takes a fraction of this; it is there for a decoder that
+ * never ends. */
+#define DEADLINE_BASE_MS   20000u
+#define DEADLINE_MAX_MS    300000u
+
+int loader_test_deadline_ms;            /* the self-test's: 0, computed   */
 
 enum purpose { FOR_PICTURE, FOR_THUMB, FOR_PREVIEW };
 
@@ -53,6 +70,9 @@ struct job {
     int      slot;                  /* cache slot (FOR_PICTURE)             */
     bool     cancelled;
     uint64_t cancelled_ms;
+    uint64_t started_ms;
+    uint64_t file_bytes;            /* the file's size when asked for it    */
+    uint64_t deadline_ms;           /* uptime: past it, the job fails       */
     struct layout layout;
     void    *blocks[LAYOUT_MAX_BLOCKS];
     int      block_count;
@@ -362,6 +382,16 @@ static bool reap_workers(void)
     return any;
 }
 
+/* When job j must be done by (see DEADLINE_BASE_MS), `pixels` of result
+ * (0 while not known). */
+static uint64_t job_deadline(const struct job *j, uint64_t pixels)
+{
+    if (loader_test_deadline_ms > 0)
+        return j->started_ms + (uint64_t)loader_test_deadline_ms;
+    uint64_t ms = DEADLINE_BASE_MS + j->file_bytes / 8192 + pixels / 4000;
+    return j->started_ms + (ms < DEADLINE_MAX_MS ? ms : DEADLINE_MAX_MS);
+}
+
 static void send_cancel(struct worker *w)
 {
     if (!w->job.active || w->job.cancelled)
@@ -413,6 +443,10 @@ static bool send_request(struct worker *w, const char *path, enum request_kind k
     memset(&w->job, 0, sizeof w->job);
     w->job.active = true;
     w->job.id = m.id;
+    struct file_info st;
+    w->job.file_bytes = file_stat(path, &st) == 0 ? st.size : 0;
+    w->job.started_ms = uptime_ms();
+    w->job.deadline_ms = job_deadline(&w->job, 0);
     return true;
 }
 
@@ -617,6 +651,7 @@ static void job_size(struct worker *w, const struct msg_size *m)
             return;
         }
     }
+    j->deadline_ms = job_deadline(j, (uint64_t)m->out_w * (uint64_t)m->out_h);
     j->block_count = j->layout.block_count;
     for (int b = 0; b < j->block_count; b++) {
         int h = shm_create(j->layout.block_bytes[b]);
@@ -694,6 +729,11 @@ static void decode_here(struct cache_entry *e)
     j.purpose = FOR_PICTURE;
     if (r == GFX_IMAGE_OK && !layout_make(info.width, info.height, false, &j.layout))
         r = GFX_IMAGE_TOO_LARGE;
+    /* Room for what this picture really takes (audit 18 M4: it was a
+     * flat 64 MB whatever the size - too much for a small picture, too
+     * little for a large one): the other pictures go first. */
+    if (r == GFX_IMAGE_OK)
+        make_room(j.layout.total, L.current);
     struct gfx_surface s;
     memset(&s, 0, sizeof s);
     if (r == GFX_IMAGE_OK)
@@ -873,7 +913,6 @@ static bool schedule(void)
             (e == NULL || e->state == ENTRY_EMPTY)) {
             e = slot_for(L.current, true);
             if (e != NULL) {
-                make_room(64ull << 20, L.current);
                 decode_here(e);
                 changed = true;
             }
@@ -990,16 +1029,42 @@ bool loader_poll(void)
 uint64_t loader_tick(void)
 {
     uint64_t now = uptime_ms();
-    bool busy = false;
+    uint64_t next = TIMEOUT_FOREVER;
+    bool lost = false;
     for (int i = 0; i < WORKERS; i++) {
         struct worker *w = &L.worker[i];
         if (w->pid < 0)
             continue;
-        if (w->job.active && w->job.cancelled && now - w->job.cancelled_ms > CANCEL_PATIENCE_MS)
+        if (w->job.active && w->job.cancelled && now - w->job.cancelled_ms > CANCEL_PATIENCE_MS) {
             worker_kill(w);             /* it didn't stop: replace it */
-        busy |= w->job.active || w->port < 0;
+            lost = true;
+            continue;
+        }
+        if (w->job.active && !w->job.cancelled && now >= w->job.deadline_ms) {
+            /* Still wanted, but past its deadline: the picture says it
+             * took too long, and the helper is replaced (it may be
+             * spinning; a new one takes the next job). */
+            job_fail(&w->job, STATUS_TOO_SLOW);
+            worker_kill(w);
+            lost = true;
+            continue;
+        }
+        /* Wake only when something is due: a deadline, a cancel's
+         * patience, a new helper's hello (which comes through its port,
+         * but a helper that never says it is noticed here). */
+        uint64_t due = TIMEOUT_FOREVER;
+        if (w->job.active && w->job.cancelled)
+            due = w->job.cancelled_ms + CANCEL_PATIENCE_MS + 1 - now;
+        else if (w->job.active)
+            due = w->job.deadline_ms - now;
+        else if (w->port < 0)
+            due = 100;
+        if (due < next)
+            next = due;
     }
-    return busy ? 100 : TIMEOUT_FOREVER;
+    if (lost)
+        schedule();                     /* the other work goes on */
+    return lost ? 1 : next;
 }
 
 void loader_set_folder(const struct folder *f)
@@ -1174,6 +1239,11 @@ bool loader_status_crashed(int32_t status)
 bool loader_status_no_helper(int32_t status)
 {
     return status == STATUS_NO_HELPER;
+}
+
+bool loader_status_too_slow(int32_t status)
+{
+    return status == STATUS_TOO_SLOW;
 }
 
 /* ----------------------------------------------------------- scenes -- */

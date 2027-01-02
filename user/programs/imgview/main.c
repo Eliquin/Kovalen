@@ -436,6 +436,45 @@ static void after_folder_change(const char *name, int keep)
     }
 }
 
+/* The list isn't the whole folder (audit 18 L6, K1887): say so, rather
+ * than let the person think the pictures past it aren't there. */
+static void say_if_incomplete(void)
+{
+    if (app.folder.truncated)
+        app_toast(true, "This folder holds more pictures than Photos lists: it shows the "
+                  "first %d.", app.folder.count);
+    else if (app.folder.read_error < 0)
+        app_toast(true, "The folder couldn't be read whole (%s): some pictures may be "
+                  "missing.", error_name(app.folder.read_error));
+}
+
+/* The window came to the front: read the folder again, cheaply, and show
+ * what changed meanwhile - pictures added, removed or rewritten by
+ * another program (audit 18 M7). Nothing happens when nothing changed,
+ * and it is done at most every two seconds. */
+static void rescan_folder(void)
+{
+    if (app.scene || app.single || app.folder.path[0] == '\0' || app.dialog != DIALOG_NONE)
+        return;
+    uint64_t now = app_now();
+    if (app.rescanned_ms != 0 && now - app.rescanned_ms < 2000)
+        return;
+    app.rescanned_ms = now;
+    struct folder fresh;
+    int changed = folder_rescan(&app.folder, &fresh, prefs.sort, prefs.descending);
+    if (changed <= 0)
+        return;                         /* the same, or unreadable: keep it */
+    char keep_name[FILE_NAME_MAX];
+    strlcpy(keep_name, app.current >= 0 ? app.folder.names[app.current] : "", sizeof keep_name);
+    int keep = app.current;
+    loader_set_folder(NULL);
+    anim_stop(&app.anim);
+    folder_free(&app.folder);
+    app.folder = fresh;
+    say_if_incomplete();
+    after_folder_change(keep_name[0] != '\0' ? keep_name : NULL, keep < 0 ? 0 : keep);
+}
+
 /* Read the folder again, showing `name` (or the same position). */
 static void reload_folder(const char *name)
 {
@@ -450,6 +489,8 @@ static void reload_folder(const char *name)
         app_toast(true, "The folder couldn't be read again: %s.", error_name(err));
     else if (folder_sort(&app.folder, prefs.sort, prefs.descending) < 0)
         app_toast(true, "There isn't enough memory to put the pictures in order.");
+    else
+        say_if_incomplete();
     after_folder_change(keep_name[0] != '\0' ? keep_name : NULL, keep);
 }
 
@@ -480,7 +521,7 @@ static void sort_folder(int key, bool descending)
 /* Start animating the shown GIF once its first frame is decoded. */
 static void maybe_animate(void)
 {
-    if (app.anim.active || app.current < 0 || app.scene)
+    if (app.anim.active || anim_loading(&app.anim) || app.current < 0 || app.scene)
         return;
     const struct picture *p = app_picture();
     if (p == NULL || p->info.format != GFX_FORMAT_GIF || p->info.frame_count < 2)
@@ -501,6 +542,14 @@ static void delete_confirmed(void)
     int index = app.current;
     if (index < 0)
         return;
+    /* What the dialog named, or nothing: the slideshow pauses under a
+     * dialog, but the folder can still change (a file renamed or removed
+     * elsewhere makes the indexes move). */
+    if (index != app.delete_index || strcmp(app.path, app.delete_path) != 0) {
+        show_message("Nothing was deleted", "The picture shown changed while you were asked, "
+                     "so nothing was deleted. Press Delete again to delete this one.");
+        return;
+    }
     anim_stop(&app.anim);
     if (!action_delete(app.path, message, sizeof message)) {
         show_message("Can't delete", message);
@@ -629,6 +678,8 @@ static void command_delete(void)
                  "%s will be deleted for good: there is no Trash to keep it in.",
                  path_name(app.path));
     app.dialog = DIALOG_DELETE;
+    app.delete_index = app.current;
+    strlcpy(app.delete_path, app.path, sizeof app.delete_path);
     app.menu_open = false;
     app.menu_title = -1;
     app.generation++;
@@ -1161,6 +1212,10 @@ static void on_tick(void)
     }
     if (anim_tick(&app.anim, uptime_ms()))
         invalidate();
+    /* A dialog pauses the slideshow (audit 18 M1): the picture it asks
+     * about stays shown, and gets its full time once it closes. */
+    if (app.dialog != DIALOG_NONE && app.slideshow && app.slideshow_next != UINT64_MAX)
+        app.slideshow_next = now + (uint64_t)prefs.slideshow_seconds * 1000;
     /* A slideshow skips what can't be shown, quickly (unless nothing can). */
     static int failed_in_a_row;
     if (app.slideshow && app.slideshow_next != UINT64_MAX) {
@@ -1407,6 +1462,10 @@ static void update(kui_app *a, void *state, const struct kui_msg *m, void *user)
         if (m->what == KUI_WHAT_FRAME && m->source == KUI_SOURCE_PROGRAM)
             zoom_step();
         break;
+    case PM_SHOWN:
+        if (m->source == KUI_SOURCE_PROGRAM && m->value == 1)
+            rescan_folder();
+        break;
     default:
         break;
     }
@@ -1430,7 +1489,7 @@ struct kui_app_def photos_app_def(void)
         .size = sizeof(struct kui_app_def), .title = APP_NAME, .icon = "image",
         .width = WINDOW_W, .height = WINDOW_H, .resizable = true, .view = photos_view,
         .update = update, .close_msg = PM_CLOSE, .keys_msg = PM_KEYS, .setup = setup,
-        .choices_msg = PM_CHOICES,
+        .choices_msg = PM_CHOICES, .shown_msg = PM_SHOWN,
     };
 }
 
@@ -1648,6 +1707,8 @@ int main(int argc, char **argv)
     }
     if (app.current < 0 && app.folder.count > 0)
         app.current = 0;
+    say_if_incomplete();
+    app.rescanned_ms = app_now();       /* just read: no re-scan on showing */
     app.shown_stale = true;
     loader_init("imgview");
     loader_set_folder(&app.folder);
