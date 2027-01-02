@@ -175,6 +175,49 @@ static void reveal(long i)
         kui_list_reveal(kui_app_ui(app.kapp), view_list_id(), (uint32_t)i);
 }
 
+/*
+ * WOULD OPEN RUN A PROGRAM? (audit 18 F1)
+ * The view marks Open as the person's when a selected item would run as
+ * a program, and asks every frame. Walking a 100 000-item selection per
+ * frame, and reading every extensionless file's first bytes on the UI
+ * thread when it changed, froze the window. So the selection keeps two
+ * counts as it changes (set_selected, build_view): items that surely run
+ * (a program, a shortcut to one) and items whose bytes decide (a file
+ * whose name gives no type, K1458). The answer is then read off the
+ * counts; only when it hangs on bytes are they read - here for a few
+ * (SNIFF_HERE_MAX), else by a kui task, the mark staying the person's
+ * until the task says otherwise (never an agent's by a guess). Once per
+ * selection (selection_gen), not per frame. open_file's gate checks
+ * every item again as it opens; this is only the mark.
+ */
+#define SNIFF_HERE_MAX 8
+static uint64_t selection_gen = 1;      /* changes with every selection change */
+static size_t selected_runs;            /* selected items that surely run      */
+static size_t selected_unsure;          /* ... whose bytes decide              */
+
+/* 2: it runs (a program, a shortcut to one); 1: its bytes decide; 0: it
+ * doesn't. Nothing in the Trash runs (F13). */
+static int run_class(const struct item *it)
+{
+    if (app.in_trash || it->kind == KIND_FOLDER)
+        return 0;
+    if (it->kind == KIND_PROGRAM)
+        return 2;
+    if (it->kind == KIND_SHORTCUT)
+        return item_shortcut_kind(it) == KIND_PROGRAM ? 2 : 0;
+    if (it->kind != KIND_FILE)
+        return 0;
+    return default_type_of(item_name(&app.list, it), KIND_FILE) == DT_OTHER ? 1 : 0;
+}
+
+static void count_run_class(const struct item *it, bool add)
+{
+    int c = run_class(it);
+    size_t *n = c == 2 ? &selected_runs : c == 1 ? &selected_unsure : NULL;
+    if (n != NULL)
+        *n = add ? *n + 1 : *n - 1;
+}
+
 void set_selected(long i, bool on)
 {
     if (i < 0 || i >= (long)app.list.count) {
@@ -186,6 +229,8 @@ void set_selected(long i, bool on)
     if (it->selected == on)
         return;
     it->selected = on;
+    selection_gen++;
+    count_run_class(it, on);
     if (on) {
         app.selected++;
         app.selected_bytes += it->size;
@@ -753,10 +798,13 @@ static void build_view(void)
     }
     app.selected = 0;
     app.selected_bytes = 0;
+    selected_runs = selected_unsure = 0;
+    selection_gen++;
     for (size_t i = 0; i < app.list.count; i++)
         if (app.list.items[i].selected) {
             app.selected++;
             app.selected_bytes += app.list.items[i].size;
+            count_run_class(&app.list.items[i], true);
         }
     view_listing_changed();
 }
@@ -816,8 +864,17 @@ void search_set(const char *text, size_t length)
 static int64_t watch_modified, watch_read_at;
 static bool watch_valid;
 
-static void watch_remember(void)
+/* `read`: the read that gave the listing, with the folder's time as it
+ * was BEFORE the read (audit 18 F4; a change during a long read is then
+ * seen). NULL (a page made here, a scene): the time now. */
+static void watch_remember(const struct folder_read *read)
 {
+    if (read != NULL && strcmp(read->shown, full.path) == 0) {
+        watch_valid = app.mode == MODE_FOLDER && read->time_valid;
+        watch_modified = watch_valid ? read->modified : 0;
+        watch_read_at = read->read_at;
+        return;
+    }
     struct file_info info;
     watch_valid = app.mode == MODE_FOLDER && file_stat(full.path, &info) == 0;
     watch_modified = watch_valid ? info.modified : 0;
@@ -847,6 +904,15 @@ bool folder_changed_outside(void)
              !folder_time_unsure(watch_modified, watch_read_at, now));
 }
 
+bool folder_needs_reading(void)
+{
+    if (app.scene)
+        return false;
+    if (app.mode != MODE_FOLDER || !watch_valid)
+        return true;
+    return folder_changed_outside();
+}
+
 uint64_t files_last_load(void)
 {
     return last_load;
@@ -854,8 +920,10 @@ uint64_t files_last_load(void)
 
 /* Replace the shown listing with `fresh` (taking it over): reset the
  * view state, filter, sort, update everything that depends on it.
- * `same_folder`: the folder shown, read again (it keeps its scroll). */
-static void install_listing(struct listing *fresh, bool same_folder)
+ * `same_folder`: the folder shown, read again (it keeps its scroll).
+ * `read`: the read it came from (its folder time), or NULL. */
+static void install_listing(struct listing *fresh, bool same_folder,
+                            const struct folder_read *read)
 {
     listing_free(&app.list);            /* first: it borrows full's names */
     listing_free(&full);
@@ -887,7 +955,7 @@ static void install_listing(struct listing *fresh, bool same_folder)
     if (!same_folder)
         reveal(0);                      /* a new folder starts at its top */
     if (!app.scene)                     /* a made-up folder: nothing to watch */
-        watch_remember();
+        watch_remember(read);
     if (!app.scene && !app.headless)    /* (the crash note is the person's) */
         files_showing(full.path);
 }
@@ -1096,7 +1164,7 @@ static void finish_go(struct load *l, int err)
         forward_count = 0;
     }
     bool same = strcmp(app.list.path, l->read.path) == 0;
-    install_listing(&l->read.listing, same);
+    install_listing(&l->read.listing, same, &l->read);
     after_load();
     if (l->select[0] != '\0') {
         const char *names[1] = { l->select };
@@ -1130,7 +1198,7 @@ static void finish_history(struct load *l, int err)
     bool was_child = app.mode == MODE_FOLDER && mode_of(l->read.path) == MODE_FOLDER &&
                      path_is_within(app.list.path, l->read.path) &&
                      strcmp(app.list.path, l->read.path) != 0;
-    install_listing(&l->read.listing, false);
+    install_listing(&l->read.listing, false, &l->read);
     after_load();
     /* Going back up to a parent: select the folder we came from. */
     if (was_child) {
@@ -1161,7 +1229,7 @@ static void finish_reload(struct load *l, int err)
     if (l->read.first_error < 0) {
         files_log("%s can't be listed any more (%s): showing %s", l->read.path,
                   error_name(l->read.first_error), l->read.shown);
-        install_listing(&l->read.listing, false);
+        install_listing(&l->read.listing, false, &l->read);
         after_load();
         snprintf(message, sizeof message, "%.300s can't be opened any more (it was deleted "
                  "or its drive was removed). Showing %.300s instead.", l->read.path,
@@ -1196,7 +1264,7 @@ static void finish_reload(struct load *l, int err)
             names[i] = kept[i];
     }
     bool same = strcmp(app.list.path, l->read.listing.path) == 0;
-    install_listing(&l->read.listing, same);
+    install_listing(&l->read.listing, same, &l->read);
     after_load();
     select_names(names, keep_count, focus_name[0] != '\0' ? focus_name : NULL);
     if (kept != l->names)
@@ -1658,14 +1726,14 @@ bool item_runs_itself(long index)
     if (index < 0 || index >= (long)app.list.count)
         return false;
     const struct item *it = &app.list.items[index];
-    if (it->kind == KIND_FOLDER)
+    if (it->kind == KIND_FOLDER || app.in_trash)    /* nothing in the Trash runs (F13) */
         return false;
     if (it->kind == KIND_PROGRAM)
         return true;
     if (it->kind == KIND_SHORTCUT) {
         /* Its target decides (the listing read its kind); a target that
          * holds a program by its bytes is caught by open_file's gate. */
-        return !app.in_trash && item_shortcut_kind(it) == KIND_PROGRAM;
+        return item_shortcut_kind(it) == KIND_PROGRAM;
     }
     static char known_path[FILE_PATH_MAX];
     static uint64_t known_size;
@@ -1689,6 +1757,13 @@ bool item_runs_itself(long index)
 static bool open_file(const char *path, enum item_kind kind)
 {
     const char *name = path_name(path);
+    /* Nothing in the Trash is opened - a program neither (audit 18 F13:
+     * it was run before this check), before its bytes are even read. */
+    if (app.in_trash) {
+        dialog_message("In the Trash", "Files in the Trash can't be opened. Restore it first "
+                       "(right-click, Restore).");
+        return false;
+    }
     /* default_apps.c: the person's default app for the type (Settings >
      * Apps > Default apps), the same choice the desktop opens with */
     struct open_command cmd;
@@ -1704,11 +1779,6 @@ static bool open_file(const char *path, enum item_kind kind)
         if (agent_refused(what))
             return false;
         return launch_with(path, NULL, NULL, name);
-    }
-    if (app.in_trash) {
-        dialog_message("In the Trash", "Files in the Trash can't be opened. Restore it first "
-                       "(right-click, Restore).");
-        return false;
     }
     remember_recent(path);
     if (cmd.fell_back && !files_standalone()) {
@@ -1894,51 +1964,138 @@ void open_selected_pending(void)
         open_list_run();
 }
 
+/* The bytes of many selected files, read by a kui task (see WOULD OPEN
+ * RUN A PROGRAM above): the task owns `paths` (NUL-separated full paths)
+ * until its message came. */
+static struct {
+    uint64_t gen;                       /* the selection it is for         */
+    char    *paths;
+    size_t   count;
+    int      task;                      /* > 0 while it runs               */
+    bool     known, answer;             /* the answer for `gen`            */
+} sniff;
+
+static int64_t sniff_work(void *data, const kui_task *task)
+{
+    (void)data;                         /* (sniff's paths: the task's now) */
+    const char *p = sniff.paths;
+    for (size_t k = 0; k < sniff.count; k++, p += strlen(p) + 1) {
+        if (kui_task_cancelled(task))
+            return -ECANCELED;
+        if (opens_as_program(p, KIND_FILE))
+            return 1;
+    }
+    return 0;
+}
+
+/* The selected items whose bytes decide, as full paths, NUL-separated
+ * (malloc'ed; NULL: no memory). */
+static char *unsure_paths(size_t *count)
+{
+    size_t room = 4096, used = 0;
+    char *out = malloc(room);
+    *count = 0;
+    char path[FILE_PATH_MAX];
+    for (size_t k = 0; out != NULL && k < app.list.count; k++) {
+        const struct item *it = &app.list.items[k];
+        if (!it->selected || run_class(it) != 1 || item_path(&app.list, it, path) < 0)
+            continue;
+        size_t n = strlen(path) + 1;
+        if (used + n > room) {
+            char *bigger = realloc(out, room * 2 + n);
+            if (bigger == NULL) {
+                free(out);
+                return NULL;
+            }
+            out = bigger;
+            room = room * 2 + n;
+        }
+        memcpy(out + used, path, n);
+        used += n;
+        (*count)++;
+    }
+    return out;
+}
+
+/* MSG_SNIFFED: the task said (.value 1: one is a program, 0: none). */
+void selection_sniffed(const struct kui_msg *m)
+{
+    if (sniff.task <= 0 || (int)m->last != sniff.task)
+        return;
+    sniff.task = 0;
+    free(sniff.paths);
+    sniff.paths = NULL;
+    if (m->value >= 0 && sniff.gen == selection_gen) {
+        sniff.known = true;
+        sniff.answer = m->value > 0;
+    }
+}
+
+/* The window went (its tasks with it: kui_app_destroy waited for them). */
+static void sniff_forget(void)
+{
+    free(sniff.paths);
+    memset(&sniff, 0, sizeof sniff);
+}
+
 /* Is any selected item one that would run as a program? (The view asks
- * every frame, to mark Open as the person's; the answer is kept until
- * the selection, a name, a size or a time changes - opens_as_program
- * reads each file's start. open_selected never relies on it.) */
+ * every frame, to mark Open as the person's: see WOULD OPEN RUN A
+ * PROGRAM. open_selected never relies on it.) */
 bool selection_runs_programs(void)
 {
     if (app.selected == 0)
         return false;
     if (app.selected == 1)
         return item_runs_itself(primary_item());
-    uint64_t print = 1469598103934665603ull;        /* FNV-1a over what counts */
-    for (const char *c = app.list.path; *c != '\0'; c++)
-        print = (print ^ (uint8_t)*c) * 1099511628211ull;
-    for (size_t k = 0; k < app.list.count; k++) {
-        const struct item *it = &app.list.items[k];
-        if (!it->selected)
-            continue;
-        const char *name = item_name(&app.list, it);
-        for (const char *c = name; *c != '\0'; c++)
-            print = (print ^ (uint8_t)*c) * 1099511628211ull;
-        print = (print ^ it->size) * 1099511628211ull;
-        print = (print ^ (uint64_t)it->modified) * 1099511628211ull;
-        print = (print ^ it->kind) * 1099511628211ull;
-    }
-    static uint64_t known_print;
-    static bool known_answer;
-    if (print == known_print && known_print != 0)
-        return known_answer;
-    bool runs = false;
-    char path[FILE_PATH_MAX];
-    for (size_t k = 0; k < app.list.count && !runs; k++) {
-        const struct item *it = &app.list.items[k];
-        if (!it->selected || it->kind == KIND_FOLDER)
-            continue;
-        if (it->kind == KIND_SHORTCUT) {
-            runs = !app.in_trash && item_shortcut_kind(it) == KIND_PROGRAM;
-            continue;
+    if (selected_runs > 0)
+        return true;
+    if (selected_unsure == 0)
+        return false;
+    if (sniff.known && sniff.gen == selection_gen)
+        return sniff.answer;
+    if (selected_unsure <= SNIFF_HERE_MAX) {
+        /* A few: read here, once for this selection. */
+        bool runs = false;
+        char path[FILE_PATH_MAX];
+        for (size_t k = 0; k < app.list.count && !runs; k++) {
+            const struct item *it = &app.list.items[k];
+            if (it->selected && run_class(it) == 1)
+                runs = item_path(&app.list, it, path) == 0 && opens_as_program(path, KIND_FILE);
         }
-        runs = it->kind == KIND_PROGRAM ||
-               (item_path(&app.list, it, path) == 0 &&
-                opens_as_program(path, (enum item_kind)it->kind));
+        sniff.gen = selection_gen;
+        sniff.known = true;
+        sniff.answer = runs;
+        return runs;
     }
-    known_print = print;
-    known_answer = runs;
-    return runs;
+    /* Many: a task reads them; until it answers, the person's. One task
+     * at a time: one for an older selection is stopped, and the next
+     * frame after its message starts one for this. */
+    if (sniff.task > 0) {
+        if (sniff.gen != selection_gen)
+            kui_task_cancel(app.kapp, sniff.task);
+        return true;
+    }
+    /* The paths are set before the task starts (the worker reads only
+     * them, and only until its message comes). */
+    sniff.paths = unsure_paths(&sniff.count);
+    sniff.gen = selection_gen;
+    sniff.known = false;
+    int id = sniff.paths == NULL ? -ENOMEM
+           : app.kapp == NULL ? -ENOSYS
+           : kui_task_start(app.kapp, MSG_SNIFFED, sniff_work, NULL);
+    if (id > 0) {
+        sniff.task = id;
+    } else {
+        free(sniff.paths);
+        sniff.paths = NULL;
+        static uint64_t logged_gen;
+        if (logged_gen != selection_gen) {
+            files_log("can't look at %lu selected files for programs (%s): Open stays "
+                      "the person's", (unsigned long)selected_unsure, error_name(id));
+            logged_gen = selection_gen;
+        }
+    }
+    return true;
 }
 
 /* Open (Enter, double-click, the menu's Open) with the selection: one
@@ -2123,6 +2280,62 @@ void install_app(void)
         set_status("Opening the install window.", false);
 }
 
+/* The self-test's random bytes for the list's name (NULL: the kernel's,
+ * socket_random). */
+int (*files_test_random)(void *out, size_t size);
+
+/*
+ * Compress's list file (audit 18 F10): one path per line, for Kondensar's
+ * `--compress-list`. Made in `folder` (/tmp) under a name no other
+ * program can guess (16 random hex digits; the pid, time and try number
+ * while the generator isn't seeded yet), EXCLUSIVE and NOFOLLOW - a name
+ * made first, or a link planted there, is never written through: another
+ * name is tried - and PRIVATE (0600: the person's paths are theirs to
+ * read). A path with a line break would be read back as two paths: it is
+ * refused before anything is written (-EINVAL, its index in *bad). Its
+ * name into out[size]; 0 or an error (nothing left behind).
+ */
+int compress_list_write(const char *folder, char (*paths)[FILE_PATH_MAX], size_t count,
+                        size_t *bad, char *out, size_t size)
+{
+    out[0] = '\0';
+    for (size_t k = 0; k < count; k++)
+        if (strchr(paths[k], '\n') != NULL || strchr(paths[k], '\r') != NULL) {
+            *bad = k;
+            return -EINVAL;
+        }
+    int h = -EEXIST;
+    for (int attempt = 0; attempt < 8 && h == -EEXIST; attempt++) {
+        uint8_t r[8];
+        int got = files_test_random != NULL ? files_test_random(r, sizeof r)
+                                            : socket_random(r, sizeof r);
+        if (got == 0)
+            snprintf(out, size, "%s/kondensar-list-%02x%02x%02x%02x%02x%02x%02x%02x.txt",
+                     folder, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        else
+            snprintf(out, size, "%s/kondensar-list-%ld-%lu-%d.txt", folder, (long)getpid(),
+                     (unsigned long)uptime_ms(), attempt);
+        h = file_open(out, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW |
+                               FILE_PRIVATE);
+        if (h == -ELOOP)
+            h = -EEXIST;                /* a link planted there: another name */
+    }
+    if (h < 0) {
+        out[0] = '\0';
+        return h;
+    }
+    bool ok = true;
+    for (size_t k = 0; k < count && ok; k++)
+        ok = file_write(h, paths[k], strlen(paths[k])) >= 0 && file_write(h, "\n", 1) == 1;
+    ok = handle_close(h) == 0 && ok;
+    if (!ok) {
+        file_delete(out);
+        out[0] = '\0';
+        return -EIO;
+    }
+    return 0;
+}
+
 /* "Compress...": the Kondensar window, its Create page filled in with
  * the selection. More than fits on a command line goes in a list file
  * (`--compress-list FILE`, which the window reads and deletes). */
@@ -2148,19 +2361,22 @@ void kondensar_compress(void)
     fits = fits && bytes + 64 < SPAWN_MAX_ARG_BYTES;
     char list[FILE_PATH_MAX];
     if (!fits) {
-        snprintf(list, sizeof list, "/tmp/kondensar-list-%ld-%lu.txt", (long)getpid(),
-                 (unsigned long)uptime_ms());
-        int h = file_open(list, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
-        bool ok = h >= 0;
-        for (size_t k = 0; k < count && ok; k++)
-            ok = file_write(h, paths[k], strlen(paths[k])) >= 0 && file_write(h, "\n", 1) == 1;
-        if (h >= 0)
-            ok = handle_close(h) == 0 && ok;
-        if (!ok) {
-            file_delete(list);
+        size_t bad = 0;
+        int err = compress_list_write("/tmp", paths, count, &bad, list, sizeof list);
+        if (err < 0) {
+            char message[DIALOG_TEXT_MAX];
+            if (err == -EINVAL)
+                snprintf(message, sizeof message, "\"%.300s\" has a line break in its name, "
+                         "and this many items go to Kondensar as a list of one name per "
+                         "line. Rename it, or compress it with fewer items at once.",
+                         path_name(paths[bad]));
+            else
+                snprintf(message, sizeof message, "The list of what to compress couldn't be "
+                         "written to /tmp: %s.", error_name(err));
+            files_log("Compress of %lu items: no list (%s)", (unsigned long)count,
+                      error_name(err));
             free(paths);
-            dialog_message("Can't compress", "The list of what to compress couldn't be "
-                           "written to /tmp.");
+            dialog_message("Can't compress", message);
             return;
         }
         argc = 0;
@@ -2186,7 +2402,16 @@ void kondensar_compress(void)
 void files_scene_install(struct listing *fresh)
 {
     bool same = strcmp(app.list.path, fresh->path) == 0;
-    install_listing(fresh, same);
+    install_listing(fresh, same, NULL);
+    after_load();
+}
+
+/* The self-test's: a folder read done by hand (folder_read_work), put in
+ * as a finished read is - its folder time included. */
+void files_test_install_read(struct folder_read *read)
+{
+    bool same = strcmp(app.list.path, read->listing.path) == 0;
+    install_listing(&read->listing, same, read);
     after_load();
 }
 
@@ -2227,6 +2452,7 @@ void files_scene_clear(void)
     status_timer = load_timer = children_timer = 0;   /* (the app's: gone with it) */
     load_line[0] = '\0';
     watch_valid = false;
+    sniff_forget();
 }
 
 /* ----------------------------------------------------------- settings -- */
@@ -2422,8 +2648,9 @@ int main(int argc, char **argv)
         golden_set_output(argv[3]);
         return files_selftest();
     }
-    if (argc == 3 && strcmp(argv[1], "--selftest-crash") == 0)
-        return files_selftest_crash(argv[2]);
+    if (argc >= 3 && argc <= 5 && strcmp(argv[1], "--selftest-crash") == 0)
+        return files_selftest_crash(argv[2], argc >= 4 ? argv[3] : NULL,
+                                    argc >= 5 ? argv[4] : NULL);
     if (argc == 3 && strcmp(argv[1], "--selftest-case") == 0)
         return files_selftest_case(argv[2]);
     if (argc == 3 && strcmp(argv[1], "--selftest-links") == 0)
@@ -2477,13 +2704,17 @@ int main(int argc, char **argv)
     /* The last Files crashed (log.c left a note): say so, and - unless a
      * folder was asked for - open the folder it showed. */
     static char crashed[FILE_PATH_MAX];
-    if (files_crash_note(crashed, sizeof crashed)) {
-        files_log("starting again after a crash (it showed %s)",
-                  crashed[0] != '\0' ? crashed : "nothing yet");
+    bool again = false;
+    if (files_crash_note(crashed, sizeof crashed, &again)) {
+        files_log("starting again after a crash (it showed %s)%s",
+                  crashed[0] != '\0' ? crashed : "nothing yet",
+                  again ? ": it crashed there twice in a row, so it isn't opened again" : "");
         struct file_info info;
-        if (argc == 1 && crashed[0] == '/' && file_stat(crashed, &info) == 0 &&
-            info.type == FILE_TYPE_DIR)
+        if (argc == 1 && !again && crashed[0] == '/' && file_stat(crashed, &info) == 0 &&
+            info.type == FILE_TYPE_DIR) {
             strlcpy(start_path, crashed, sizeof start_path);
+            files_crash_reopened(crashed);
+        }
         crashed_in = crashed;
     }
     int code = run();

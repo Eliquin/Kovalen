@@ -124,11 +124,36 @@ static void batch_progress(void *arg, const struct tx_progress *p, uint64_t befo
                      : p->op == TJ_DELETE ? "Deleting" : p->op == TJ_MOVE ? "Moving" : "Copying";
     mutex_lock(&job->lock);
     strlcpy(job->progress.verb, verb, sizeof job->progress.verb);
-    strlcpy(job->progress.current, p->title, sizeof job->progress.current);
+    /* The item worked on, as transferk names it (batch_current, K930);
+     * until it can be named, the job's title ("photos and 3 more"): what
+     * the person picked, never a guess. */
+    if (!job->progress.current_named)
+        strlcpy(job->progress.current, p->title, sizeof job->progress.current);
     job->progress.files = before_items + p->items_done;
     job->progress.bytes = before_bytes + p->bytes_done;
     if (!job->total_counted)            /* a counted total (check_room) stays */
         job->progress.total = before_bytes + p->bytes_total;
+    mutex_unlock(&job->lock);
+}
+
+/* The file or folder transferk works on now, by name (the batch library
+ * looks it up, at most four times a second: docs/TRANSFERS.md 14c, as the
+ * desktop's copy box): the status bar says "Copying report.pdf", not the
+ * job's title (K930). "" - it can't be told - gives the title back. */
+static void batch_current(void *arg, uint32_t item, const char *name)
+{
+    struct file_job *job = arg;
+    (void)item;
+    mutex_lock(&job->lock);
+    job->progress.current_named = name[0] != '\0';
+    if (name[0] != '\0') {
+        strlcpy(job->progress.current, name, sizeof job->progress.current);
+        /* A name from the disk, for one status line: no control
+         * characters (a name with a line break). */
+        for (char *c = job->progress.current; *c != '\0'; c++)
+            if ((unsigned char)*c < 0x20 || *c == 0x7f)
+                *c = '?';
+    }
     mutex_unlock(&job->lock);
 }
 
@@ -158,7 +183,8 @@ static void run_items(struct file_job *job, struct tc_client *c, struct tb_item 
                       size_t count)
 {
     struct tb_batch b = { .items = items, .count = count, .on_progress = batch_progress,
-                          .cancelled = batch_cancelled, .note = batch_note, .arg = job };
+                          .on_current = batch_current, .cancelled = batch_cancelled,
+                          .note = batch_note, .arg = job };
     int err = tb_run(c, &b);
     if (err == -ENOMEM)
         note(job, "Files", "not enough memory to ask for the work");

@@ -482,6 +482,7 @@ static void handle(kui_app *a, const struct kui_msg *m)
     case MSG_JOB_TICK:     job_tick(); break;
     case MSG_COUNTED:      counted(m); break;
     case MSG_EJECTED:      ejected(m); break;
+    case MSG_SNIFFED:      selection_sniffed(m); break;
     case MSG_WATCH:        watch_tick(); break;
     case MSG_STATUS_TICK:  status_tick(); break;
     case MSG_CHILDREN:     children_tick(); break;
@@ -493,10 +494,14 @@ static void handle(kui_app *a, const struct kui_msg *m)
                    !app.scene) {
             /* Coming back to the window: things may have changed meanwhile
              * (a program saved a file, a folder was deleted, another window
-             * starred something). Cheap to check, so check. */
+             * starred something). The settings and stars are cheap to read
+             * again; the folder is read again only when its time says it
+             * changed (audit 18 F3: every Alt+Tab back re-read a 100 000-
+             * entry folder, its selection and scroll rebuilt). */
             settings_refresh(files_prefs);
             load_starred();
-            reload(NULL, 0);
+            if (folder_needs_reading())
+                reload(NULL, 0);
         }
         break;
     default:

@@ -198,6 +198,15 @@ static inline const char *item_name(const struct listing *l, const struct item *
     return l->names + it->name;
 }
 
+/* Is the item hidden - by the file system's hidden attribute (FAT, exFAT,
+ * NTFS) or by a leading dot? One rule for everything that says so: the
+ * window greys such items, `files --json` says "hidden", so a person and
+ * an agent see the same state (audit 18 F14). */
+static inline bool item_is_hidden(const struct listing *l, const struct item *it)
+{
+    return (it->attributes & FILE_ATTR_HIDDEN) != 0 || item_name(l, it)[0] == '.';
+}
+
 /* Read folder `path` (canonical) into a fresh listing (`out` must be
  * zeroed or freed). 0, or a negative error with `out` left empty:
  * -ENOENT, -ENOTDIR, -ENOMEM (thousands of entries and no memory)... */

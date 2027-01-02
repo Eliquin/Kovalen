@@ -106,7 +106,7 @@ static void write_item(struct command *c, const struct listing *l, const struct 
         json_int(c, "modified", it->modified);
     else
         json_null(c, "modified");
-    json_bool(c, "hidden", name[0] == '.');
+    json_bool(c, "hidden", item_is_hidden(l, it));      /* as the window greys it */
     json_bool(c, "read_only", (it->attributes & FILE_ATTR_READ_ONLY) != 0);
     if (path != NULL)
         json_string(c, "path", path);

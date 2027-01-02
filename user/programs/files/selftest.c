@@ -750,7 +750,16 @@ static void test_volumes(void)
     struct fs_info nvme = fake_fs("fat32", "", "nvme0p1", 32ull << 30, 16ull << 30);
     struct fs_info boot = fake_fs("bootfs", "", "", 4u << 20, 0);
     boot.read_only = 1;
+    /* /dev (devfs: no disk, no size) sorts before /disk0 (audit 18 F5):
+     * no drive, and the real disk keeps the plain name. */
+    struct fs_info devfs = fake_fs("devfs", "", "", 0, 0);
+    struct fs_info other = fake_fs("procfs", "", "", 0, 0);
+    CHECK(volume_is_pseudo(&devfs) && volume_is_pseudo(&other) && !volume_is_pseudo(&ram) &&
+          !volume_is_pseudo(&boot) && !volume_is_pseudo(&sata),
+          "devfs and other diskless file systems aren't drives; memory, boot files, disks are");
     n = volumes_add(list, n, MAX_VOLUMES, "/", &ram);
+    n = volumes_add(list, n, MAX_VOLUMES, "/dev", &devfs);
+    n = volumes_add(list, n, MAX_VOLUMES, "/proc", &other);
     n = volumes_add(list, n, MAX_VOLUMES, "/tmp", &ram2);       /* the same RAM           */
     n = volumes_add(list, n, MAX_VOLUMES, "/home", &sata);      /* a bind folder...       */
     n = volumes_add(list, n, MAX_VOLUMES, "/disk0", &sata);     /* ...of this disk        */
@@ -792,6 +801,10 @@ static void test_volumes(void)
     n = volumes_scan(list, MAX_VOLUMES);
     CHECK(n >= 1 && list[0].name[0] != '\0', "scan: %d volumes", n);
     CHECK(volume_holding(list, n, "/tmp") >= 0, "a volume holds /tmp");
+    bool dev_listed = false;
+    for (int i = 0; i < n; i++)
+        dev_listed |= strcmp(list[i].path, "/dev") == 0;
+    CHECK(!dev_listed, "the real scan doesn't list /dev as a drive");
 }
 
 /* ------------------------------------- drives: eject, unmount, mount -- */
@@ -1285,13 +1298,43 @@ static void test_log(void)
               "the crash's line names the folder and what it did: '%s'", first);
         file_delete(log);
     }
+
+    /* The crash note (audit 18 F8): a crash leaves the folder to start
+     * in; a Files started there after a crash that crashes there again
+     * marks it "again", and the next start doesn't open it (no crash at
+     * every start). A crash elsewhere after such a start is a first one. */
+    char note[FILE_PATH_MAX];
+    strlcpy(note, at("crash.note"), sizeof note);
+    static const char *const reopened_in[3] = { NULL, "/selftest/crash-folder",
+                                                "/selftest/another-folder" };
+    static const bool want_again[3] = { false, true, false };
+    for (int k = 0; k < 3; k++) {
+        const char *cargv[5] = { "files", "--selftest-crash", log, note, reopened_in[k] };
+        int64_t cpid = spawn("files", cargv, reopened_in[k] != NULL ? 5 : 4);
+        int code = 0;
+        if (cpid > 0)
+            wait_child(cpid, &code);
+        files_recover_use(note);
+        char folder[FILE_PATH_MAX] = "";
+        bool again = !want_again[k];
+        bool noted = files_crash_note(folder, sizeof folder, &again);
+        files_recover_use(NULL);
+        CHECK(cpid > 0 && EXIT_IS_CRASH(code) && noted &&
+              strcmp(folder, "/selftest/crash-folder") == 0 && again == want_again[k] &&
+              !exists(note), "crash %d: the note says %s%s (want again=%d)", k, folder,
+              again ? ", again" : "", want_again[k]);
+        file_delete(log);
+    }
     files_log_use(NULL, false);
 }
 
 /* For test_log: crash, with the guard on, logging to `log`. */
-int files_selftest_crash(const char *log)
+int files_selftest_crash(const char *log, const char *note, const char *reopened)
 {
     files_log_use(log, true);
+    files_recover_use(note);            /* NULL: no note (the self-test's log) */
+    if (reopened != NULL)
+        files_crash_reopened(reopened); /* as if started there after a crash */
     files_crash_guard();
     files_showing("/selftest/crash-folder");
     files_activity("crashing on purpose");
@@ -1748,6 +1791,94 @@ static void test_jobs(void)
     report_init(&r);
     delete_tree(at("jobs"), &r, NULL);
     CHECK(!exists(at("jobs")), "removed the jobs' tree");
+}
+
+/* K930: a job's status line names the item transferk works on ("Copying
+ * item-0412.txt"), as the desktop's copy box does (docs/TRANSFERS.md 14c),
+ * never only the job's title ("many"). The job runs on a thread of its own
+ * (as the window's kui task would); this thread reads its progress every
+ * 2 ms. Many small files: transferk names an item at most four times a
+ * second, so the copy must last a while. */
+static int job_thread(void *data)
+{
+    return (int)file_job_run(data);
+}
+
+static bool item_name_like(const char *name, int many)
+{
+    if (strlen(name) != 13 || strncmp(name, "item-", 5) != 0 || strcmp(name + 9, ".txt") != 0)
+        return false;
+    int number = 0;
+    for (int k = 5; k < 9; k++) {
+        if (name[k] < '0' || name[k] > '9')
+            return false;
+        number = number * 10 + (name[k] - '0');
+    }
+    return number < many;
+}
+
+static void test_job_current_name(void)
+{
+    enum { MANY = 800 };
+    CHECK(tk_pid > 0, "a transferk for the named job");
+    if (tk_pid <= 0)
+        return;
+    char many[FILE_PATH_MAX];
+    strlcpy(many, at("named/many"), sizeof many);
+    bool made = dir_create(at("named")) == 0 && dir_create(many) == 0 &&
+                dir_create(at("named/out")) == 0;
+    for (int i = 0; i < MANY && made; i++) {
+        char item[FILE_PATH_MAX];
+        snprintf(item, sizeof item, "%s/item-%04d.txt", many, i);
+        made = write_file(item, "12345678", 8) == 0;
+    }
+    CHECK(made, "make %d small files to copy", MANY);
+    struct file_job *j = made ? transfer_job(many, at("named/out"), false) : NULL;
+    thread_t t;
+    int err = j != NULL ? thread_create(&t, job_thread, j) : -ENOMEM;
+    CHECK(err == 0, "run the job on a thread: %s", error_name(err));
+    if (err == 0) {
+        unsigned named = 0, title = 0, wrong = 0;
+        char bad[FILE_NAME_MAX] = "";
+        uint64_t began = uptime_ms();
+        int code = -ETIMEDOUT;
+        bool joined = false;
+        while (!joined) {
+            int w = thread_join_timeout(t, &code, 2);
+            if (w != -ETIMEDOUT && w != -EINTR) {
+                joined = true;
+                break;
+            }
+            if (uptime_ms() - began >= 120000) {      /* stuck: stop it, then wait */
+                file_job_cancel(j);
+                thread_join(t, &code);
+                code = -ETIMEDOUT;
+                break;
+            }
+            struct file_job_progress p;
+            file_job_progress(j, &p);
+            if (p.current[0] == '\0' || strcmp(p.verb, "Copying") != 0)
+                continue;
+            if (item_name_like(p.current, MANY))
+                named++;
+            else if (strcmp(p.current, "many") == 0)
+                title++;
+            else {
+                wrong++;
+                strlcpy(bad, p.current, sizeof bad);
+            }
+        }
+        printf("files selftest: %d files copied in %lu ms; an item named %u times, the "
+               "title %u times\n", MANY, (unsigned long)(uptime_ms() - began), named, title);
+        CHECK(code == 0 && j->done[0], "the named job copied: %s", error_name(code));
+        CHECK(named > 0 && wrong == 0, "the status names the item worked on (K930): %u "
+              "named, %u the title, %u other (%s)", named, title, wrong, bad);
+    }
+    file_job_free(j);
+    struct op_report r;
+    report_init(&r);
+    delete_tree(at("named"), &r, NULL);
+    CHECK(!exists(at("named")), "removed the named job's tree");
 }
 
 /* --------------------------------------------------- the window (TK7) -- */
@@ -2708,6 +2839,290 @@ static void test_window_files(void)
     CHECK(!exists(at("win")), "removed the window's folder");
 }
 
+/* ---------------------------------------------- audit 18's findings -- */
+
+static bool holds(const char *path, const char *text);
+
+/* A folder's (or file's) modification time, set to `when` (Unix seconds). */
+static int set_modified(const char *path, int64_t when)
+{
+    struct file_times t;
+    memset(&t, 0, sizeof t);
+    t.accessed_ns = FILE_TIME_OMIT;
+    t.modified = when;
+    return (int)syscall5(SYS_FILE_TIMES, FILE_TIMES_SET, (uint64_t)path, (uint64_t)&t, 0, 0);
+}
+
+static int64_t unix_now(void)
+{
+    int64_t now = 0;
+    unix_time(&now);
+    return now;
+}
+
+/* New file: another program makes the name just before Files creates it. */
+static void make_theirs(const char *path)
+{
+    write_file(path, "theirs", 6);
+}
+
+/* A selection's random bytes: all 0x00, then all 0x01, ... */
+static unsigned random_calls;
+static int counting_random(void *out, size_t size)
+{
+    memset(out, (int)(random_calls++ & 0xff), size);
+    return 0;
+}
+
+/* The parts without a window: the hidden rule (F14) and Compress's list
+ * (F10). */
+static void test_audit18_units(void)
+{
+    /* F14: one rule says "hidden", for the window and for --json. */
+    static char names[] = "a.txt\0.dot\0SYS.DAT";
+    struct item items[3];
+    memset(items, 0, sizeof items);
+    items[0].name = 0;
+    items[1].name = 6;
+    items[2].name = 11;
+    items[2].attributes = FILE_ATTR_HIDDEN;
+    struct listing l;
+    memset(&l, 0, sizeof l);
+    l.names = names;
+    l.items = items;
+    l.count = 3;
+    CHECK(!item_is_hidden(&l, &items[0]) && item_is_hidden(&l, &items[1]) &&
+          item_is_hidden(&l, &items[2]),
+          "hidden: by a leading dot and by the file system's attribute");
+
+    /* F10: the list is made EXCLUSIVE under a random name: a name made
+     * first is never written through (another is taken), the list is the
+     * person's alone, and a path with a line break is refused. */
+    static char paths[2][FILE_PATH_MAX];
+    strlcpy(paths[0], "/x/a", FILE_PATH_MAX);
+    strlcpy(paths[1], "/x/b", FILE_PATH_MAX);
+    char planted[FILE_PATH_MAX], list[FILE_PATH_MAX];
+    snprintf(planted, sizeof planted, "%s/kondensar-list-0000000000000000.txt", root);
+    CHECK(write_file(planted, "planted", 7) == 0, "plant the first name");
+    files_test_random = counting_random;
+    random_calls = 0;
+    size_t bad = 99;
+    int err = compress_list_write(root, paths, 2, &bad, list, sizeof list);
+    struct file_info info;
+    CHECK(err == 0 && strcmp(list, planted) != 0 && holds(planted, "planted") &&
+          holds(list, "/x/a\n/x/b\n") && file_stat(list, &info) == 0 &&
+          (info.mode & 077) == 0,
+          "the list takes another name, private: %s %s (mode %o)", error_name(err), list,
+          (unsigned)info.mode);
+    file_delete(list);
+    strlcpy(paths[1], "/x/line\nbreak", FILE_PATH_MAX);
+    random_calls = 5;
+    err = compress_list_write(root, paths, 2, &bad, list, sizeof list);
+    char fifth[FILE_PATH_MAX];
+    snprintf(fifth, sizeof fifth, "%s/kondensar-list-0505050505050505.txt", root);
+    CHECK(err == -EINVAL && bad == 1 && list[0] == '\0' && !exists(fifth),
+          "a path with a line break is refused, nothing written: %s %lu", error_name(err),
+          (unsigned long)bad);
+    files_test_random = NULL;
+    file_delete(planted);
+}
+
+/*
+ * The window on a big folder of files whose names give no type (their
+ * bytes decide whether Open runs them, K1458): Ctrl+A doesn't read them
+ * on the UI thread (F1), a drag's target is found among the items in
+ * sight only (F2), coming back to the window doesn't read the folder
+ * again when it didn't change (F3), a change made while a read ran is
+ * seen (F4); and in the same window: New file never takes over a file
+ * made meanwhile (F11), nothing in the Trash runs (F13). Timings are
+ * printed (before/after numbers for the audit).
+ */
+static void test_window_audit18(void)
+{
+    enum { BIG = 4000 };
+    char big[FILE_PATH_MAX];
+    strlcpy(big, at("big18"), sizeof big);
+    bool made = dir_create(big) == 0;
+    for (int i = 0; i < BIG && made; i++) {
+        char name[FILE_PATH_MAX];
+        snprintf(name, sizeof name, "%s/n%05d", big, i);
+        made = write_file(name, "plain", 5) == 0;
+    }
+    /* Its time well in the past: no "changed within the second" doubt. */
+    made = made && set_modified(big, unix_now() - 100) == 0;
+    CHECK(made, "make %d files without a type, the folder's time set back", BIG);
+    if (!made)
+        return;
+    /* The test's Trash (transferk's, --trash), for F13: given before the
+     * window opens, as the person's would be. */
+    bool trash = (dir_create(tk_trash) == 0 || exists(tk_trash)) &&
+                 trash_prepare(tk_trash) == 0;
+    files_use_trash(tk_trash);
+    kui_app *a = NULL;
+    int r = files_headless_open(big, &a);
+    CHECK(r == 0, "open the window on %s: %s", big, error_name(r));
+    if (r < 0) {
+        files_use_trash(NULL);
+        return;
+    }
+    kui_ui *ui = kui_app_ui(a);
+    STEP_UNTIL(a, !load_pending() && app.list.count == BIG);
+    CHECK(app.list.count == BIG, "the big folder is shown: %u", (unsigned)app.list.count);
+
+    /* F1: Ctrl+A and its frame; every one of them "may run": their bytes
+     * are read by a task, Open is the person's until it says none runs. */
+    kui_act(ui, view_list_id(), KUI_ACT_FOCUS, KUI_SOURCE_PERSON, 0);
+    uint64_t t0 = uptime_ms();
+    key_event(a, 'a', KUI_MOD_CTRL);
+    bool pending = command_person_only(CMD_OPEN);
+    uint64_t t_select = uptime_ms() - t0;
+    t0 = uptime_ms();
+    for (int k = 0; k < 20; k++)
+        step(a);
+    uint64_t t_frames = uptime_ms() - t0;
+    CHECK(app.selected == BIG && pending,
+          "Ctrl+A over %d: nothing read on the UI thread, Open the person's meanwhile: %lu "
+          "selected", BIG, (unsigned long)app.selected);
+    t0 = uptime_ms();
+    STEP_UNTIL(a, !command_person_only(CMD_OPEN));
+    uint64_t t_task = uptime_ms() - t0;
+    CHECK(!command_person_only(CMD_OPEN), "none is a program: Open is an agent's too");
+    /* A different selection asks again; one of them a program keeps it
+     * the person's. */
+    static const char elf[16] = "\x7f" "ELF" "\x02\x01\x01";
+    char prog[FILE_PATH_MAX];
+    snprintf(prog, sizeof prog, "%s/n%05d", big, BIG / 2);
+    CHECK(write_file(prog, elf, sizeof elf) == 0, "one of them a program");
+    set_selected(0, false);
+    CHECK(command_person_only(CMD_OPEN), "a changed selection: the person's until read");
+    uint64_t until = uptime_ms() + 3000;
+    while (uptime_ms() < until) {
+        sleep_ms(5);
+        step(a);
+    }
+    CHECK(command_person_only(CMD_OPEN), "with a program among them it stays the person's");
+    CHECK(write_file(prog, "plain", 5) == 0, "the program a plain file again");
+    printf("files selftest: Ctrl+A over %d files without a type: %lu ms to select and draw, "
+           "20 frames %lu ms, the bytes read off the UI thread in %lu ms\n", BIG,
+           (unsigned long)t_select, (unsigned long)t_frames, (unsigned long)t_task);
+
+    /* F2: a drop's target among the items in sight only. */
+    struct gfx_rect item0, list_rect;
+    bool rects = kui_rect_of(ui, view_item_id(0), &item0) &&
+                 kui_rect_of(ui, view_list_id(), &list_rect);
+    struct target hit = view_target_at(ui, item0.x + item0.w / 2, item0.y + item0.h / 2);
+    CHECK(rects && hit.kind == TARGET_ITEM && hit.index == 0, "the drop target is item 0: %d %ld",
+          hit.kind, hit.index);
+    t0 = uptime_ms();
+    struct target miss = { TARGET_NONE, 0 };
+    for (int k = 0; k < 2000; k++)
+        miss = view_target_at(ui, list_rect.x + 1, item0.y + item0.h / 2);  /* the padding */
+    uint64_t t_drag = uptime_ms() - t0;
+    printf("files selftest: 2000 drag-over lookups over %d items: %lu ms\n", BIG,
+           (unsigned long)t_drag);
+    CHECK(miss.kind == TARGET_FOLDER && t_drag < 1500,
+          "2000 drag-over lookups take %lu ms (the items in sight only)",
+          (unsigned long)t_drag);
+
+    /* F3: back to the window after a second: not read again while the
+     * folder's time says it didn't change; read again once it did. */
+    clear_selection();
+    sleep_ms(1100);
+    struct kui_msg shown = { .size = sizeof shown, .msg = MSG_SHOWN, .value = 1,
+                             .source = KUI_SOURCE_PERSON };
+    files_update(a, NULL, &shown, NULL);
+    CHECK(!load_pending(), "coming back to an unchanged folder doesn't read it again");
+    step(a);
+    char later[FILE_PATH_MAX];
+    snprintf(later, sizeof later, "%s/later.txt", big);
+    CHECK(write_file(later, "l", 1) == 0, "a file made elsewhere");
+    files_update(a, NULL, &shown, NULL);
+    CHECK(load_pending(), "coming back after a change reads it again");
+    STEP_UNTIL(a, !load_pending() && index_of("later.txt") >= 0);
+    CHECK(index_of("later.txt") >= 0, "the new file is shown");
+
+    /* F4: a file made while a (long) read runs: the read's own time of the
+     * folder - taken before its first entry - is what the watch keeps.
+     * The read done by hand; the change "during" it set 50 s back, well
+     * past the watch's two-second doubt. */
+    CHECK(set_modified(big, unix_now() - 100) == 0, "the folder's time back again");
+    static struct folder_read rd;
+    memset(&rd, 0, sizeof rd);
+    strlcpy(rd.path, big, sizeof rd.path);
+    int err = (int)folder_read_work(&rd, NULL);
+    char during[FILE_PATH_MAX];
+    snprintf(during, sizeof during, "%s/during.txt", big);
+    CHECK(err == 0 && rd.time_valid && write_file(during, "d", 1) == 0 &&
+          set_modified(big, unix_now() - 50) == 0, "read, then a file made 'during' it: %s",
+          error_name(err));
+    files_test_install_read(&rd);
+    CHECK(folder_changed_outside(), "the change made during the read is seen");
+    STEP_UNTIL(a, !load_pending() && index_of("during.txt") >= 0);
+    CHECK(index_of("during.txt") >= 0, "and shown after the watch's look");
+
+    /* F11: New file when another program makes the name in that moment:
+     * theirs, untouched, not recorded as ours (Undo would trash it). */
+    char undo_before[80];
+    strlcpy(undo_before, undo_label() != NULL ? undo_label() : "-", sizeof undo_before);
+    char race[FILE_PATH_MAX];
+    snprintf(race, sizeof race, "%s/race.txt", big);
+    command_run(CMD_NEW_FILE);
+    step(a);
+    CHECK(dialog_open(), "New file asks the name");
+    /* (The name's part before ".txt" is selected: typing replaces it.) */
+    kui_act_text(ui, dialog_field_id(), "race", 4, KUI_SOURCE_PERSON, 0);
+    step(a);
+    files_test_before_create = make_theirs;
+    kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    step(a);
+    files_test_before_create = NULL;
+    CHECK(dialog_open() && holds(race, "theirs") &&
+          strcmp(undo_label() != NULL ? undo_label() : "-", undo_before) == 0,
+          "a file made meanwhile is theirs: the box says so, no undo: %s, %s, race.txt %s",
+          dialog_open() ? "open" : "closed", undo_label() != NULL ? undo_label() : "-",
+          holds(race, "theirs") ? "theirs" : exists(race) ? "changed" : "missing");
+    if (dialog_open())
+        kui_act(ui, dialog_button_id(1), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+    STEP_UNTIL(a, !dialog_open());
+
+    /* F13: a program in the Trash is never run, the person's Enter
+     * neither: "restore it first". */
+    char runme[FILE_PATH_MAX], files_dir[FILE_PATH_MAX], trashed[FILE_NAME_MAX] = "";
+    snprintf(runme, sizeof runme, "%s/runme", big);
+    struct op_report rep;
+    report_init(&rep);
+    trash = trash && write_file(runme, elf, sizeof elf) == 0 &&
+            trash_put(tk_trash, runme, trashed, sizeof trashed, &rep, NULL) == 0 &&
+            trash_files_folder(tk_trash, files_dir) == 0;
+    CHECK(trash, "a program put in the Trash: %s", trashed);
+    if (trash) {
+        navigate(files_dir, true);
+        STEP_UNTIL(a, !load_pending() && strcmp(app.list.path, files_dir) == 0 &&
+                      index_of(trashed) >= 0);
+        app.scene_log[0] = '\0';
+        r = kui_act_choose(ui, view_list_id(), KUI_WHAT_ACTIVATE, index_of(trashed), 0,
+                           KUI_SOURCE_PERSON, 0);
+        step(a);
+        CHECK(r == 0 && app.in_trash && app.scene_log[0] == '\0' && dialog_open() &&
+              strcmp(dialog_title(), "In the Trash") == 0,
+              "the person's Enter on a program in the Trash runs nothing: %s [%s] %s",
+              error_name(r), app.scene_log, dialog_open() ? dialog_title() : "(no box)");
+        if (dialog_open())
+            kui_act(ui, dialog_button_id(0), KUI_ACT_PRESS, KUI_SOURCE_PERSON, 0);
+        STEP_UNTIL(a, !dialog_open());
+        char gone[FILE_PATH_MAX], note18[FILE_PATH_MAX];
+        snprintf(gone, sizeof gone, "%s/%s", files_dir, trashed);
+        snprintf(note18, sizeof note18, "%s/info/%s.trashinfo", tk_trash, trashed);
+        file_delete(gone);
+        file_delete(note18);
+    }
+    files_scene_close(a);
+    files_use_trash(NULL);
+    report_init(&rep);
+    delete_tree(big, &rep, NULL);
+    CHECK(!exists(big), "removed the big folder");
+}
+
 /* Shortcuts (fileops/shortcut.c): made, named, listed with their
  * target's kind, opened as their target, broken ones said so, hostile
  * ones refused; then in the window: Create shortcut, Enter on one, its
@@ -3087,10 +3502,13 @@ int files_selftest(void)
         test_links(NULL);
         test_drops();
         test_jobs();
+        test_job_current_name();
         test_json();
         test_window_files();
         test_shortcuts();
         test_properties_window();
+        test_audit18_units();
+        test_window_audit18();
     }
     test_window_scene();
     test_fit();

@@ -20,12 +20,29 @@
  * one can be listed (the root always can), so the window shows the
  * nearest folder that still exists, and says why. A read stopped by Esc
  * stops the climb too.
+ *
+ * The folder's modification time is taken before its entries are read
+ * (note_time): the window's watch compares with it, so a change made
+ * while a long read ran is noticed.
  */
 #include "files.h"
 
 void folder_read_cancel(struct folder_read *read)
 {
     __atomic_store_n(&read->cancel, 1, __ATOMIC_RELEASE);
+}
+
+/* The folder's time before its first entry is read (audit 18 F4): a
+ * file made or deleted while the read runs changes it after this, so
+ * the window's watch sees the change - taken after the read, it already
+ * held it and the change was missed for good. */
+static void note_time(struct folder_read *read)
+{
+    struct file_info info;
+    read->time_valid = file_stat(read->shown, &info) == 0 && info.type == FILE_TYPE_DIR;
+    read->modified = read->time_valid ? info.modified : 0;
+    read->read_at = 0;
+    unix_time(&read->read_at);
 }
 
 int64_t folder_read_work(void *data, const kui_task *task)
@@ -36,6 +53,7 @@ int64_t folder_read_work(void *data, const kui_task *task)
         folder_read_cancel(read);
     strlcpy(read->shown, read->path, sizeof read->shown);
     read->first_error = 0;
+    note_time(read);
     int err = listing_load_ex(&read->listing, read->shown, &read->cancel, &read->progress);
     if (err < 0 && err != -ECANCELED && err != -ENOMEM && read->climb) {
         read->first_error = err;
@@ -44,6 +62,7 @@ int64_t folder_read_work(void *data, const kui_task *task)
                 folder_read_cancel(read);
             path_parent(read->shown, read->shown);
             __atomic_store_n(&read->progress, 0, __ATOMIC_RELAXED);
+            note_time(read);
             err = listing_load_ex(&read->listing, read->shown, &read->cancel,
                                   &read->progress);
         }

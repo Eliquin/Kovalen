@@ -26,6 +26,8 @@
  *   a disk on SATA / IDE       "Local disk"
  *   on NVMe                    "NVMe drive"
  *   on USB                     "USB drive"
+ *   /dev (devfs), and any file system without a disk that is neither
+ *   memory nor the boot files: not a drive, left out (volume_is_pseudo)
  * A disk with a label gets it in front: "DATA (USB drive)". Two drives
  * that would be called the same get their folder added: "Local disk
  * (disk1)". The rules are pure functions of the fs_info, so
@@ -161,6 +163,22 @@ static int rank(enum volume_kind kind)
     return 5;
 }
 
+/*
+ * A file system that holds no one's files: /dev (devfs answers statfs
+ * with its type, no device and no size) and any other made-up one the
+ * kernel may add. Memory (ramfs) and the boot files (bootfs) have no
+ * device either but are real places for files; every disk has one. Such
+ * a folder is not a drive: listing it would put a "Local disk" in the
+ * sidebar that isn't one (and give the real disk a suffixed name; audit
+ * 18 F5).
+ */
+bool volume_is_pseudo(const struct fs_info *fs)
+{
+    if (strcmp(fs->type, "ramfs") == 0 || strcmp(fs->type, "bootfs") == 0)
+        return false;
+    return strcmp(fs->type, "devfs") == 0 || fs->device[0] == '\0';
+}
+
 int volumes_add(struct volume *list, int count, int max, const char *path,
                 const struct fs_info *info)
 {
@@ -168,6 +186,8 @@ int volumes_add(struct volume *list, int count, int max, const char *path,
     fs.type[sizeof fs.type - 1] = '\0';
     fs.label[sizeof fs.label - 1] = '\0';
     fs.device[sizeof fs.device - 1] = '\0';
+    if (volume_is_pseudo(&fs))
+        return count;
     for (int i = 0; i < count; i++) {
         if (!volume_same(&list[i].fs, &fs))
             continue;

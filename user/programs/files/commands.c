@@ -673,6 +673,9 @@ static char *trim(char *text)
 }
 
 static bool new_file_is_folder;
+/* The self-test's: called just before New file / New folder creates
+ * `path` (another program making the name in that moment). */
+void (*files_test_before_create)(const char *path);
 
 static bool new_item_done(int button, const char *typed)
 {
@@ -692,14 +695,19 @@ static bool new_item_done(int button, const char *typed)
         return false;
     }
     int err;
-    struct file_info info;
+    if (files_test_before_create != NULL)
+        files_test_before_create(path);
     if (new_file_is_folder) {
         err = dir_create(path);
-    } else if (file_stat(path, &info) == 0) {
-        err = -EEXIST;
     } else {
-        int h = file_open(path, FILE_WRITE | FILE_CREATE);
+        /* Made here or not at all (audit 18 F11): a file another program
+         * made under that name since the name was typed - or a link left
+         * there - is never opened and taken as ours (Undo would then move
+         * their file to the Trash). */
+        int h = file_open(path, FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE | FILE_NOFOLLOW);
         err = h < 0 ? h : handle_close(h);
+        if (err == -ELOOP)
+            err = -EEXIST;              /* a link by that name: it is taken */
     }
     if (err == -EEXIST) {
         dialog_set_error("There is already a file or folder with that name.");

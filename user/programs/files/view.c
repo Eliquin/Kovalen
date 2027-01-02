@@ -772,10 +772,6 @@ void shortcut_badge(kui_ui *ui, int32_t icon)
         }
 }
 
-static bool is_hidden(const struct item *it, const char *name)
-{
-    return (it->attributes & FILE_ATTR_HIDDEN) != 0 || name[0] == '.';
-}
 
 static void row(kui_ui *ui, long i, const int32_t w[COL_COUNT])
 {
@@ -789,7 +785,7 @@ static void row(kui_ui *ui, long i, const int32_t w[COL_COUNT])
     char path[FILE_PATH_MAX], buffer[FILE_PATH_MAX];
     bool starred = item_path(&app.list, it, path) == 0 && is_starred(path);
     bool drop = app.drop.kind == TARGET_ITEM && app.drop.index == i;
-    enum kui_color_token ink = is_hidden(it, name) ? KUI_C_TEXT_3 : KUI_C_TEXT;
+    enum kui_color_token ink = item_is_hidden(&app.list, it) ? KUI_C_TEXT_3 : KUI_C_TEXT;
     kui_item(ui, .value = (int32_t)i, KUI_KEY_N("item", (uint64_t)i), .checked = it->selected,
              .name = name, .align_y = KUI_CENTER) {
         kui_row(ui, KUI_KEY("cells"), .width = KUI_GROW, .height = KUI_GROW, .gap = 0,
@@ -868,7 +864,8 @@ static void cell(kui_ui *ui, long i)
             }
             kui_text(ui, name, KUI_KEY("text"), .width = KUI_GROW, .height = KUI_GROW,
                      .text_align = KUI_CENTER, .flags = KUI_WRAP | KUI_CLIP,
-                     .color = KUI_TOKEN(is_hidden(it, name) ? KUI_C_TEXT_3 : KUI_C_TEXT));
+                     .color = KUI_TOKEN(item_is_hidden(&app.list, it) ? KUI_C_TEXT_3
+                                                                       : KUI_C_TEXT));
         }
     }
 }
@@ -924,6 +921,10 @@ static void empty_note(kui_ui *ui)
     }
 }
 
+/* The items described in the last frame - the only ones kui laid out,
+ * so the only ones a drop can land on (view_target_at). */
+static struct kui_range shown_items;
+
 static void folder_list(kui_ui *ui, int32_t width)
 {
     int32_t w[COL_COUNT];
@@ -945,6 +946,7 @@ static void folder_list(kui_ui *ui, int32_t width)
                  .flags = KUI_MULTI | KUI_DRAG_ITEMS, .pad = KUI_EDGES(8), .name = name)
             for (uint32_t i = in.first; i < in.first + in.count && i < app.list.count; i++)
                 cell(ui, (long)i);
+        shown_items = in;
         return;
     }
     kui_list(ui, in, KUI_KEY("list"), .width = KUI_GROW, .height = KUI_GROW,
@@ -953,6 +955,7 @@ static void folder_list(kui_ui *ui, int32_t width)
              .pad = { .left = 8, .right = 8, .top = 2, .bottom = 4 }, .name = name)
         for (uint32_t i = in.first; i < in.first + in.count && i < app.list.count; i++)
             row(ui, (long)i, w);
+    shown_items = in;
 }
 
 /* The Computer page: a card per volume, with a bar and the numbers. */
@@ -1131,6 +1134,7 @@ void files_view(kui_ui *ui, const void *state, void *user)
             tool_bar(ui, content_w);
             kui_column(ui, KUI_KEY("page"), .width = KUI_GROW, .height = KUI_GROW,
                        .pad = { .top = app.mode == MODE_COMPUTER || app.icons ? 0 : 4 }) {
+                shown_items.count = 0;      /* until folder_list says */
                 if (app.mode == MODE_COMPUTER)
                     computer(ui);
                 else
@@ -1165,8 +1169,14 @@ struct target view_target_at(kui_ui *ui, int32_t x, int32_t y)
     kui_id page = kui_child_id(main_id(), kui_key("page"));
     if (!inside(ui, page, x, y))
         return t;
-    /* The items in sight: kui laid out only those, so a miss is cheap. */
-    for (size_t i = 0; i < app.list.count; i++) {
+    /* Only the items in sight: kui laid out those and no others (audit 18
+     * F2: every item of a 100 000-entry folder was looked up per pointer
+     * move of a drag). */
+    size_t first = shown_items.first;
+    size_t end = first + shown_items.count;
+    if (end > app.list.count)
+        end = app.list.count;
+    for (size_t i = first; i < end; i++) {
         struct gfx_rect r;
         if (!kui_rect_of(ui, view_item_id((long)i), &r))
             continue;

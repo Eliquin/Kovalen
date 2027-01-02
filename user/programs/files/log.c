@@ -34,8 +34,12 @@
  * is what Files was doing. So the fault signals (SIGSEGV, SIGBUS, SIGFPE,
  * SIGILL) get a handler which writes one more line here - the signal,
  * the address, the folder shown and the last activity ("copying /a to
- * /b"), also into the kernel log as a problem - and leaves a note, files.recover, with the folder, so the next
- * Files opens where the last one was and says it crashed. Then it puts
+ * /b"), also into the kernel log as a problem - and leaves a note,
+ * files.recover, with the folder, so the next Files opens where the last
+ * one was and says it crashed. A Files that was opened there from such a
+ * note and crashes there again marks the note "again": the next start
+ * opens its usual folder, so one bad folder can't crash Files at every
+ * start (audit 18 F8). Then it puts
  * the default action back and returns: the instruction faults again and
  * the kernel's crash report follows as before. The handler uses only
  * system calls and snprintf (no malloc, no locks; program_log is both):
@@ -55,6 +59,9 @@ static uint64_t burst_start;
 static unsigned burst_count, dropped;
 static char activity[FILE_PATH_MAX + 64];   /* what we are doing right now   */
 static char shown_folder[FILE_PATH_MAX];    /* for the crash note            */
+static char recover_path[FILE_PATH_MAX];    /* "": FILES_RECOVER (not in the */
+                                            /* self-test's own log)          */
+static char reopened[FILE_PATH_MAX];        /* opened from a crash note      */
 static unsigned problems_logged;
 
 void files_log_use(const char *path, bool quiet)
@@ -241,11 +248,18 @@ static void on_fault(int signal, struct signal_info *info, struct signal_context
     program_log(LOG_PROBLEM, "crashed with %s at %p, showing \"%s\", last doing: %s",
                 signal_text(signal), info != NULL ? (void *)info->fault_address : NULL,
                 shown_folder, activity[0] != '\0' ? activity : "nothing in particular");
-    /* Where to start again. */
-    if (shown_folder[0] != '\0' && log_path[0] == '\0') {
-        int h = file_open(FILES_RECOVER, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
+    /* Where to start again - unless this Files was started there after a
+     * crash and crashed there again (audit 18 F8): then the note says
+     * "again", and the next start opens its usual folder instead of
+     * crashing in the same place for ever. */
+    const char *note = recover_path[0] != '\0' ? recover_path
+                     : log_path[0] == '\0' ? FILES_RECOVER : NULL;
+    if (shown_folder[0] != '\0' && note != NULL) {
+        int h = file_open(note, FILE_WRITE | FILE_CREATE | FILE_TRUNCATE);
         if (h >= 0) {
             file_write(h, shown_folder, strlen(shown_folder));
+            if (reopened[0] != '\0' && strcmp(reopened, shown_folder) == 0)
+                file_write(h, "\nagain\n", 7);
             handle_close(h);
         }
     }
@@ -263,19 +277,33 @@ void files_crash_guard(void)
                       "will be all there is", signals[i]);
 }
 
-bool files_crash_note(char *folder, size_t size)
+void files_recover_use(const char *path)
 {
-    int h = file_open(FILES_RECOVER, FILE_READ);
+    strlcpy(recover_path, path != NULL ? path : "", sizeof recover_path);
+}
+
+void files_crash_reopened(const char *folder)
+{
+    strlcpy(reopened, folder != NULL ? folder : "", sizeof reopened);
+}
+
+bool files_crash_note(char *folder, size_t size, bool *again)
+{
+    const char *note = recover_path[0] != '\0' ? recover_path : FILES_RECOVER;
+    *again = false;
+    int h = file_open(note, FILE_READ | FILE_NOFOLLOW);
     if (h < 0)
         return false;
     long n = file_read(h, folder, size - 1);
     handle_close(h);
-    file_delete(FILES_RECOVER);
+    file_delete(note);
     if (n < 0)
         n = 0;
     folder[n] = '\0';
     char *end = strchr(folder, '\n');
-    if (end != NULL)
+    if (end != NULL) {
         *end = '\0';
+        *again = strncmp(end + 1, "again", 5) == 0;
+    }
     return true;
 }

@@ -1072,8 +1072,10 @@ desktop shows (icons.c `job_info`, dialogs.c `view_progress`):
 - A Delete's box is titled "Moving to the Trash" (it said "Moving to the
   desktop").
 
-Files shows its progress in its status bar, not in this box, so it
-didn't change (K930). Tests: the dialogs' self-test (the meaning tree,
+Files shows its progress in its status bar, not in this box; since K930
+(audit 18, 2 January 2027) its batch takes the same `on_current`, so the
+line says "Copying report.pdf" too (the job's title only until transferk
+can name the item; names with control characters made safe). Tests: the dialogs' self-test (the meaning tree,
 the bar's value, the button's place, pointer and keys, an agent refused,
 names made safe, Ctrl+C) and pictures (dark, light, high contrast, a long
 name, waiting); the icons' self-test (`selftest_job_box`: every line and

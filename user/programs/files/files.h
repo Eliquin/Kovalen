@@ -157,6 +157,11 @@ struct folder_read {
     char              shown[FILE_PATH_MAX];  /* the folder actually read  */
     struct listing    listing;          /* the window takes it over      */
     uint64_t          took_ms;
+    /* `shown`'s modification time, taken BEFORE its entries were read,
+     * and when (Unix seconds): the watch compares with these, so a change
+     * made while a long read ran is seen (audit 18 F4). */
+    bool              time_valid;
+    int64_t           modified, read_at;
 };
 /* The work (kui_task_fn): `data` is a struct folder_read. Returns its
  * result (0 or a negative error; -ECANCELED when stopped). `task` may be
@@ -188,6 +193,8 @@ enum file_job_kind {
 struct file_job_progress {
     char     verb[16];                  /* "Copying", "Deleting", "Counting" */
     char     current[FILE_NAME_MAX];    /* the name worked on (no folder)    */
+    bool     current_named;             /* ... named by transferk (K930), not */
+                                        /* the job's title                   */
     unsigned files;                     /* done so far                       */
     uint64_t bytes;                     /* copied so far                     */
     uint64_t total;                     /* what a copy writes (0: unknown)   */
@@ -289,8 +296,14 @@ void files_showing(const char *folder);
  * start again in the folder shown, then the kernel's crash report runs. */
 void files_crash_guard(void);
 /* Did the last Files crash? Then true, and the folder it showed (the
- * note is removed). */
-bool files_crash_note(char *folder, size_t size);
+ * note is removed); *again: it had been started there after a crash and
+ * crashed there a second time (don't open it again). */
+bool files_crash_note(char *folder, size_t size, bool *again);
+/* The folder this Files was opened in from a crash note. */
+void files_crash_reopened(const char *folder);
+/* The self-test's note file (NULL: FILES_RECOVER, written only when the
+ * log is the default one). */
+void files_recover_use(const char *path);
 
 
 /* ============================================================= volumes.c */
@@ -326,6 +339,9 @@ void volume_drive_of(const char *device, char *out, size_t size);
 
 /* What kind of drive a volume is on (from its file system and disk). */
 enum volume_kind volume_kind_of(const struct fs_info *fs);
+/* A file system that is no drive (devfs, or any other without a disk
+ * that is neither memory nor the boot files): volumes_add leaves it out. */
+bool volume_is_pseudo(const struct fs_info *fs);
 /* "Local disk", "USB drive", "NVMe drive", "Memory", "System volume". */
 const char *volume_kind_text(enum volume_kind kind);
 /* The friendly name of the volume mounted at `path`: "System (memory)",
@@ -399,9 +415,11 @@ int  files_selftest(void);
  * a FAT volume's folder skips them (kernel test src/fs/link_test.c). */
 int  files_selftest_links(const char *fat);
 int  files_selftest_case(const char *folder);   /* on ext4: case-only renames */
-/* `files --selftest-crash LOG`: crashes on purpose (the self-test checks
- * the crash guard's line). */
-int  files_selftest_crash(const char *log);
+/* `files --selftest-crash LOG [NOTE [REOPENED]]`: crashes on purpose (the
+ * self-test checks the crash guard's line; with NOTE, the crash note it
+ * leaves there, REOPENED being the folder it was started in after a
+ * crash). */
+int  files_selftest_crash(const char *log, const char *note, const char *reopened);
 
 /* ============================================================== widgets.c */
 
@@ -484,6 +502,7 @@ enum files_msg {
     MSG_SHOWN,              /* the window came to the front (shown_msg)   */
     MSG_EJECTED,            /* ejecting drives (a task) is done           */
     MSG_STEP_ASIDE,         /* standalone: our window is closed, run it   */
+    MSG_SNIFFED,            /* many selected files' bytes read (a task)   */
 };
 
 /* =============================================================== dialog.c */
@@ -744,6 +763,9 @@ bool command_enabled(enum command c);
 const char *undo_label(void);
 const char *redo_label(void);
 bool command_person_only(enum command c);
+/* The self-test's (commands.c): run just before New file / New folder
+ * creates `path`. NULL otherwise. */
+extern void (*files_test_before_create)(const char *path);
 /* Which place is selected in the sidebar (-1: none). */
 int  current_place(void);
 /* The listing shown was replaced or filtered: what the view keeps about
@@ -838,6 +860,10 @@ void resort(void);
 void search_set(const char *text, size_t length);
 /* Was the folder shown changed elsewhere since it was read? */
 bool folder_changed_outside(void);
+/* Coming back to the window: must what is shown be read again? A folder
+ * only when it changed (or its time couldn't be taken); Recent, Starred
+ * and the Computer page always (they are cheap). */
+bool folder_needs_reading(void);
 uint64_t files_last_load(void);
 /* Programs we start. */
 /* K539: may a root task (app.root_task) start `program` with `argv`? The
@@ -866,6 +892,8 @@ void trash_one(const char *path);
 void open_selected(void);
 void open_selected_pending(void);
 bool selection_runs_programs(void);
+/* MSG_SNIFFED: the task that reads many selected files' first bytes. */
+void selection_sniffed(const struct kui_msg *m);
 void children_tick(void);
 void step_aside_tick(void);
 void children_quit(void);
@@ -873,6 +901,13 @@ unsigned selection_archive_actions(void);
 bool extract_here_possible(void);
 void kondensar_extract(bool here);
 void kondensar_compress(void);
+/* Compress's list file in `folder` (main.c): a random name made
+ * EXCLUSIVE | NOFOLLOW | PRIVATE, one path per line; -EINVAL (index in
+ * *bad) for a path with a line break. Its name into out[size]. */
+int  compress_list_write(const char *folder, char (*paths)[FILE_PATH_MAX], size_t count,
+                         size_t *bad, char *out, size_t size);
+/* The self-test's random bytes for that name (NULL: the kernel's). */
+extern int (*files_test_random)(void *out, size_t size);
 void install_app(void);
 bool terminal_possible(const char *folder);
 void open_terminal(const char *folder);
@@ -906,6 +941,8 @@ int  files_setup(kui_app *a, void *user);
  * (taken over), star a path without saving it, open the menu of what is
  * selected at (x, y), and let go of everything again. */
 void files_scene_install(struct listing *fresh);
+/* The self-test's: a read finished by hand, installed as the window's. */
+void files_test_install_read(struct folder_read *read);
 void files_scene_star(const char *path);
 void files_scene_menu(int32_t x, int32_t y);
 void files_scene_clear(void);
