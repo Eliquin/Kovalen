@@ -7,11 +7,24 @@
  * (user/include/command.h), so it has the same shape as every /bin
  * command's --json: "command", "version", the data, "errors" and "ok".
  *
- *   verdict    "good" | "attention" | "problem" (verdict_name, in words)
- *   findings   every diagnostic: severity, area, title, detail
- *   sensors    key (stable), name, group, unit, status, valid; value,
- *              min, max and average in milli-units (the unit's symbol
- *              says which), and the expected range when there is one
+ *   verdict    "healthy" | "attention" | "problem"; verdict_text the
+ *              window's words ("Healthy", ...)
+ *   findings   every diagnostic: severity ("ok" | "info" | "attention" |
+ *              "problem" | "unchecked"; severity_text the window's
+ *              words), area, title, detail
+ *   sensors    key (stable), name, group, unit, status ("ok" |
+ *              "near_limit" | "out_of_range" | "no_limit"; status_text
+ *              the window's words), valid; value, min, max and average
+ *              in milli-units (the unit's symbol says which), and the
+ *              expected range when there is one
+ *   sensors_untracked  sensors shown this sample with no history,
+ *              statistics or events (the table was full); 0 normally
+ *   sensors_dropped    sensors past the most a sample holds (not in
+ *              `sensors` at all); 0 normally
+ *
+ * The lower-case words are the contract (audit 17, J1): programs and
+ * agents compare those, never the *_text display words, which may change
+ * with the window's wording.
  *   drivers    the kernel's drivers: name, kind, state, failures
  *   services   initk's services: name, state, restarts, flags
  *
@@ -49,7 +62,8 @@ static void sensors_json(struct command *c, const struct snapshot *snap)
         json_string(c, "name", s->name);
         json_string(c, "group", s->group < snap->group_count ? snap->groups[s->group].name : "");
         json_string(c, "unit", unit_symbol((enum unit)s->unit));
-        json_string(c, "status", status_name((enum status)s->status));
+        json_string(c, "status", status_key((enum status)s->status));
+        json_string(c, "status_text", status_name((enum status)s->status));
         json_bool(c, "valid", s->valid);
         if (s->valid)
             json_int(c, "value_milli", s->value);
@@ -74,7 +88,8 @@ static void findings_json(struct command *c, const struct snapshot *snap)
     for (uint32_t i = 0; i < snap->finding_count; i++) {
         const struct finding *f = &snap->findings[i];
         json_object(c, NULL);
-        json_string(c, "severity", severity_name((enum severity)f->severity));
+        json_string(c, "severity", severity_key((enum severity)f->severity));
+        json_string(c, "severity_text", severity_name((enum severity)f->severity));
         json_string(c, "area", f->area);
         json_string(c, "title", f->title);
         json_string(c, "detail", f->detail);
@@ -136,9 +151,12 @@ void sysmon_json_write(struct command *c, const struct snapshot *snap)
 {
     json_uint(c, "uptime_ms", snap->uptime_ms);
     json_int(c, "unix_time", snap->unix_time);
-    json_string(c, "verdict", verdict_name((enum verdict)snap->verdict));
+    json_string(c, "verdict", verdict_key((enum verdict)snap->verdict));
+    json_string(c, "verdict_text", verdict_name((enum verdict)snap->verdict));
     findings_json(c, snap);
     sensors_json(c, snap);
+    json_uint(c, "sensors_untracked", snap->sensors_untracked);
+    json_uint(c, "sensors_dropped", snap->sensors_dropped);
     drivers_json(c, snap);
     services_json(c, snap);
 }

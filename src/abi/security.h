@@ -4,7 +4,14 @@
  * (src/security/) and programs (the `security` tool, the `securityk`
  * service, the Settings app).
  *
- *     int64_t SYS_SECURITY(uint32_t op, uint64_t a, uint64_t b, uint64_t c)
+ *     int64_t SYS_SECURITY(uint32_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+ *
+ * Five arguments (the kernel's security_syscall takes op and four more).
+ * The agent operations (abi/agent.h) use d; the operations here don't,
+ * and pass 0 for every argument they don't name: some refuse anything
+ * else with -EINVAL (SECURITY_LOG_ANCHORS: c and d; SECURITY_RANDOM_FOLD:
+ * all four), so a caller must not leave those registers to chance.
+ * Kovalen's own wrappers (user/include/security.h) always pass 0.
  *
  * EXECUTION CONTROL (S3)
  * A program may only be started from a TRUSTED PLACE:

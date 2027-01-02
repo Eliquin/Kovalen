@@ -65,6 +65,11 @@ struct item {
  * and its gaps. A whole-disk volume is one item. Returns how many.
  */
 size_t layout_items(const struct disk_layout *l, bool for_map, struct item *out, size_t max);
+/* The kernel's answers as hostile input (audit 17, D2): the counts cut to
+ * the arrays they index and every string ended, so no later loop or %s
+ * can run past them. disk_clean_info for one disk of disk_list. */
+void disk_clean_info(struct disk_info *d);
+void disk_clean_layout(struct disk_layout *l);
 
 /* The actions, in toolbar order. */
 enum action {
@@ -207,6 +212,10 @@ struct dialog {
     char   typed_buf[DISK_NAME_MAX];
     /* What it applies to, as seen when it opened. */
     struct disk_request req;
+    uint64_t plug;                  /* the disk's plug number when it opened
+                                     * (abi/disk.h, THAT VERY DISK; 0 none):
+                                     * OK sends this one, never the plug of
+                                     * whatever disk has the name by then */
     uint64_t min_sectors, max_sectors;
     bool   same_size_ok;            /* RESIZE: an ext4 volume smaller than its
                                        partition grows to fill it          */
@@ -228,6 +237,12 @@ struct disks_app {
     uint64_t layout_plug;           /* the described disk's plug number
                                      * (abi/disk.h, THAT VERY DISK): jobs
                                      * go to that disk only (review r3) */
+    /* The last read's plug number even when its layout couldn't be read
+     * (the same before and after; 0: no answer, or the disk is gone), and
+     * that read's error (0: read). A dialog whose disk still has its plug
+     * stays open through a read that failed (audit 17 review L-4, K1696). */
+    uint64_t read_plug;
+    int      read_error;
     struct item items[ITEM_MAX];    /* table rows (with extended containers) */
     size_t   item_count;
     int      item;                  /* selected row, -1                      */
@@ -268,6 +283,7 @@ enum {
     MSG_JOB,                        /* the timer while a job runs            */
     MSG_MESSAGE_GONE,               /* the timer: the message has been read  */
     MSG_REFRESH,                    /* F5                                    */
+    MSG_CHOICES,                    /* the person's theme or scale changed   */
     MSG_ACTION,                     /* a tool button, banner button, command
                                        or menu item: .value the action     */
     MSG_DISK,                       /* the disk list                         */
@@ -294,6 +310,12 @@ void disks_update(kui_app *a, void *state, const struct kui_msg *m, void *user);
 int  disks_fill(const struct disk_info *disks, size_t count, const struct disk_layout *layout,
                 int item);
 int  disks_picture_setup(kui_app *a, void *user);
+/* The plug number disks_fill gives its made-up disk (the self-test moves
+ * app.layout_plug off it to play a stick swapped under an open dialog),
+ * and what load_layout runs after every read: an open dialog whose disk
+ * is no longer the one it was opened on is closed, nothing done. */
+#define DISKS_FILL_PLUG 0x4b0000000001ull
+void disks_layout_loaded(void);
 /* view.c */
 void disks_view(kui_ui *ui, const void *state, void *user);
 int  disks_templates(kui_app *a);

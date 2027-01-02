@@ -13,6 +13,16 @@
  *
  * The models underneath - grid, finder, tab list, schemes, preferences -
  * are in terminal.h and know nothing of the window.
+ *
+ * THE PERSON'S ALONE (audit 17 F4). A Terminal is the person's own shell,
+ * with all of the person's rights: whatever reaches it runs as them. So
+ * the whole window - the text, the tabs, the menu, Preferences, the paste
+ * question - is KUI_PERSON_ONLY, and the update refuses every agent's
+ * message besides (terminal_update). An agent can read what the window
+ * shows (the meaning tree) but never type, paste, clear, close or change
+ * a setting; the kernel already refuses agents SYS_TERMINAL_OPEN. An
+ * agent that needs a shell gets its own confined kind one day, never the
+ * person's (PLAN.md K1663).
  */
 #ifndef TERMINAL_APP_H
 #define TERMINAL_APP_H
@@ -63,6 +73,10 @@ enum {
     MSG_RESEARCH,
     MSG_REAP,
     MSG_CLOSE,                      /* the window's X                       */
+    MSG_PASTE_MORE,                 /* a paste waits for room (timer)       */
+    MSG_PASTE_YES,                  /* the paste question: Paste (person's) */
+    MSG_PASTE_NO,                   /* ... Cancel, Esc                      */
+    MSG_PREF_PASTE_ASK,             /* Preferences: ask before pasting      */
 };
 /* Preferences' choices: the message is the base + the choice's index (a
  * segment's or a custom element's press carries no value of its own). */
@@ -138,6 +152,15 @@ struct app {
     bool     has_audio;
     uint64_t last_beep;
 
+    /* The paste question (audit 17 F3): asked for paste_tab, the cleaned
+     * text waiting for the person's answer. NULL: none open. */
+    struct tab *paste_tab;
+    char    *paste_text;
+    size_t   paste_length;
+    uint32_t paste_lines;
+    uint64_t paste_generation;      /* a new key each time: opens fresh     */
+    int      paste_timer;           /* MSG_PASTE_MORE while a paste waits   */
+
     int64_t  children[MAX_CHILDREN];
     int      child_count;
     int      reap_timer;
@@ -166,6 +189,7 @@ kui_id ui_text_id(void);
 kui_id ui_find_field_id(void);
 kui_id ui_scroll_id(void);                  /* the scroll bar's element */
 kui_id ui_tab_id(int index);
+kui_id ui_paste_yes_id(void);               /* the paste question's Paste */
 /* Lay out the scroll bar for the active tab (app.scrollbar), h pixels. */
 void ui_update_scrollbar(int32_t h);
 /* Is (x, y) of a tab w x h pixels on its x? */

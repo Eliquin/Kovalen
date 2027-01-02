@@ -39,8 +39,9 @@
  *
  * SETTINGS ("magnifier": /config/magnifier.conf in the person's home):
  *   [lens] width, height (pixels), zoom (percent: 100 = 1x)
- * kept when the window closes. The lens comes on when the app starts (it
- * is what the person opened it for) and goes when the app ends.
+ * kept 1.5 s after the last change and when the window closes (audit 17
+ * L15: a killed Magnifier loses nothing). The lens comes on when the app
+ * starts (it is what the person opened it for) and goes when it ends.
  */
 #ifndef MAGNIFIER_H
 #define MAGNIFIER_H
@@ -67,7 +68,12 @@ enum {
     MSG_KEYS,
     MSG_CHOICES,
     MSG_CLOSE,
+    MSG_SAVE,               /* audit 17 L15: the sizes kept, a moment after
+                               they changed (not only when the window
+                               closes: a killed Magnifier kept nothing)    */
 };
+
+#define MAG_SAVE_DELAY_MS   1500        /* after the last change           */
 
 /* The zoom steps (percent; magnifier_zoom.h, the desktop's too). */
 extern const uint32_t mag_zoom_steps[MAG_ZOOM_STEPS];
@@ -81,6 +87,11 @@ struct mag {
     uint32_t zoom_pct;
     char     notice[MAG_NOTICE_MAX];/* a refusal or a change, in words   */
     bool     dirty;                 /* sizes to save                     */
+    bool     save_failed;           /* the last save failed: no new try
+                                       until the sizes change again (audit
+                                       17 review L-2, K1695)             */
+    struct settings *prefs;         /* where they are kept (NULL: nowhere)*/
+    int      save_timer;            /* the pending save's timer, or 0     */
 };
 
 /* The state from the settings (NULL: the defaults), each value held to
@@ -88,6 +99,8 @@ struct mag {
 void mag_init(struct mag *m, struct settings *prefs);
 /* The sizes and zoom into prefs and saved (0, or the save's error). */
 int  mag_save(struct mag *m, struct settings *prefs);
+/* mag_save to m->prefs; a failure is said in the notice (audit 17 L15). */
+void mag_keep(struct mag *m);
 /* The zoom step nearest to zoom_pct (its index). */
 int  mag_zoom_index(uint32_t zoom_pct);
 /* "4x", "1.5x", "1.25x" (out >= 8 bytes). */

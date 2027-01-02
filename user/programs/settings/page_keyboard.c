@@ -100,7 +100,9 @@ static void view(kui_ui *ui)
     int now = current_layout();
 
     part_heading(ui, "Keyboard layout");
-    part_card_open(ui, "layouts");
+    /* The person's alone (audit 17): another layout makes their next
+     * password wrong at the lock screen. */
+    part_card_open_flags(ui, "layouts", KUI_PERSON_ONLY);
     for (int i = 0; i < KEYBOARD_LAYOUT_COUNT; i++) {
         if (i > 0)
             part_line(ui);
@@ -196,6 +198,8 @@ static void update(int id, int choice, const struct kui_msg *m)
 {
     switch (id) {
     case ID_LAYOUT:
+        if (app_refuse_agent(m, "the keyboard layout"))
+            break;
         if (choice >= 0 && choice < KEYBOARD_LAYOUT_COUNT && choice != current_layout())
             choose_layout(choice);
         break;

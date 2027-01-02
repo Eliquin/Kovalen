@@ -166,3 +166,62 @@ KTEST(an_nmi_in_the_first_ones_exit_stays_off_its_frame)
 {
     nest_rounds(ktest_ctx, idt_nmi_exit_window_test);
 }
+
+/*
+ * K1735 (the outside review's ARCH-03): an NMI that finds ring 0 running
+ * on the PROGRAM's GS. That is the state of every return to a program
+ * between interrupt_return's swapgs and its iretq, and of a system call
+ * between `syscall` and its swapgs - a few instructions each, which an
+ * NMI can hit on real hardware but QEMU's emulator almost never does (it
+ * takes interrupts only between its translated blocks). So the test makes
+ * the state itself: the kernel's page tables (nothing in the lower half),
+ * a program-like GS base in MSR_KERNEL_GS_BASE, swapgs, an NMI to itself,
+ * and back. The paranoid entry (interrupts.asm) must see by the base that
+ * GS is not the kernel's and swap - if it did not, the handler would read
+ * its per-CPU data at 0x1000 + offset, unmapped: a fault in the NMI, the
+ * run lost - and must swap back on its way out: after the NMI the base
+ * is still the program's (checked before this code swaps it back itself).
+ * Between the two swapgs the code reads nothing through GS: no this_cpu(),
+ * only globals, MSRs and the local APIC's registers
+ * (lapic_test_send_nmi_raw).
+ */
+#define FAKE_PROGRAM_GS 0x1000ull       /* user half, never mapped here */
+
+KTEST(an_nmi_on_the_programs_gs_in_ring_0_swaps_and_puts_it_back)
+{
+    KCHECK(lapic_ready());
+    bool ok = true;
+    uint64_t nmis = 0, base_after = 0;
+    for (int round = 0; round < 50 && ok; round++) {
+        preempt_disable();
+        uint64_t flags = irq_save();
+        vmm_activate(NULL);             /* the lower half empty */
+        uint32_t apic = lapic_id();
+        uint64_t saved = rdmsr(MSR_KERNEL_GS_BASE);
+        uint64_t kernel_gs = rdmsr(MSR_GS_BASE);
+        wrmsr(MSR_KERNEL_GS_BASE, FAKE_PROGRAM_GS);
+        uint64_t before = idt_unclaimed_nmis();
+        __asm__ volatile ("swapgs" ::: "memory");
+        /* ---- GS is the "program's" from here ---- */
+        lapic_test_send_nmi_raw(apic);
+        uint64_t seen = before;
+        for (uint64_t spins = 0; spins < (1ull << 26) && seen == before; spins++) {
+            cpu_relax();
+            seen = idt_unclaimed_nmis();
+        }
+        base_after = rdmsr(MSR_GS_BASE);
+        __asm__ volatile ("swapgs" ::: "memory");
+        /* ---- the kernel's again ---- */
+        uint64_t kernel_after = rdmsr(MSR_GS_BASE);
+        wrmsr(MSR_KERNEL_GS_BASE, saved);
+        irq_restore(flags);
+        preempt_enable();
+        if (seen == before || base_after != FAKE_PROGRAM_GS || kernel_after != kernel_gs)
+            ok = false;
+        else
+            nmis++;
+    }
+    kprintf("(%lu NMIs on a program's GS; the base after the last: %#lx) ", nmis, base_after);
+    KCHECK(ok);
+    KCHECK_EQ(nmis, 50);
+}

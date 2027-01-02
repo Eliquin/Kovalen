@@ -370,24 +370,37 @@ static void read_boot(void)
 /* "Third-party licences": the index the build put on the stick. */
 static struct licence_entry licences[LICENCE_MAX];
 static int licence_count;
+static int licence_more;            /* whole entries past LICENCE_MAX      */
+static bool licence_cut;            /* the index is longer than is read    */
 static int licence_error;           /* why the index couldn't be read, or 0 */
 
 static void read_licences(void)
 {
-    static char text[16384];
-    licence_count = 0;
+    static char text[LICENCE_INDEX_MAX];
+    licence_count = licence_more = 0;
+    licence_cut = false;
     licence_error = 0;
     int h = file_open(LICENCE_INDEX_PATH, FILE_READ);
     if (h < 0) {
         licence_error = h;
         return;
     }
-    long used = 0, n;
+    long used = 0, n = 0;
     while (used < (long)sizeof text &&
            (n = file_read(h, text + used, sizeof text - (size_t)used)) > 0)
         used += n;
+    if (n < 0) {
+        /* A read error is not the end of the file: nothing half shown. */
+        handle_close(h);
+        licence_error = (int)n;
+        return;
+    }
+    if (used == (long)sizeof text) {
+        char one;
+        licence_cut = file_read(h, &one, 1) != 0;   /* more there, or an error */
+    }
     handle_close(h);
-    licence_count = licence_index_parse(text, (size_t)used, licences, LICENCE_MAX);
+    licence_count = licence_index_parse(text, (size_t)used, licences, LICENCE_MAX, &licence_more);
     if (licence_count == 0)
         licence_error = -EINVAL;
 }
@@ -582,6 +595,16 @@ static void view_software(kui_ui *ui)
         else
             strlcpy(detail, e->licence, sizeof detail);
         part_action(ui, e->name, detail, "Open", ID_LICENCE, i, PART_NORMAL, true);
+    }
+    if (licence_more > 0 || licence_cut) {
+        char more[96];
+        if (licence_cut)
+            snprintf(more, sizeof more, "The list is longer than Settings reads");
+        else
+            snprintf(more, sizeof more, "%d more part%s, not listed here", licence_more,
+                     licence_more == 1 ? "" : "s");
+        part_line(ui);
+        part_value(ui, more, "Every one is in " LICENCE_INDEX_PATH, NULL);
     }
     part_close(ui);
     part_note(ui, "Kovalen is under the MIT licence; these parts of it are other people's "

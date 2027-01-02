@@ -23,11 +23,13 @@
  * WHAT MOVED OUT OF THE KERNEL, AND WHAT DID NOT (honestly)
  * The service is now the only writer of the store while it runs; the
  * kernel's own guard (store.c) makes sure nobody else is. Checking
- * passwords, the wait after wrong ones, and SYS_LOGIN stay in the kernel:
- * if the service is broken, the owner must still be able to log in, and
- * the kernel's check is what fails safe. Moving the checks themselves
- * into the service (the kernel asking it, with the kernel's check only as
- * the fallback) is debt K51.
+ * passwords, the wait after wrong ones and every account change are not
+ * here nor in the kernel: they are accountk's (K51, done, Foundation 2
+ * item 3; user/programs/accountk, docs/SERVICES.md) - the kernel asks it and
+ * keeps only the directory and credentials, and without accountk nothing
+ * is checked (-EHOSTDOWN; only a development build's rescue console
+ * differs). (This comment still said they stayed in the kernel until the
+ * outside review of src/security, 1 January 2027, found it stale.)
  *
  * PROTECTION
  * security_protect() marks the service's process when process.c creates

@@ -84,6 +84,8 @@ struct vk_app {
     struct settings *prefs;         /* NULL: nothing is kept                  */
     bool headless;                  /* a self-test: no system calls for the layout */
     const char *test_layout;        /* a self-test's "the system's layout now"  */
+    uint32_t looks;                 /* look_at_system's calls (a self-test
+                                       counts them: one per message)       */
     /* the person's choices (kept in the settings) */
     bool numpad, docked, sticky, dwell_on, repeat_on;
     uint32_t dwell_ms;

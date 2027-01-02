@@ -303,6 +303,20 @@ QEMU has no USB video device, so the camera is tested on fakes:
   `a_usb_camera_restarts_after_a_link_trb_error_or_a_silent_halt` (a TRB
   Error naming the Link TRB or no TRB, a halt with no event, no physical
   address kept, a failed start keeping the counts).
+- **KTESTs for a revoke (K1712, the outside review of src/abi)**:
+  `a_camera_permission_taken_back_mid_stream_stops_every_picture_and_only_that_apps`
+  (pictures keep arriving from another thread while Settings takes the
+  permission back: the light is off when the revoke returns, the ready
+  picture is never given - `-ECANCELED` - nothing more is counted or
+  written into the buffer, the indicator lists the program as ended, and
+  another app of the account and the same app in another account still
+  open and get pictures) and
+  `a_camera_revoke_racing_its_programs_exit_frees_the_stream_once` (24
+  rounds with the stream's handle, its buffer's handle and a read-only
+  mapping in a real program's table, killed while the permission is
+  taken back: on another thread at the same moment, inside the closing
+  window on purpose, or just before; every stream destroyed exactly
+  once, its buffer freed, the light off, the next program opens).
 - **The event storm (K18)**: `a_usb_camera_survives_a_storm_of_hostile_transfer_events`
   (and the same for a disk and a keyboard) - the pretend controller
   writes hostile Transfer Events (any code, residuals up to 0xFFFFFF,

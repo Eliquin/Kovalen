@@ -72,10 +72,13 @@ static bool toggle_value(int t)
 
 /* ------------------------------------------------------------- the view -- */
 
-/* kui_card with padding of its own (kui_card's is 12 all round). */
+/* kui_card with padding of its own (kui_card's is 12 all round). Every
+ * card holds a choice of what Search collects: the person's alone
+ * (KUI_PERSON_ONLY; audit 17 review M-2, options_update). */
 #define card(ui, ...)                                                          \
     kui_column((ui), .background = KUI_TOKEN(KUI_C_CARD),                     \
-               .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = 8, __VA_ARGS__)
+               .border = KUI_TOKEN(KUI_C_CARD_BORDER), .radius = 8,           \
+               .flags = KUI_PERSON_ONLY, __VA_ARGS__)
 
 static void general(kui_ui *ui)
 {
@@ -347,8 +350,35 @@ void options_close(void)
     app.options_window = 0;
 }
 
+/* Audit 17 review M-2 (K1692): what Search collects is the person's
+ * choice. Showing a hidden name, indexing a removable drive, a folder
+ * taken off "Left out" (or the last one off "Folders": then the whole
+ * computer), Index now - each widens the names in the results, past any
+ * folder an agent was granted; and every choice here is kept in the
+ * person's settings. So an agent only looks: it may change the page
+ * (to read it) and close the window; everything else is refused here,
+ * besides KUI_PERSON_ONLY on the cards. Timers an agent's page change
+ * started (MSG_OPT_FOCUS) carry its source and stay allowed. */
+static bool agent_may(uint32_t msg)
+{
+    return (msg >= MSG_OPT_PAGE_0 && msg < MSG_OPT_PAGE_0 + PAGE_COUNT) ||
+           msg == MSG_OPT_CLOSE || msg == MSG_OPT_FOCUS;
+}
+
+static bool options_message(uint32_t msg)
+{
+    return (msg >= MSG_OPT_PAGE_0 && msg < MSG_OPT_PAGE_0 + PAGE_COUNT) ||
+           (msg >= MSG_OPT_REFRESH_0 && msg < MSG_OPT_REFRESH_0 + SEARCH_REFRESH_CHOICE_COUNT) ||
+           (msg >= MSG_OPT_SWITCH_0 && msg < MSG_OPT_SWITCH_0 + SW_COUNT) ||
+           (msg >= MSG_OPT_REMOVE_0 && msg < MSG_OPT_REMOVE_0 + PREFS_SKIP_MAX) ||
+           msg == MSG_OPT_CLOSE || msg == MSG_OPT_INDEX_NOW || msg == MSG_OPT_FIELD ||
+           msg == MSG_OPT_ADD || msg == MSG_OPT_FOCUS;
+}
+
 bool options_update(const struct kui_msg *m)
 {
+    if (m->source == KUI_SOURCE_AGENT && options_message(m->msg) && !agent_may(m->msg))
+        return true;                    /* refused: the person's choice (K1692) */
     if (m->msg >= MSG_OPT_PAGE_0 && m->msg < MSG_OPT_PAGE_0 + PAGE_COUNT) {
         go_to((enum page)(m->msg - MSG_OPT_PAGE_0));
         return true;

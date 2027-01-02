@@ -20,6 +20,7 @@
 #include "mm/vmm.h"
 #include "test/ktest.h"
 #include "arch/x86_64/lapic.h"
+#include "arch/x86_64/tsc.h"
 #include "arch/x86_64/vectors.h"
 #include "lib/kprintf.h"
 
@@ -395,4 +396,59 @@ KTEST(an_ipi_is_not_written_over_a_busy_icr)
     preempt_enable();
     KCHECK(sent);
     KCHECK(delivered);
+}
+
+/*
+ * K1733 (the outside review's ARCH-05): a busy ICR is waited for a TIME,
+ * not a number of polls - LAPIC_ICR_WAIT_US (10 ms) by the TSC, with
+ * interrupts off - and then the send gives up. The old bound, 2^24 polls
+ * of an uncached register, was near a second on real hardware; the test
+ * hook gave up after 16 polls, so nothing checked the real bound at all.
+ * Now the hook goes through the same wait: it must take at least the
+ * bound (by the TSC that measures it, and about as long by the clock) and
+ * not much more. Without a TSC rate (the early boot) the wait is a poll
+ * count: it ends too, and counts the time-out.
+ */
+KTEST(a_busy_icr_is_given_up_after_a_bounded_time)
+{
+    if (lapic_x2apic_mode()) {
+        kprintf("(x2APIC: the ICR has no busy bit) ");
+        return;
+    }
+    uint64_t hz = timer_tsc_hz();
+    KCHECK(hz >= 1000000u);             /* the bound needs it */
+    uint64_t timeouts = lapic_ipi_timeouts();
+    preempt_disable();
+    uint64_t flags = irq_save();
+    lapic_test_icr_busy(true);
+    uint64_t t0 = tsc_read_raw(), n0 = timer_uptime_ns();
+    bool sent = lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE);
+    uint64_t t1 = tsc_read_raw(), n1 = timer_uptime_ns();
+    lapic_test_icr_busy_no_clock(true);
+    uint64_t p0 = timer_uptime_ns();
+    bool sent_no_clock = lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE);
+    uint64_t p1 = timer_uptime_ns();
+    lapic_test_icr_busy(false);
+    irq_restore(flags);
+    preempt_enable();
+    uint64_t tsc_us = (t1 - t0) / (hz / 1000000u);
+    uint64_t clock_us = (n1 - n0) / 1000u, polls_us = (p1 - p0) / 1000u;
+    kprintf("(busy: given up after %lu us by the TSC, %lu us by the clock; without a TSC "
+            "rate after %lu us) ", tsc_us, clock_us, polls_us);
+    KCHECK(!sent);
+    KCHECK(!sent_no_clock);
+    KCHECK_EQ(lapic_ipi_timeouts(), timeouts + 2);
+    KCHECK(tsc_us >= LAPIC_ICR_WAIT_US);            /* the whole bound */
+    KCHECK(clock_us >= LAPIC_ICR_WAIT_US * 9 / 10); /* (the clock's own rate) */
+    KCHECK(tsc_us < 250000);                        /* and not much more */
+    KCHECK(polls_us < 1000000);
+    /* With the ICR free the usual send works at once. */
+    preempt_disable();
+    uint64_t f0 = tsc_read_raw();
+    bool sent_free = lapic_send_ipi(lapic_id(), VECTOR_RESCHEDULE);
+    uint64_t free_us = (tsc_read_raw() - f0) / (hz / 1000000u);
+    preempt_enable();
+    kprintf("(free: %lu us) ", free_us);
+    KCHECK(sent_free);
+    KCHECK_EQ(lapic_ipi_timeouts(), timeouts + 2);  /* no wait timed out */
 }

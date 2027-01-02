@@ -237,9 +237,39 @@ Names on file systems that ignore case (FAT, exFAT, NTFS) are compared
 without case; another alias of a name (an 8.3 short name) is refused,
 never allowed.
 
+**Folders no grant covers** (audit 17 F5, `security/agent_private.h`):
+some folders the system keeps for the person summarise places far
+outside them. Search's index (`~/.search`) lists the name and path of
+every file the person can see, on every disk, so a grant on the home
+would hand an agent the names in `~/Private`, on a USB stick, in
+`/vault`. No grant covers a path that passes through a folder of such a
+name (compared without case), not even a grant naming the folder itself.
+A name is not the folder: FAT gives `.search` the 8.3 alias `SEARCH~1`
+and finds it by either, NTFS keeps DOS names, so the VFS also compares
+what each part of a path reaches with the private folder beside it, by
+the driver's own identity of the entry, and refuses any other name for
+it (`vfs_private_alias_locked`, fs/vfs.c; audit 17 review M-1, K1691).
+A file in one is never handed to an agent either: a handle it receives
+through a port, and each one left to its program at a start (from a
+parent of another account or agent: always; K1704) are checked with both
+rules at the path they were opened at, which must still name that very
+file - moved or replaced since, refused (`vfs_file_place_private`,
+K1705); so a program of the person's that opened `SEARCH~1/index`, or a
+file since moved into `.search`, can't pass it on. A revocation judges
+open files the same way, and mappings by the path their cache was first
+opened at. Nobody can give a file in such a folder a second name (a hard
+link elsewhere would put it under another grant; K1706). The identity
+check is asked only when a grant would allow, not at all on file
+systems where an entry has one name (ext4, the RAM file system), and
+which folders hold a private name is kept for a few folders until a name
+on that volume changes (K1702).
+An agent that tries an alias learns that the folder exists (`-EACCES`,
+not `-ENOENT`): it sees the name in a listing anyway. The person still
+reaches it as ever.
+
 A refused file operation gets `-EACCES`, and the agent's record says why
-(section 3): "outside its folder grants", or "its grant here is
-read-only".
+(section 3): "outside its folder grants", "its grant here is
+read-only", or "the person's alone, no grant covers it".
 
 ### 2.2 The network
 
@@ -481,6 +511,39 @@ the settings file an agent could write. It can read the keyboard's
 meaning tree: where keys go now ("Types into Notepad" or "Keys off" and
 why), the layout, which keys are held or locked, and whether hover to
 type is on.
+
+### 2.6a The Terminal and Search's results are a person's (audit 17)
+
+A Terminal window is the person's own shell, with all of the person's
+rights: whatever reaches it runs as them. The kernel already refuses an
+agent `SYS_TERMINAL_OPEN` and handles of a terminal; the window itself
+is now the person's too. Every element of it - the text, the tabs, the
+menu, Preferences, the paste question - is `KUI_PERSON_ONLY`, and the
+Terminal's update ignores every agent's message besides, so an agent
+can't type, paste, clear, close a tab or change a setting (such as the
+paste question). It can read the window's meaning tree. An agent that
+needs a shell gets its own confined kind one day, never the person's
+(K1663).
+
+Search's results name files everywhere, past any folder an agent was
+granted, and opening one may run a program. So the search box is the
+person's too (audit 17 review M-2, K1692): an agent can't choose what to
+look for, and the box, the results list and its menu are
+`KUI_PERSON_ONLY`; Search refuses an agent's query, open, open folder,
+copy and Enter. Search's settings window decides what the index collects
+(hidden names, removable drives, the folders indexed and left out, Index
+now), so only the person changes it: its cards are `KUI_PERSON_ONLY` and
+an agent's message is refused there too; an agent may only turn its
+pages to read them. What the person's own search shows is still in the
+window's meaning tree, which has no notion yet of who reads it
+(K1700). A query interface whose answers an agent's grants filter is
+K1667.
+
+Pasted text is hostile input (audit 17 F3): the Terminal takes out
+control characters (but tab and new line), C1 and bidi controls and
+invalid UTF-8, and asks the person before text with several lines (each
+runs as a command as it arrives) or over 5 KB reaches the shell; the
+question's Paste is person-only.
 
 ### 2.7 Human Only (planned: K847-K850; owner, 28 December 2026)
 

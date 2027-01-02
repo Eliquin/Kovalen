@@ -14,6 +14,7 @@
 #include "mm/memory.h"
 #include "lib/string.h"
 #include "lib/format.h"
+#include "lib/errno.h"
 #include "sched/thread.h"
 
 /* A failed check with its own message. */
@@ -221,6 +222,49 @@ KTEST(boot_stage_hung_worker_holds_up_no_other)
     KCHECK_EQ(boot_stage_worker_outcome(&hung), BOOT_WORKER_FINISHED_LATE);
     KCHECK(hung.finished && hung.abandoned && hung.end_tsc > hung.start_tsc);
     KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 1);
+}
+
+/* A worker whose thread can't be made (RAM out) is not run in the boot
+ * thread any more, where its deadline couldn't hold and a hung controller
+ * stopped the boot before rescue was possible (outside review of
+ * kernel.c, 1 January 2027): it is left out - never run, abandoned, not
+ * waited for - and the other worker still runs and is waited for. */
+KTEST(boot_stage_worker_without_a_thread_is_left_out_not_run_unbounded)
+{
+    static struct boot_stage_contained runs[2];
+    static int done[2];
+    memset(runs, 0, sizeof runs);
+    done[0] = done[1] = 0;
+    runs[0].work = hang_work;           /* would hold the boot HANG_WORK_MS */
+    runs[0].argument = &done[0];
+    runs[0].deadline_ms = 150;
+    strlcpy(runs[0].record.name, "ktest: nothread", sizeof runs[0].record.name);
+    runs[0].record.stage = BOOT_STAGES;
+    runs[1].work = quick_work;
+    runs[1].argument = &done[1];
+    runs[1].deadline_ms = 3000;
+    strlcpy(runs[1].record.name, "ktest: other", sizeof runs[1].record.name);
+    runs[1].record.stage = BOOT_STAGES;
+
+    boot_stage_test_refuse_threads(1);  /* the first worker's thread fails */
+    uint64_t start = timer_uptime_ms();
+    KCHECK_EQ(boot_stage_contain_all(runs, 2), 1u);
+    uint64_t took = timer_uptime_ms() - start;
+    boot_stage_test_refuse_threads(0);
+    /* Not its work's length (HANG_WORK_MS), nor even its deadline: it is
+     * not waited for; the other is quick. */
+    KCHECK_SAYS(took < HANG_WORK_MS - 300, "the boot waited %lu ms", took);
+    struct boot_stage_worker_record left, ok;
+    boot_stage_contained_record(&runs[0], &left);
+    boot_stage_contained_record(&runs[1], &ok);
+    KCHECK_EQ(boot_stage_worker_outcome(&ok), BOOT_WORKER_IN_TIME);
+    KCHECK_EQ(__atomic_load_n(&done[1], __ATOMIC_ACQUIRE), 1);
+    KCHECK_EQ(boot_stage_worker_outcome(&left), BOOT_WORKER_ABANDONED);
+    KCHECK(!left.finished && left.end_tsc == 0);
+    KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 0);     /* never ran */
+    /* And never will: nothing was started to run it. */
+    KCHECK_EQ(semaphore_down_timeout(&runs[0].done, 300), -ETIMEDOUT);
+    KCHECK_EQ(__atomic_load_n(&done[0], __ATOMIC_ACQUIRE), 0);
 }
 
 /* K448: a stage's workers are waited for until their deadlines from the

@@ -53,6 +53,32 @@
  *                             four threads keep touching and giving back
  *                             MIB MiB promised on touch while the main
  *                             thread ends the program (exit 0)
+ *   maptest unmap-under-toucher [FILE]
+ *                             (K1711) a second thread keeps reading 16
+ *                             pages (anonymous, or FILE mapped shared)
+ *                             while the main thread unmaps them: the
+ *                             reader must be ended by its next touch
+ *                             (a crash); exit 12 if it read the pages
+ *                             after the unmap, 13 if it lived on
+ *   maptest read-while-truncated FILE PAGES READY
+ *                             (K1711) maps PAGES pages of FILE shared,
+ *                             makes READY after reading them all, then
+ *                             keeps reading until the kernel test's
+ *                             truncation of FILE ends it (a crash); exit
+ *                             5 if a page read back wrong
+ *   maptest sync-fails-exit FILE PAGES GO BROKEN
+ *   maptest sync-fails-unmap FILE PAGES GO BROKEN UNMAPPED HEALED
+ *                             (K1711) maps PAGES pages of FILE shared and
+ *                             writable, fills page n with 0xC0 + n, makes
+ *                             GO and waits for BROKEN (the kernel test's
+ *                             disk then refuses writes): MEMORY_SYNC must
+ *                             say -EIO. -exit then ends at once (the
+ *                             changes must be kept). -unmap unmaps the
+ *                             first half (it must happen), makes UNMAPPED,
+ *                             waits for HEALED (the disk works again and
+ *                             the flusher has run): a MEMORY_SYNC of the
+ *                             second half must report the unmap's failed
+ *                             write, -EIO, once - the next one says 0
  *   maptest futex-wait FILE   maps FILE shared, sleeps on a futex in it
  *   maptest futex-wake FILE   wakes that futex from another program
  *   maptest futex-timeout FILE  sleeps on it with a 100 ms timeout
@@ -819,6 +845,157 @@ static int on_touch_exit_race(const char *mib_text)
     return 0;                                   /* ends every thread mid-touch */
 }
 
+/* ---------------------------------------------- K1711: the failure contracts -- */
+
+/* Wait (at most 30 s) until `path` exists: true if it does. */
+static bool await_signal_file(const char *path)
+{
+    struct file_info info;
+    uint64_t deadline = uptime_ms() + 30000;
+    while (file_stat(path, &info) < 0) {
+        if (uptime_ms() > deadline)
+            return false;
+        sleep_ms(2);
+    }
+    return true;
+}
+
+static bool make_signal_file(const char *path)
+{
+    int h = file_open(path, FILE_WRITE | FILE_CREATE);
+    if (h < 0)
+        return false;
+    handle_close(h);
+    return true;
+}
+
+#define TOUCHER_PAGES 16
+
+static volatile uint8_t *toucher_area;
+static volatile uint64_t toucher_rounds;       /* full rounds read */
+
+static int toucher(void *argument)
+{
+    (void)argument;
+    for (;;) {
+        for (size_t at = 0; at < TOUCHER_PAGES * PAGE; at += PAGE)
+            (void)toucher_area[at];             /* (volatile: each is a load) */
+        __atomic_add_fetch(&toucher_rounds, 1, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+/*
+ * unmap-under-toucher: memory.h's MEMORY_UNMAP "removes every mapping",
+ * and touching a page that is not mapped ends the program - also when
+ * the touch comes from another thread, on another CPU, that had the page
+ * in its TLB a moment before. A round that was under way when the unmap
+ * returned may finish; a second full round means a thread read pages
+ * that were given back (a stale translation: the frame may already be
+ * someone else's).
+ */
+static int unmap_under_toucher(const char *path)
+{
+    int err = 0;
+    if (path != NULL) {
+        int h = file_open(path, FILE_READ | FILE_WRITE);
+        if (h < 0)
+            return 2;
+        toucher_area = memory_map_ex(NULL, TOUCHER_PAGES * PAGE, MEMORY_READ | MEMORY_WRITE,
+                                     MEMORY_SHARED, h, 0, &err);
+        handle_close(h);
+    } else {
+        toucher_area = map_anonymous(TOUCHER_PAGES * PAGE, MEMORY_READ | MEMORY_WRITE);
+    }
+    if (toucher_area == NULL)
+        return 3;
+    for (size_t at = 0; at < TOUCHER_PAGES * PAGE; at += PAGE)
+        toucher_area[at] = (uint8_t)(at / PAGE + 1);
+    thread_t t;
+    if (thread_create(&t, toucher, NULL) != 0)
+        return 4;
+    uint64_t deadline = uptime_ms() + 10000;
+    while (__atomic_load_n(&toucher_rounds, __ATOMIC_ACQUIRE) < 100) {
+        if (uptime_ms() > deadline)
+            return 10;
+        sleep_ms(1);
+    }
+    if (memory_unmap_range((void *)toucher_area, TOUCHER_PAGES * PAGE) != 0)
+        return 11;
+    uint64_t at_unmap = __atomic_load_n(&toucher_rounds, __ATOMIC_ACQUIRE);
+    deadline = uptime_ms() + 3000;
+    while (uptime_ms() < deadline) {
+        if (__atomic_load_n(&toucher_rounds, __ATOMIC_ACQUIRE) > at_unmap + 1)
+            return 12;
+        sleep_ms(1);
+    }
+    return 13;
+}
+
+/* read-while-truncated: page n of FILE holds byte n + 1 at its start (the
+ * kernel test writes it so); any other value read is wrong. */
+static int read_while_truncated(const char *path, const char *pages_text, const char *ready)
+{
+    size_t length = (size_t)number(pages_text) * PAGE;
+    int h = file_open(path, FILE_READ);
+    if (h < 0)
+        return 2;
+    int err;
+    volatile uint8_t *p = memory_map_ex(NULL, length, MEMORY_READ, MEMORY_SHARED, h, 0, &err);
+    handle_close(h);
+    if (p == NULL)
+        return 3;
+    for (bool told = false;; told = true) {
+        for (size_t at = 0; at < length; at += PAGE)
+            if (p[at] != (uint8_t)(at / PAGE + 1))
+                return 5;
+        if (!told && !make_signal_file(ready))
+            return 4;
+    }
+}
+
+static int sync_fails(const char *path, const char *pages_text, const char *go,
+                      const char *broken, const char *unmapped, const char *healed)
+{
+    size_t pages = (size_t)number(pages_text);
+    size_t length = pages * PAGE;
+    if (pages < 2)
+        return 2;
+    int h = file_open(path, FILE_READ | FILE_WRITE);
+    if (h < 0)
+        return 2;
+    int err;
+    volatile uint8_t *p = memory_map_ex(NULL, length, MEMORY_READ | MEMORY_WRITE,
+                                        MEMORY_SHARED, h, 0, &err);
+    handle_close(h);                            /* the mapping keeps it open */
+    if (p == NULL)
+        return 3;
+    for (size_t at = 0; at < length; at++)
+        p[at] = (uint8_t)(0xC0 + at / PAGE);
+    if (!make_signal_file(go) || !await_signal_file(broken))
+        return 4;
+    int synced = memory_sync((void *)p, length, MEMORY_SYNC_NOW);
+    if (synced != -EIO) {
+        printf("maptest: sync-fails: MEMORY_SYNC on a failing disk said %d\n", synced);
+        return 5;
+    }
+    if (unmapped == NULL)
+        return 0;                               /* -exit: the changes must be kept */
+    size_t half = (pages / 2) * PAGE;
+    if (memory_unmap_range((void *)p, half) != 0)
+        return 6;                               /* the unmap always happens */
+    if (!make_signal_file(unmapped) || !await_signal_file(healed))
+        return 4;
+    int first = memory_sync((void *)(p + half), length - half, MEMORY_SYNC_NOW);
+    int second = memory_sync((void *)(p + half), length - half, MEMORY_SYNC_NOW);
+    if (first != -EIO || second != 0) {
+        printf("maptest: sync-fails: after the failed unmap the syncs said %d, %d "
+               "(-EIO once, then 0)\n", first, second);
+        return 7;
+    }
+    return 0;
+}
+
 /* Map FILE (one page, made if needed) shared read/write. */
 static volatile uint32_t *map_futex_file(const char *path)
 {
@@ -1085,6 +1262,14 @@ int main(int argc, char **argv)
         return on_touch_bystander(argv[2], argv[3]);
     if (strcmp(mode, "on-touch-exit-race") == 0 && argc > 2)
         return on_touch_exit_race(argv[2]);
+    if (strcmp(mode, "unmap-under-toucher") == 0)
+        return unmap_under_toucher(argc > 2 ? argv[2] : NULL);
+    if (strcmp(mode, "read-while-truncated") == 0 && argc > 4)
+        return read_while_truncated(argv[2], argv[3], argv[4]);
+    if (strcmp(mode, "sync-fails-exit") == 0 && argc > 5)
+        return sync_fails(argv[2], argv[3], argv[4], argv[5], NULL, NULL);
+    if (strcmp(mode, "sync-fails-unmap") == 0 && argc > 7)
+        return sync_fails(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     if (strcmp(mode, "futex-shm") == 0)
         return futex_shm_parent();
     if (strcmp(mode, "futex-shm-child") == 0 && argc > 2)
@@ -1108,6 +1293,9 @@ int main(int argc, char **argv)
     }
     printf("usage: maptest [write-readonly | past-end | oom MIB GO | hold MIB | futex-wait FILE |\n"
            "               futex-wake FILE | futex-timeout FILE | futex-shm | touch-futex |\n"
-           "               futex-gone-a PORT GO | futex-gone-b PORT GO]\n");
+           "               futex-gone-a PORT GO | futex-gone-b PORT GO |\n"
+           "               unmap-under-toucher [FILE] | read-while-truncated FILE PAGES READY |\n"
+           "               sync-fails-exit FILE PAGES GO BROKEN |\n"
+           "               sync-fails-unmap FILE PAGES GO BROKEN UNMAPPED HEALED]\n");
     return 99;
 }

@@ -994,7 +994,7 @@ Read the files in the order the computer runs them:
 | 104 | `user/programs/taskmgr/performance.c` | Graphs that read well: 1-2-5 scales, hover to see a past value, a view built as data (stats and facts) that fits any window size |
 | 105 | `user/programs/taskmgr/processes.c`, `menu.c`, `dialogs.c`, `main.c` | A process table with chosen columns, a right-click menu with submenus, ending a whole tree of programs (children first, yourself last), Properties that keep the last facts after the program is gone |
 | 106 | `src/lib/line_edit.c` (`complete`, `search_feed`), `src/shell/complete.c` | **Tab completion and Ctrl+R:** the shared line editor asks its owner for names; the shell offers commands, programs or paths (checked like any open); searching the history backwards |
-| 107 | `user/programs/terminal/terminal.h`, `tabs.c`, `find.c`, `scheme.c`, `prefs.c` | **The Terminal's models:** tabs, find over wrapped lines, colour schemes checked for contrast, preferences - plain data that `terminal --selftest` checks without a window |
+| 107 | `user/programs/terminal/terminal.h`, `tabs.c`, `find.c`, `scheme.c`, `prefs.c`, `paste.c` | **The Terminal's models:** tabs, find over wrapped lines, colour schemes checked for contrast, preferences, pasted text made safe (no controls, the question before several lines) - plain data that `terminal --selftest` checks without a window |
 | 108 | `user/programs/terminal/view.c`, `main.c`, `src/proc/terminal.c` (`sys_terminal_read`) | **Drawing fast:** a cache of ready-blended glyphs, redrawing only the rows that changed, reading 64 KiB a call, one wait on every tab's terminal (`wm_wait_event_any`) |
 | 109 | `user/include/calendar.h`, `user/lib/calendar.c` | **Dates and events:** leap years, weekdays and ISO week numbers from day numbers; a documented one-line-per-event text file that survives damage (bad lines are kept, not lost) and is saved atomically under a lock; repeats and reminder times |
 | 110 | `user/programs/desktop/calendar.c` | The clock's calendar pop-up: month, year and decade views, an agenda and quick add; repainting only what changed; checking reminders once a minute without re-reading an unchanged file, and never showing one twice |
@@ -2145,7 +2145,10 @@ from user mode, and report through their exit code. `avxtest` needs a
 processor with AVX2 for most of its checks: `TEST_CPU=max make test-one
 KTEST=fpu` (QEMU's software "max" CPU has XSAVE and AVX2; add `TEST_SMP=4`
 for threads moving between processors); the plain run's `qemu64` has no
-XSAVE and tests the fallback, as does `KTEST_CMDLINE=noxsave`.
+XSAVE and tests the fallback, as does `KTEST_CMDLINE=noxsave`. Its `storm`
+mode runs on every processor (xmm0-15, ymm0-15 with AVX2): threads with
+their own registers, MXCSR and x87 control word moved, preempted, signalled
+every millisecond and (with `churn`) ending all the while (K1736, K1737).
 
 **The Foundation's exit check** is two tests. `stress` (a real program,
 also on the stick) runs everything at once in two programs: a big file

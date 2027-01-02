@@ -12,11 +12,12 @@
  * running as root that tries to write the accounts file, delete the log or
  * rename the folder gets -EPERM, and the try is logged.
  *
- * NOT WIRED YET (PLAN.md debt K50): the guard is asked by the VFS
- * (fs/vfs.c), which belongs to another part of the work; until the three
- * calls are added there - before opening for writing or creating, before
- * deleting and the other name operations, and on both names of a rename -
- * the guard is tested directly (security_test.c) but does not stop root.
+ * WHERE IT IS ASKED (K50, done in v0.2): by the VFS (fs/vfs.c) before
+ * opening for writing or creating, before deleting and the other name
+ * operations that change something, on both names of a rename, and for
+ * mounts over the store - so it stops root's programs too. (This comment
+ * said "not wired yet" until the outside review of src/security, 1
+ * January 2027, found it stale.)
  *
  * HOW THE GUARD KNOWS A PATH IS IN THE STORE
  * Not by its spelling. FAT32 is case-insensitive and every long name has

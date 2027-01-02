@@ -527,19 +527,19 @@ static void view_page(kui_ui *ui)
         part_card_open(ui, "log");
         for (int i = event_count - 1; i >= 0; i--) {    /* newest first */
             const struct security_event *e = &events[i];
-            char title[96], when[32] = "";
+            char title[192], when[32] = "";
             if (e->time > 0) {
                 struct date_time dt;
                 time_from_unix(e->time, &dt);
                 snprintf(when, sizeof when, "%04d-%02d-%02d %02d:%02d", (int)dt.year, dt.month,
                          dt.day, dt.hour, dt.minute);
             }
-            snprintf(title, sizeof title, "%s%s%s", event_name(e->kind),
-                     e->subject[0] ? " - " : "", e->subject);
+            char detail[320];
+            security_log_words(event_name(e->kind), e->subject, sizeof e->subject, when,
+                               e->detail, sizeof e->detail, title, sizeof title, detail,
+                               sizeof detail);
             if (i != event_count - 1)
                 part_line(ui);
-            char detail[140];
-            snprintf(detail, sizeof detail, "%s%s%s", when, when[0] ? "  " : "", e->detail);
             /* keyed by the event's number: rows move down, not repaint */
             kui_column(ui, KUI_KEY_N("event", e->seq), .width = KUI_GROW)
                 part_value(ui, title, detail, NULL);

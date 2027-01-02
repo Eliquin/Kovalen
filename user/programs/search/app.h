@@ -165,6 +165,8 @@ struct search_app {
 
     uint32_t launches;              /* programs started (a self-test counts) */
     char     launched[SEARCH_PATH_MAX + 32];
+    char     launch_error[160];     /* why the last Open failed (audit 17
+                                       L11): the status bar says it      */
 
     struct gfx_surface icon_folder, icon_file, icon_gear;
     uint32_t icon_pixels[3][ICON_SIZE * ICON_SIZE];

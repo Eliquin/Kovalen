@@ -95,24 +95,26 @@ uint32_t index_options_hash(const struct index_options *o)
     return h;
 }
 
-/* Is `path` one of the places left out? (Case doesn't matter: a FAT
- * disk doesn't care either.) */
+/* Is `path` one of the places left out? Spelled exactly (audit 17 L13):
+ * names on ext4 are case sensitive, so "/Config" is not "/config"; a
+ * place is added from the folder chooser, in the spelling the disk
+ * gives, and the walk meets it in that same spelling (a FAT or exFAT
+ * disk's names come back as they are stored). */
 static bool skipped(const struct index *ix, const char *path)
 {
     for (size_t i = 0; i < ix->options.skip_count; i++)
-        if (search_name_compare(ix->options.skip[i], path) == 0)
+        if (strcmp(ix->options.skip[i], path) == 0)
             return true;
     return false;
 }
 
-/* Is `inner` inside `outer` (or the same)? */
+/* Is `inner` inside `outer` (or the same)? Exactly, as skipped(). */
 static bool inside(const char *inner, const char *outer)
 {
     if (strcmp(outer, "/") == 0)
         return true;
     size_t n = strlen(outer);
-    return search_name_compare(inner, outer) == 0 ||
-           (strncmp(inner, outer, n) == 0 && inner[n] == '/');
+    return strncmp(inner, outer, n) == 0 && (inner[n] == '\0' || inner[n] == '/');
 }
 
 /* ----------------------------------------------------------------- walk -- */

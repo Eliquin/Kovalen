@@ -1125,7 +1125,12 @@ static void balance_pull(struct run_queue *mine, uint64_t now)
     } else if (their_load > mine_load) {
         uint32_t difference = their_load - mine_load;
         /* The heaviest level that fits; its last thread (the one that
-         * would wait longest there). */
+         * would wait longest there). "Fits" is strictly below the
+         * difference: moving weight w leaves a gap of |difference - 2w|,
+         * smaller only when 0 < w < difference. A thread of exactly the
+         * difference would swap the two loads, not even them, and the next
+         * balance would move it back (outside review, 1 January 2027,
+         * SCHED-01: its ">" suggestion would bring that bounce back). */
         for (int level = SCHED_PRIORITY_LEVELS - 1; level >= 0 && chosen == NULL; level--) {
             if (level_weight[level] >= difference || list_empty(&busiest->levels[level]))
                 continue;

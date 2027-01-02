@@ -153,6 +153,12 @@ The desktop reads them every 2 s; the switch, the position and the
 distance are followed at once (turning pop-ups off sends the islands up
 away), the time and Do Not Disturb count from the next notification.
 
+These rows are the person's alone (audit 17, M2): Do Not Disturb and the
+Pop-ups card silence every app at once, so, like the per-app switches,
+they are `KUI_PERSON_ONLY` in Settings and the page refuses an agent's
+message again; an agent reads them in the meaning tree. Only "Send Test
+Notification" is open to it.
+
 ## 7. For agents (docs/AI.md 3.1)
 
 `notify_islands_describe` gives each island as a line: its slot (1 nearest

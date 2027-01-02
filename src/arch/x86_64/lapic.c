@@ -11,6 +11,7 @@
 #include "arch/x86_64/percpu.h"
 #include "arch/x86_64/vectors.h"
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/tsc.h"
 #include "drivers/timer.h"
 #include "mm/vmm.h"
 #include "sched/preempt.h"
@@ -290,10 +291,12 @@ bool lapic_timer_pending(void)
     return (lapic_read(reg) & (1u << (VECTOR_LAPIC_TIMER % 32))) != 0;
 }
 
-/* IPIs not sent because the ICR stayed busy (send), and the CPU (index +
- * 1) whose ICR the tests make look busy (0: none). */
+/* IPIs not sent because the ICR stayed busy (send), the CPU (index + 1)
+ * whose ICR the tests make look busy (0: none), and whether that test
+ * also acts as if the TSC's rate were unknown. */
 static uint64_t ipi_timeouts;
 static uint32_t icr_busy_test_cpu;
+static bool icr_busy_test_no_clock;
 
 uint64_t lapic_ipi_timeouts(void)
 {
@@ -302,6 +305,13 @@ uint64_t lapic_ipi_timeouts(void)
 
 void lapic_test_icr_busy(bool busy)
 {
+    __atomic_store_n(&icr_busy_test_no_clock, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&icr_busy_test_cpu, busy ? this_cpu_index() + 1 : 0, __ATOMIC_RELEASE);
+}
+
+void lapic_test_icr_busy_no_clock(bool busy)
+{
+    __atomic_store_n(&icr_busy_test_no_clock, busy, __ATOMIC_RELAXED);
     __atomic_store_n(&icr_busy_test_cpu, busy ? this_cpu_index() + 1 : 0, __ATOMIC_RELEASE);
 }
 
@@ -312,12 +322,55 @@ static bool icr_forced_busy(void)
 }
 
 /*
+ * xAPIC: wait for the previous IPI to leave the ICR (its "pending" bit).
+ * True when it did, false after the bound. Interrupts are off (send).
+ *
+ * THE BOUND (PLAN.md K1733, the outside review's ARCH-05). This used to be
+ * 2^24 polls: uncached register reads with a pause each, near a second on
+ * real hardware, all of it with interrupts off. Now it is a time: 10 ms by
+ * the TSC. A healthy local APIC sends in well under a microsecond (it only
+ * hands the message to the bus), so 10 ms is ten thousand times the need,
+ * yet a hundred times below the HPET NMI watchdog's notice (K371: a CPU
+ * without a tick for 20 s) and shorter than any lock wait the kernel
+ * reports. Linux's careful wait (safe_apic_wait_icr_idle) allows 100 ms,
+ * but only at CPU start-up; here a failed send ends in a panic for a TLB
+ * shootdown (smp.c, post_and_wait), so the bound must not be so short that
+ * a slow moment counts as a dead APIC - and the clock is read BEFORE each
+ * poll, so a long stall of this CPU (a system management interrupt, a
+ * virtual CPU not scheduled) is always followed by one more look at the
+ * ICR, never taken for a busy one. The usual case, an ICR already free,
+ * reads no clock at all. Before the TSC's rate is known (hz 0: the early
+ * boot; a processor without a usable TSC) it falls back to
+ * LAPIC_ICR_WAIT_POLLS polls, a few milliseconds to some tens.
+ */
+static bool icr_wait_idle(void)
+{
+    bool forced = icr_forced_busy();
+    if (!forced && !(lapic_read(REG_ICR_LOW) & ICR_PENDING))
+        return true;
+    uint64_t hz = forced && __atomic_load_n(&icr_busy_test_no_clock, __ATOMIC_RELAXED)
+                      ? 0 : timer_tsc_hz();
+    uint64_t span = hz / 1000000u * LAPIC_ICR_WAIT_US;
+    uint64_t start = tsc_read_raw();
+    for (uint32_t polls = 1; ; polls++) {
+        bool expired = span != 0 ? tsc_read_raw() - start >= span
+                                 : polls >= LAPIC_ICR_WAIT_POLLS;
+        if (!forced && !(lapic_read(REG_ICR_LOW) & ICR_PENDING))
+            return true;
+        if (expired)
+            return false;
+        cpu_relax();
+    }
+}
+
+/*
  * Writing the low half of the ICR sends the interrupt. In xAPIC mode the
  * target goes into the HIGH half first - two separate writes, so nothing
  * on this CPU may send another IPI in between: interrupts are off for the
  * duration. And the previous IPI must have left (the "pending" bit) before
- * the ICR is reused; if it never does, nothing is written (K876: the old
- * code wrote anyway after its time-out) and the caller hears false.
+ * the ICR is reused; if it never does (icr_wait_idle's bound), nothing is
+ * written (K876: the old code wrote anyway after its time-out) and the
+ * caller hears false.
  */
 static bool send(uint32_t apic_id, uint32_t low)
 {
@@ -333,14 +386,7 @@ static bool send(uint32_t apic_id, uint32_t low)
         __asm__ volatile ("mfence; lfence" ::: "memory");
         wrmsr(0x800 + (REG_ICR_LOW >> 4), (uint64_t)apic_id << 32 | low);
     } else {
-        /* The tests' busy ICR gives up after a few polls, not 2^24 with
-         * interrupts off. */
-        bool forced = icr_forced_busy();
-        uint32_t guard = 0, limit = forced ? 16 : (1u << 24);
-        bool busy;
-        while ((busy = forced || (lapic_read(REG_ICR_LOW) & ICR_PENDING)) && ++guard < limit)
-            cpu_relax();
-        if (busy) {
+        if (!icr_wait_idle()) {
             __atomic_add_fetch(&ipi_timeouts, 1, __ATOMIC_RELAXED);
             irq_restore(flags);
             return false;
@@ -350,6 +396,22 @@ static bool send(uint32_t apic_id, uint32_t low)
     }
     irq_restore(flags);
     return true;
+}
+
+/* For the NMI test that runs on a program's GS (nmi_test.c): an NMI to
+ * `apic_id` written straight into the ICR - no wait for the pending bit
+ * (the caller made sure nothing is being sent), no interrupt flag, and
+ * above all nothing that reads this CPU's per-CPU data through GS. */
+void lapic_test_send_nmi_raw(uint32_t apic_id)
+{
+    uint32_t low = ICR_LEVEL_ASSERT | ICR_DELIVERY_NMI;
+    if (x2apic) {
+        __asm__ volatile ("mfence; lfence" ::: "memory");
+        wrmsr(0x800 + (REG_ICR_LOW >> 4), (uint64_t)apic_id << 32 | low);
+    } else {
+        lapic_write(REG_ICR_HIGH, apic_id << 24);
+        lapic_write(REG_ICR_LOW, low);
+    }
 }
 
 bool lapic_send_ipi(uint32_t apic_id, uint8_t vector)

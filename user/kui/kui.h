@@ -1396,7 +1396,9 @@ enum kui_drop_phase {
 #define KUI_WHAT_MAGNIFIER  33
 /* 1.9: a snip the person took, or why none (kui_snipper): .raw is its
  * record (Kovalen: struct wm_snip_info, wm/wm.h; its pixels valid only
- * during update - copy them), .value its result (0: taken). */
+ * during update - copy them), .value its result (0: taken). .raw NULL
+ * with a negative .value: the ask couldn't be sent at all (that error;
+ * audit 17) - no answer will come for it. */
 #define KUI_WHAT_SNIP       34
 /* 1.14: the person pressed a control of the app's media session on the
  * desktop's media island, or a media key (kui_media_listener): .raw is
@@ -2049,7 +2051,9 @@ uint32_t kui_app_move_asked(const kui_app *app, uint32_t *window);
  * each ask and any change the person made (Super+Esc). kui_magnify: ask
  * for the lens on or off with a view of width x height pixels at
  * zoom_pct (100 = 1x .. 3200 = 32x); sent on kui_run's next turn, only
- * when it changed; -EINVAL out of range, -EPERM without kui_magnifier.
+ * when it changed or the platform answered since the last ask (it may
+ * have turned the lens off by itself); -EINVAL out of range, -EPERM
+ * without kui_magnifier.
  * The desktop draws the lens; only the system's own Magnifier is
  * listened to. Headless (a self-test) nothing is sent:
  * kui_app_magnify_asked says what was asked and its serial. Not an

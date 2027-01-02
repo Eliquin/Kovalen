@@ -217,6 +217,20 @@ static void test_grid_extras(struct grid *g)
     check_int("the bell is counted", (long)bells + 2, (long)g->bells);
     check_text("... and doesn't show", "abcd", screen(g));
 
+    /* Audit 17 L6: strictly RFC 3629 - an overlong form, a surrogate or
+     * past U+10FFFF is U+FFFD, so Copy never hands on invalid UTF-8. */
+    if (!fresh(g, 30, 4))
+        return;
+    feed(g, "a\xED\xA0\x80" "b\xE0\x80\xAF" "c\xF4\x90\x80\x80" "d\xC3\xA9\xF0\x9F\x98\x80");
+    check_int("a surrogate is U+FFFD", 0xFFFD, (long)grid_line(g, grid_top(g))[1].ch);
+    check_int("an overlong '/' is U+FFFD", 0xFFFD, (long)grid_line(g, grid_top(g))[3].ch);
+    check_int("past U+10FFFF is U+FFFD", 0xFFFD, (long)grid_line(g, grid_top(g))[5].ch);
+    check_int("a real 2-byte character stays", 0xE9, (long)grid_line(g, grid_top(g))[7].ch);
+    check_int("a real 4-byte character stays", 0x1F600, (long)grid_line(g, grid_top(g))[8].ch);
+    check_text("... and copies as valid UTF-8",
+               "a\xEF\xBF\xBD" "b\xEF\xBF\xBD" "c\xEF\xBF\xBD" "d\xC3\xA9\xF0\x9F\x98\x80",
+               screen(g));
+
     /* Clear keeps only the cursor's line, at the top. */
     if (!fresh(g, 10, 4))
         return;
@@ -231,6 +245,28 @@ static void test_grid_extras(struct grid *g)
     grid_clear(g);
     check_text("clear keeps a wrapped prompt line", "$ typedabcdefgh", screen(g));
     check_int("clear: wrapped cursor row", 1, g->row);
+
+    /* Audit 17 L5 (the fuzzer found it): a taller window after Clear
+     * showed the forgotten lines again - and after a history change, memory
+     * the new ring never had written. Both are blank now. */
+    grid_resize(g, 10, 10);
+    const char *shown = screen(g);
+    while (*shown == '\n')
+        shown++;
+    check_text("a taller screen after clear shows nothing forgotten", "$ typedabcdefgh", shown);
+    check_int("... and its prompt line stays the cursor's", 7, (long)g->row);
+    if (!fresh(g, 10, 4))
+        return;
+    feed(g, "secret1\nsecret2\n$ ");
+    grid_clear(g);
+    check_int("a new history size", 0, grid_set_history(g, GRID_HISTORY_MIN * 2));
+    grid_resize(g, 10, 30);
+    bool blank = true;
+    for (uint64_t line = grid_top(g); line + 1 < g->lines; line++)
+        for (int32_t x = 0; x < GRID_MAX_COLS; x++)
+            if (line != grid_top(g) + (uint64_t)g->row && grid_line(g, line)[x].ch != ' ')
+                blank = false;
+    check("a taller screen after a new history size is blank, never unwritten memory", blank);
 
     /* A different scrollback length keeps the newest lines. */
     if (!fresh(g, 10, 3))
@@ -418,6 +454,101 @@ static void test_tabs(void)
     strlcpy(t->grid.title, "greet", sizeof t->grid.title);
     tab_label(t, label, sizeof label);
     check_text("a program's title", "greet", label);
+    /* Audit 17 L2: a program's title is hostile - no C1 or bidi controls,
+     * no invalid UTF-8, never a character cut at the end. */
+    strlcpy(t->grid.title,
+            "a\xC2\x9B" "b\xE2\x80\xAE" "c\xE2\x81\xA6" "d\xED\xA0\x80" "e\xFF" "\xD8\x9C" "f",
+            sizeof t->grid.title);
+    tab_label(t, label, sizeof label);
+    check_text("controls and bad bytes leave a title", "abcdef", label);
+    char small[6];
+    strlcpy(t->grid.title, "abcd\xC3\xA9", sizeof t->grid.title);   /* 6 bytes */
+    tab_label(t, small, sizeof small);
+    check_text("a title cut on a character's boundary", "abcd", small);
+    strlcpy(t->grid.title, "/disk/\xE2\x80\xAE" "evil", sizeof t->grid.title);
+    tab_label(t, label, sizeof label);
+    check_text("a folder's name cleaned too", "evil", label);
+}
+
+/* ------------------------------------------------------------- paste -- */
+
+/* Audit 17 F3: pasted text is hostile. */
+static void test_paste(void)
+{
+    char text[256];
+    size_t n;
+    strlcpy(text, "echo a\x1b[2J\x03\x04\x15\x1a\x7f b\tc", sizeof text);
+    n = paste_clean(text, strlen(text));
+    text[n] = '\0';
+    check_text("control characters leave a paste (tab stays)", "echo a[2J b\tc", text);
+    strlcpy(text, "one\r\ntwo\rthree\n", sizeof text);
+    n = paste_clean(text, strlen(text));
+    text[n] = '\0';
+    check_text("Windows and old Mac line ends become \\n", "one\ntwo\nthree\n", text);
+    check_int("three lines", 3, (long)paste_lines(text, n));
+    check("several lines ask", paste_should_ask(text, n));
+    strlcpy(text, "ls -l\r\n", sizeof text);
+    n = paste_clean(text, strlen(text));
+    text[n] = '\0';
+    check_text("one line loses its Enter", "ls -l", text);
+    check("one short line doesn't ask", !paste_should_ask(text, n));
+    check_int("one line", 1, (long)paste_lines(text, n));
+    /* C1, bidi controls and invalid UTF-8 go; real characters stay. */
+    strlcpy(text, "x\xC2\x9B" "y\xE2\x80\xAE" "z\xE2\x81\xA9" "\xC0\xAF" "\xED\xA0\x80"
+                  "\xF4\x90\x80\x80" "\xE2\x82" "q\xE2\x80\x8E\xE2\x80\x8F\xD8\x9C"
+                  "\xC3\xA9\xF0\x9F\x98\x80\xE2\x82",
+            sizeof text);
+    n = paste_clean(text, strlen(text));
+    text[n] = '\0';
+    check_text("C1, bidi and bad UTF-8 leave a paste", "xyzq\xC3\xA9\xF0\x9F\x98\x80", text);
+    /* The hidden second command: asked about. */
+    strlcpy(text, "echo safe\nrm -r ~/x\n", sizeof text);
+    n = paste_clean(text, strlen(text));
+    check("a hidden second line asks", paste_should_ask(text, n));
+    /* Large text asks even on one line. */
+    static char big[PASTE_LARGE + 2];
+    memset(big, 'a', sizeof big - 1);
+    big[sizeof big - 1] = '\0';
+    n = paste_clean(big, strlen(big));
+    check_int("a long line is kept whole", PASTE_LARGE + 1, (long)n);
+    check("more than PASTE_LARGE asks", paste_should_ask(big, n));
+    check("PASTE_LARGE itself doesn't", !paste_should_ask(big, PASTE_LARGE));
+    strlcpy(text, "\x1b\x07\r\n", sizeof text);
+    check_int("only controls: nothing left", 0, (long)paste_clean(text, strlen(text)));
+    /* The question's preview: the first lines, cut on a character. */
+    static char lines[2048];
+    lines[0] = '\0';
+    for (int i = 0; i < 6; i++) {
+        char line[96];
+        snprintf(line, sizeof line, "line %d\n", i);
+        size_t have = strlen(lines);
+        snprintf(lines + have, sizeof lines - have, "%s", line);
+    }
+    char preview[PASTE_PREVIEW_LINES * (PASTE_PREVIEW_COLUMNS + 4) + 1];
+    paste_preview(lines, strlen(lines), preview, sizeof preview);
+    check_text("the preview: the first four lines", "line 0\nline 1\nline 2\nline 3", preview);
+    memset(lines, 'b', PASTE_PREVIEW_COLUMNS - 1);
+    memcpy(lines + PASTE_PREVIEW_COLUMNS - 1, "\xC3\xA9zz", 5);   /* é across the cut */
+    paste_preview(lines, PASTE_PREVIEW_COLUMNS + 3, preview, sizeof preview);
+    check_int("a long line cut before a character it would split",
+              PASTE_PREVIEW_COLUMNS - 1 + 3, (long)strlen(preview));
+    check("... with \"...\"", strcmp(preview + PASTE_PREVIEW_COLUMNS - 1, "...") == 0);
+    /* Audit 17 review L-5 (K1697): a paste stopped inside a character
+     * sends the rest of that character first, never a lone lead byte. */
+    static const char mixed[] = "a\xC3\xA9\xF0\x9F\x98\x80z";
+    size_t ml = sizeof mixed - 1;
+    check_int("at the start: nothing to finish", 0, (long)paste_char_tail(mixed, ml, 0));
+    check_int("after a: a boundary", 0, (long)paste_char_tail(mixed, ml, 1));
+    check_int("inside \u00e9: its last byte", 1, (long)paste_char_tail(mixed, ml, 2));
+    check_int("after \u00e9: a boundary", 0, (long)paste_char_tail(mixed, ml, 3));
+    check_int("after the emoji's lead byte: three", 3, (long)paste_char_tail(mixed, ml, 4));
+    check_int("after two of its bytes: two", 2, (long)paste_char_tail(mixed, ml, 5));
+    check_int("one byte left of it", 1, (long)paste_char_tail(mixed, ml, 6));
+    check_int("at the end: nothing", 0, (long)paste_char_tail(mixed, ml, ml));
+    check_int("a text cut short stops at its end", 1, (long)paste_char_tail(mixed, 3, 2));
+    struct prefs p;
+    prefs_defaults(&p);
+    check("the paste question is on by default", p.paste_warning);
 }
 
 /* --------------------------------------------- schemes, preferences -- */
@@ -513,7 +644,7 @@ static void test_pictures(void)
         [SCENE_TABS]  = { "tabs", 0xc868333c3168e932ull },
         [SCENE_FIND]  = { "find", 0xf320e86386e97d1full },
         [SCENE_MENU]  = { "menu", 0x78cb0738b3672db4ull },
-        [SCENE_PREFS] = { "prefs", 0x9eb0ab614470ab85ull },
+        [SCENE_PREFS] = { "prefs", 0x055c9fd1d23b7d81ull },
     };
     for (int i = 0; i < SCENE_COUNT; i++) {
         struct gfx_surface s;
@@ -606,6 +737,7 @@ int terminal_selftest(const char *golden_out)
     test_find(&g);
     grid_free(&g);
     test_tabs();
+    test_paste();
     test_schemes_and_prefs();
     test_pictures();
     test_contrast();

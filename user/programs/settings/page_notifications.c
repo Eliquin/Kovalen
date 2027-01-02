@@ -43,7 +43,9 @@
  * list; one switched off stays listed even if the record let it go. The
  * switches are the person's (KUI_PERSON_ONLY): an agent could otherwise
  * silence the very app that would tell the person what it is doing
- * (docs/AI.md 3.1).
+ * (docs/AI.md 3.1). So are Do Not Disturb and the Pop-ups card (audit
+ * 17, M2): they silence every app at once. An agent reads them all in
+ * the meaning tree; only "Send Test Notification" is open to it.
  *
  * BREAKING THROUGH (K1320). Under each app that may notify, a second
  * switch, off by default: "Urgent ones during Do Not Disturb" - its urgent
@@ -290,7 +292,7 @@ static void view_popups(kui_ui *ui, bool can_save)
 {
     bool on = popups();
     part_heading(ui, "Pop-ups");
-    part_card_open(ui, "popups");
+    part_card_open_flags(ui, "popups", KUI_PERSON_ONLY);
     part_switch(ui, "Show pop-up notifications",
                 "Off: notifications go only into the bell's list", ID_POPUPS, on, can_save);
     part_line(ui);
@@ -346,7 +348,7 @@ static void view(kui_ui *ui)
               quiet ? DOT_WARNING : DOT_GOOD);
 
     part_heading(ui, "Behaviour");
-    part_card_open(ui, "behaviour");
+    part_card_open_flags(ui, "behaviour", KUI_PERSON_ONLY);
     part_switch(ui, "Do Not Disturb",
                 "Don't pop up; keep every notification in the bell's list", ID_DND, quiet,
                 can_save);
@@ -385,7 +387,7 @@ static void switch_app(int i, bool on)
     if (err == 0)
         err = settings_save(na.switches);
     if (err < 0) {
-        settings_refresh(na.switches);
+        (void)settings_discard(na.switches);    /* the file's, not the lost change */
         app_toast(true, "The setting could not be saved: %s.", error_name(err));
     }
 }
@@ -413,7 +415,7 @@ static void switch_urgent(int i, bool on)
     if (err == 0)
         err = settings_save(na.switches);
     if (err < 0) {
-        settings_refresh(na.switches);
+        (void)settings_discard(na.switches);    /* the file's, not the lost change */
         app_toast(true, "The setting could not be saved: %s.", error_name(err));
     }
 }
@@ -440,6 +442,10 @@ static void send_test(void)
 
 static void update(int id, int choice, const struct kui_msg *m)
 {
+    /* Everything but the test is the person's (audit 17, M2): kui
+     * refuses an agent's press first; this is the second lock. */
+    if (id != ID_TEST && app_refuse_agent(m, "how notifications reach you"))
+        return;
     switch (id) {
     case ID_DND:
         if ((m->value != 0) != dnd()) {

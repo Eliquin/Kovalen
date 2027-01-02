@@ -249,6 +249,10 @@ int search_selftest(void);
  * FOLDER/index with persist_save (the power-cut test). 0 or 1. */
 int search_save_only(const char *folder, const char *number);
 int search_print(int argc, char **argv);
+/* One line of --print's list, the path made safe for a terminal
+ * (safe_name: no control byte but the line's end; audit 17 L1). */
+size_t search_print_line(const char *size, const char *date, const char *path, char *out,
+                         size_t out_size);
 int search_bench(int argc, char **argv);
 
 /* "12 KB", "1.5 GB"; "2026-12-08 14:30" (empty for no date). */

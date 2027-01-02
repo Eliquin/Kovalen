@@ -68,8 +68,9 @@ enum syscall_number {
     SYS_FILE_FSTAT    = 26, /* (int handle, struct file_info *out)         -> 0 */
     SYS_DIR_READ      = 27, /* (int handle, struct file_entry *out)        -> 1, or 0 at the end */
     SYS_FILE_STAT     = 28, /* (const char *path, struct file_info *out)   -> 0 */
-    SYS_DIR_CREATE    = 29, /* (const char *path, flags: 0 or FILE_PRIVATE,
-                               made 0700 from the first moment; K1459) -> 0 */
+    SYS_DIR_CREATE    = 29, /* (const char *path, unsigned flags)          -> 0
+                             * flags: 0, or FILE_PRIVATE: made 0700 from the
+                             * first moment (K1459) */
     SYS_FILE_DELETE   = 30, /* (const char *path)                          -> 0 (files) */
     SYS_DIR_DELETE    = 31, /* (const char *path)                          -> 0 (empty directories) */
     SYS_RENAME        = 32, /* (const char *from, const char *to)          -> 0 (same filesystem) */
@@ -180,9 +181,9 @@ enum syscall_number {
                                *  struct login_info *info)                -> 0 */
     /* Sound (abi/audio.h): info, volume, mute, play. -ENODEV: no sound
      * device. The volume: root and the logged-in person's programs. */
-    SYS_AUDIO           = 61, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/audio.h */
+    SYS_AUDIO           = 61, /* (uint32_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d) -> see abi/audio.h */
     /* Networking (abi/net.h): adapters, link, addresses, ping. [net] */
-    SYS_NET             = 62, /* (uint32_t op = NET_*, ...)               -> see abi/net.h */
+    SYS_NET             = 62, /* (uint32_t op = NET_*, a, b, c, d)       -> see abi/net.h */
     /* Drives (abi/volume.h): list them, eject one, mount it again. */
     SYS_VOLUME          = 63, /* (uint32_t op, uint64_t a, uint64_t b)    -> see abi/volume.h */
     /* Disks (abi/disk.h): describe them (anyone); partition and format
@@ -200,10 +201,10 @@ enum syscall_number {
     /* More threads in one program, and the futexes their locks sleep on
      * (abi/thread.h). */
     SYS_THREAD          = 71, /* (uint32_t op = THREAD_*, a, b, c, d)    -> see abi/thread.h */
-    SYS_FUTEX           = 72, /* (uint32_t op = FUTEX_*, uint32_t *address, a, b) -> see abi/thread.h */
+    SYS_FUTEX           = 72, /* (uint32_t op = FUTEX_*, uint32_t *address, a, b, c) -> see abi/thread.h */
     /* Execution control, the security log and the protected security
      * service (abi/security.h, src/security/). */
-    SYS_SECURITY        = 73, /* (uint32_t op = SECURITY_*, a, b, c)     -> see abi/security.h */
+    SYS_SECURITY        = 73, /* (uint32_t op = SECURITY_* or AGENT_*, a, b, c, d) -> abi/security.h, abi/agent.h */
     /* Priorities, suspend and resume (abi/thread.h): owner or root;
      * only root raises a program above normal. */
     SYS_SCHED           = 74, /* (uint32_t op = SCHED_*, int64_t pid, a)  -> see abi/thread.h */
@@ -214,7 +215,7 @@ enum syscall_number {
     /* Signals (abi/signal.h): handlers, masks, sending, polite stops. */
     SYS_SIGNAL          = 76, /* (uint32_t op = SIGNAL_*, a, b, c)       -> see abi/signal.h */
     /* Clocks in nanoseconds, CPU-time clocks, precise sleeps (abi/clock.h). */
-    SYS_CLOCK           = 77, /* (uint32_t op = CLOCK_OP_*, a, b, c)     -> see abi/clock.h */
+    SYS_CLOCK           = 77, /* (uint32_t op = CLOCK_OP_*, a, b, c, d)  -> see abi/clock.h */
     /* File mappings, protection, sync and advice on memory (abi/memory.h). */
     SYS_MEMORY          = 78, /* (uint32_t op = MEMORY_*, a, b, c)       -> see abi/memory.h */
     /* Hardware inventory and sensors, read-only, for the System Monitor
@@ -293,8 +294,8 @@ enum syscall_number {
                                *  uint32_t flags)                         -> 0 */
     /* The camera: who may use it, its pictures in shared memory, the
      * switch, the indicator's list (abi/camera.h). */
-    SYS_CAMERA          = 97, /* (uint32_t op, uint64_t a, uint64_t b, uint64_t c,
-                               *  uint64_t d)                             -> see abi/camera.h */
+    SYS_CAMERA          = 97, /* (uint32_t op, uint64_t a, uint64_t b, uint64_t c) -> see abi/camera.h
+                               * (the 5th register must be 0: -EINVAL) */
     /* SYS_PORT_RECEIVE, and also WHO sent it: the account and the agent
      * the sender ran as when it sent (struct port_message_who). A service
      * decides by these, never by a pid, which can be reused (K1,

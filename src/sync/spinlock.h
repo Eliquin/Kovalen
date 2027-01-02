@@ -13,12 +13,15 @@
  * A lock. Before touching the shared data you "acquire" the lock; if it's
  * taken, you wait ("spin") until it's yours. Taking it must be ATOMIC - one
  * indivisible step - which the CPU guarantees with special instructions
- * (here via GCC's __atomic built-ins, which become "lock xadd").
+ * (here via GCC's __atomic built-ins: "lock cmpxchg" and "lock xadd").
  *
  * A TICKET LOCK (K864), like the numbered tickets at a counter: `next` is
- * the number the next comer draws, `owner` the number being served. To
- * take the lock a CPU draws a ticket (one atomic add on `next`) and waits
- * until `owner` shows it; to let go, the holder moves `owner` on by one.
+ * the number the next comer draws, `owner` the number being served. A
+ * free lock (`owner` == `next`) is taken with one compare-exchange that
+ * moves `next` on; a busy one sends the CPU to the slow path, which turns
+ * interrupts off, draws a ticket (one atomic add on `next`) and waits
+ * until `owner` shows it (SYNC-01). To let go, the holder moves `owner` on
+ * by one.
  * So waiters are served in the order they came (first come, first served).
  * The old lock (test-and-test-and-set, until K864) let whichever CPU won
  * the race take it - usually the one that had just let go, whose cache
@@ -138,7 +141,7 @@ struct spinlock {
 
 /* One ticket, in `word` (the `next` half). */
 #define SPIN_TICKET_ONE (1u << 16)
-/* spin_lock_contended's ticket for a test-and-set wait (no ticket drawn). */
+/* The wait's ticket while none is drawn yet (spinlock.c, spin_turn). */
 #define SPIN_NO_TICKET  0xFFFFFFFFu
 
 /* Tickets (true) or test-and-set (false): UNDER A HYPERVISOR above. Read
@@ -210,10 +213,18 @@ bool spinlock_timeout_parse(const char *text, uint32_t *seconds);
 uint32_t spinlock_watchdog_configure(const char *value);
 uint32_t spinlock_timeout_seconds(void);
 
-/* The slow path: wait until `owner` shows `ticket`, the one drawn
- * (spinlock.c). Not inlined: its return address names the code that
+/* The slow path (spinlock.c): interrupts off, then a ticket drawn and
+ * its turn awaited (tickets), or the lock retried until free
+ * (test-and-set). Not inlined: its return address names the code that
  * waited (K527). */
-__attribute__((noinline)) void spin_lock_contended(struct spinlock *lock, uint32_t ticket);
+__attribute__((noinline)) void spin_lock_contended(struct spinlock *lock);
+
+/* Tests only (SYNC-01): called at the top of the slow path, before
+ * interrupts go off - the place an interrupt can still land - so a test
+ * can act as that interrupt. NULL (the default) in normal running; not in
+ * the release kernel at all (spinlock.c is in RELEASE_VARIANT_SOURCES: no
+ * writable function pointer called by every contended lock). */
+extern void (*spin_test_window_hook)(struct spinlock *lock);
 
 /* The mode: `value` is the text after "spinlock=" or NULL; NULL picks by
  * CPUID (a hypervisor: test-and-set). Logged; returns spin_tickets. At
@@ -245,25 +256,24 @@ static inline bool spin_try_take(struct spinlock *lock)
 
 static inline void raw_spin_lock(struct spinlock *lock)
 {
-    if (__builtin_expect(!__atomic_load_n(&spin_tickets, __ATOMIC_RELAXED), 0)) {
-        /* Test-and-set (UNDER A HYPERVISOR). */
-        if (__builtin_expect(!spin_try_take(lock), 0))
-            spin_lock_contended(lock, SPIN_NO_TICKET);
-        spin_set_taker(lock);
-        return;
-    }
     /*
-     * Draw a ticket: add one to `next` and get the OLD word back, in one
-     * atomic step. If `owner` (the old low half) already shows our ticket
-     * (the old high half), the lock was free and is ours; otherwise the
-     * slow path waits for our turn. (`next` wrapping past 0xFFFF carries
-     * out of the word, never into `owner`.)
-     * __ATOMIC_ACQUIRE: no memory access inside the locked region may be
-     * moved (by the compiler or CPU) to before this point.
+     * A free lock is taken with one compare-exchange, in either mode: it
+     * succeeds only when `owner` equals `next`, so nobody is in line and
+     * first come, first served holds. Anything else goes to the slow
+     * path, which turns interrupts off FIRST and only then draws a ticket
+     * (tickets) or retries (test-and-set).
+     *
+     * Why not draw the ticket here with one fetch-add (SYNC-01, outside
+     * review, 1 January 2027): between the fetch-add and the slow path's
+     * irq_save an interrupt could land on a CPU already holding a ticket,
+     * and the deadlock of A WAITER IS NOT INTERRUPTED above was open
+     * again for those few instructions. With no ticket drawn before
+     * interrupts are off, an interrupt there leaves nothing in line.
+     * The compare-exchange costs what the fetch-add did (one locked
+     * instruction on a free lock; spin_try_take reads first).
      */
-    uint32_t old = __atomic_fetch_add(&lock->word, SPIN_TICKET_ONE, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!spin_word_free(old), 0))
-        spin_lock_contended(lock, (uint16_t)(old >> 16));
+    if (__builtin_expect(!spin_try_take(lock), 0))
+        spin_lock_contended(lock);
     spin_set_taker(lock);
 }
 

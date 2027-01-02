@@ -393,6 +393,16 @@ $(APP_INTERFACE_RELEASE): $(wildcard src/abi/*.h src/abi/interface/*.lock) user/
 	@python3 tools/app_interface.py check --release
 	@mkdir -p $(dir $@) && touch $@
 
+# The system call contract (tools/syscall_contract.py, K1713): every call's
+# documented arguments (abi/syscall.h, the headers' signature lines) against
+# what its handler reads. About 4 s, so only before a release kernel and in
+# `make host-tests` (syscall-contract-host-test), not before every build.
+SYSCALL_CONTRACT_CHECKED := build/syscall-contract.checked
+$(SYSCALL_CONTRACT_CHECKED): $(wildcard src/abi/*.h) $(C_SOURCES) tools/syscall_contract.py
+	@echo "  CHECK the system call contract (K1713)"
+	@python3 tools/syscall_contract.py check
+	@mkdir -p $(dir $@) && touch $@
+
 build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHECKED)
 	@echo "  LD   $@"
 	@ld $(LDFLAGS) $(OBJECTS) -o $@
@@ -415,13 +425,15 @@ build/kernel.elf: $(OBJECTS) linker.ld $(KERNEL_OBJECT_LIST) $(APP_INTERFACE_CHE
 #     without their test doors (K1400 review F9: forged requests, grants,
 #     a program posing as the secure screen), the PS/2 driver
 #     without its key injection and test doors (review 2 N7), and the
-#     system calls without the user-space fault switch (K1448).
+#     system calls without the user-space fault switch (K1448), and the
+#     spinlock's slow path without its test hook (SYNC-01).
 # Only `make release` builds it.
 RELEASE_POLICY_OBJECT := build/obj-release/boot/boot_policy_built.o
 RELEASE_VARIANT_SOURCES := src/shell/shell.c src/shell/battery_cmds.c \
                            src/boot/release_without_tests.c \
                            src/session/rootprompt.c src/session/rootrun.c \
-                           src/session/secure.c src/drivers/ps2.c src/proc/syscall.c
+                           src/session/secure.c src/drivers/ps2.c src/proc/syscall.c \
+                           src/sync/spinlock.c
 RELEASE_TEST_OBJECTS := $(filter build/obj/test/% %_test.o %_bench.o,$(OBJECTS))
 RELEASE_VARIANT_OBJECTS := build/obj/boot/boot_policy_built.o \
                            $(patsubst src/%.c,build/obj/%.o,$(RELEASE_VARIANT_SOURCES))
@@ -452,7 +464,8 @@ $(RELEASE_POLICY_OBJECT): src/boot/boot_policy_built.c src/boot/boot_policy.h GN
 # And it must hold no test code: no kernel test in its list, no symbol of
 # the harness or of a test file (tools/check_release_kernel.sh).
 build/release/kernel.elf: $(RELEASE_OBJECTS) linker.ld $(RELEASE_OBJECT_LIST) $(APP_INTERFACE_CHECKED) \
-                          $(APP_INTERFACE_RELEASE) tools/check_release_kernel.sh
+                          $(APP_INTERFACE_RELEASE) $(SYSCALL_CONTRACT_CHECKED) \
+                          tools/check_release_kernel.sh
 	@mkdir -p $(dir $@)
 	@echo "  LD   $@ (release)"
 	@ld $(LDFLAGS) $(RELEASE_OBJECTS) -o $@.new
@@ -1116,6 +1129,8 @@ include tools/fuzz/taskmgr/fuzz.mk
 include tools/fuzz/wav/fuzz.mk
 # ... and of Notepad's text encodings (K559); adds fuzz-notepad-quick.
 include tools/fuzz/notepad/fuzz.mk
+# ... and of the Terminal's grid, paste and tab label (audit 17 L5).
+include tools/fuzz/terminal/fuzz.mk
 # ... and of a shortcut file's text; adds fuzz-shortcut-quick.
 include tools/fuzz/shortcut/fuzz.mk
 # ... and of the transfer engine's journal, read and resumed (TR1); adds
@@ -1469,6 +1484,16 @@ app-interface-host-test:
 	@echo "==> host check: the frozen app interface catches breaks"
 	@tests/host/app-interface-test.sh build/host/app-interface
 host-tests: app-interface-host-test
+
+# The system call contract (tools/syscall_contract.py, K1713): the tree's
+# calls and handlers agree, and copies with drift on purpose (K1710's
+# four-argument SYS_SECURITY and more) each fail, naming the call.
+.PHONY: syscall-contract-host-test
+syscall-contract-host-test:
+	@printf '==> host check: '; python3 tools/syscall_contract.py check
+	@echo "==> host check: the system call contract catches drift"
+	@tests/host/syscall-contract-test.sh build/host/syscall-contract
+host-tests: syscall-contract-host-test
 
 # The kernel version file's reader (tools/kernel_version.sh): the real
 # kernel-version.txt reads cleanly; each kind of damaged file is refused.

@@ -492,6 +492,9 @@ enum proc_action {
      * window to the front, or ask it to close (as its X: it may ask to
      * save, or say no) - the polite way, before ending it by force. */
     ACT_SWITCH_TO, ACT_CLOSE_WINDOW,
+    /* Audit 17 M3: a service's process is stopped through initk, on the
+     * Services page (its warning, initk's count), never ended here. */
+    ACT_GO_TO_SERVICE,
     ACT_COUNT
 };
 struct action_context {
@@ -511,9 +514,20 @@ struct action_context {
                                        freeze us too                       */
     uint32_t window;                /* its window in the desktop's list, 0:
                                        none we may see (or no desktop)     */
+    bool is_init;                   /* process 1: never ended               */
+    bool is_service;                /* a system service (PROCESS_ENTRY_
+                                       SERVICE): initk stops it            */
 };
 bool action_allowed(enum proc_action action, const struct action_context *c, char *why,
                     size_t size);
+/* Audit 17 M1: the actions that stop, slow down or close another program
+ * are the person's alone (KUI_PERSON_ONLY on their menu items, and
+ * refused in update for anything but the person): Suspend, Resume, the
+ * priorities and Close window. The Task Manager is the person's program,
+ * so the kernel's agent rules (agent_may_touch) don't see an agent behind
+ * it; this is where that rule is kept. End asks first, and only the
+ * person can press End. */
+bool action_person_only(enum proc_action action);
 
 /*
  * THE MEMORY COMPOSITION BAR: how the RAM is shared out, left to right.
@@ -725,6 +739,20 @@ void monitor_sample(struct monitor *m);
 void monitor_identify_cpu(struct monitor *m);
 /* The account names (SYS_ACCOUNT_LIST), for the User column; once. */
 void monitor_load_accounts(void);
+/* The accounts table's read again (audit 17 L3): `fresh` (n, names made
+ * NUL-ended) merged into `table` (count of max): a known uid's entry is
+ * written in place, a new uid takes a free slot (none: left out), no slot
+ * changes to another uid - rows point at these names. The new count. */
+size_t accounts_merge(struct account_entry *table, size_t count, size_t max,
+                      struct account_entry *fresh, size_t n);
+/* A uid's account name ("" unknown), reading the table again at most once
+ * a sample and not again for a uid the last read didn't name (audit 17
+ * review L-7). monitor_accounts_new_sample starts a sample (and reads
+ * every ACCOUNTS_EVERY samples); monitor_account_reads counts the reads
+ * (the self-test's). */
+const char *monitor_user_name(uint32_t uid);
+void     monitor_accounts_new_sample(void);
+uint32_t monitor_account_reads(void);
 /* A microsecond clock (the time-stamp counter, calibrated by sample.c),
  * for measuring how long drawing and sampling take; 0 until calibrated. */
 uint64_t monitor_micros(void);
@@ -1069,7 +1097,13 @@ bool startup_page_poll(void);
 kui_id startup_add_button_id(void);
 void startup_view(kui_ui *ui);
 bool startup_update(const struct kui_msg *m);
+/* Audit 17 H1: a change to the startup apps runs a command at every later
+ * login with the person's rights, so it is the person's alone (the
+ * controls are KUI_PERSON_ONLY; this is the check in update). True, and
+ * the refusal said, when `m` is not the person's. */
+bool startup_refuse_agent(const struct kui_msg *m);
 bool startup_key(int32_t key, uint32_t mods);
+
 /* Add an entry from a typed command line (the Add dialog): 0 or an error
  * with the reason in `why`. */
 int  startup_add_command(const char *command, char *why, size_t size);
@@ -1086,6 +1120,9 @@ void startup_scene(const struct startup_entry *entries, size_t count);
 /* Rebuild the list of views after a sample (disks and adapters come and
  * go); keeps the selection on the same disk or adapter. */
 void performance_refresh_items(void);
+/* Adapter `index`'s title, as Windows gives it: "Wi-Fi" or "Ethernet",
+ * the second of a kind "Ethernet 2" (audit 17 L3). */
+void adapter_title(uint32_t index, char *out, size_t size);
 void performance_view(kui_ui *ui);
 bool performance_update(const struct kui_msg *m);
 bool performance_key(int32_t key, uint32_t mods);
@@ -1125,6 +1162,11 @@ void dialog_run_task(void);
 /* The Properties box of a program; it follows the program while open. */
 void dialog_properties(int64_t pid);
 enum dialog_kind dialog_open_kind(void);
+/* For the self-test: the Add/Run box's command line and its problem line
+ * ("" when none), and clearing the problem. */
+const char *dialog_command(void);
+const char *dialog_problem(void);
+void dialog_problem_clear(void);
 void dialog_close(void);
 void dialog_view(kui_ui *ui);
 bool dialog_update(const struct kui_msg *m);

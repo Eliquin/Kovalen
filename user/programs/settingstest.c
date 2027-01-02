@@ -489,6 +489,63 @@ static void test_full_file_keeps_changes(void)
     remove_files(DOMAIN);
 }
 
+/* audit 17, M1: after a save that failed, settings_discard drops the
+ * change: it shows no more and a later save does not write it. */
+static void test_discard_after_failed_save(void)
+{
+    remove_files(DOMAIN);
+    EXPECT(write_text(FILE_PATH, "[x]\nkept = 1\n", 13), 0);
+    struct settings *s = settings_open(DOMAIN);
+    EXPECT(settings_set_int(s, "x", "kept", 7), 0);
+    EXPECT(settings_set_int(s, "x", "lost", 9), 0);
+    EXPECT(settings_get_int(s, "x", "kept", 0), 7);
+    EXPECT(settings_discard(s), 0);
+    EXPECT(settings_dirty(s), 0);
+    EXPECT(settings_get_int(s, "x", "kept", 0), 1);    /* the file's again  */
+    EXPECT(settings_get_int(s, "x", "lost", -1), -1);
+    /* another change later saves only itself */
+    EXPECT(settings_set_int(s, "x", "other", 3), 0);
+    EXPECT(settings_save(s), 0);
+    settings_close(s);
+    s = settings_open(DOMAIN);
+    EXPECT(settings_get_int(s, "x", "kept", 0), 1);
+    EXPECT(settings_get_int(s, "x", "lost", -1), -1);
+    EXPECT(settings_get_int(s, "x", "other", 0), 3);
+    /* with no file: the defaults again */
+    settings_close(s);
+    remove_files(DOMAIN);
+    s = settings_open(DOMAIN);
+    EXPECT(settings_set_int(s, "x", "lost", 9), 0);
+    EXPECT(settings_discard(s), 0);
+    EXPECT(settings_get_int(s, "x", "lost", -1), -1);
+    EXPECT(settings_refresh(s), 0);
+    settings_close(s);
+    EXPECT(settings_discard(NULL), -EINVAL);
+    remove_files(DOMAIN);
+    /* Audit 17 review L-6 (K1698): a reload that fails (-EAGAIN: another
+     * program's save holds the lock, a crash left .old) shows the values
+     * last read, not the defaults. */
+    EXPECT(write_text(FILE_PATH, "[x]\nkept = 1\n", 13), 0);
+    s = settings_open(DOMAIN);
+    settings_set_lock_wait(s, 20);
+    EXPECT(settings_set_int(s, "x", "kept", 7), 0);
+    EXPECT(write_text(FILE_PATH ".old", "[x]\nkept = 1\n", 13), 0);
+    EXPECT(file_delete(FILE_PATH), 0);
+    int held = file_open(FILE_PATH ".lock", FILE_WRITE | FILE_CREATE | FILE_EXCLUSIVE);
+    EXPECT(held >= 0, 1);
+    EXPECT(settings_discard(s), -EAGAIN);
+    EXPECT(settings_dirty(s), 0);
+    EXPECT(settings_get_int(s, "x", "kept", 0), 1);    /* the last read, not 0 */
+    if (held >= 0)
+        handle_close(held);
+    (void)file_delete(FILE_PATH ".lock");
+    settings_refresh(s);                                /* .old comes back */
+    EXPECT(settings_get_int(s, "x", "kept", 0), 1);
+    EXPECT(file_there(FILE_PATH), 1);
+    settings_close(s);
+    remove_files(DOMAIN);
+}
+
 /* Files that aren't settings files are used as "no settings", never
  * changed - except by "back to the defaults". */
 static void test_damaged_files(void)
@@ -667,6 +724,7 @@ int main(int argc, char **argv)
     test_each();
     test_links_and_owners();
     test_full_file_keeps_changes();
+    test_discard_after_failed_save();
     malloc_get_stats(&after);
     /* Every object was closed: nothing may be left allocated. */
     EXPECT(after.blocks_in_use, before.blocks_in_use);

@@ -149,7 +149,7 @@ int semaphore_down_timeout(struct semaphore *s, uint64_t ms) { (void)s; ticks +=
 void semaphore_up(struct semaphore *s) { (void)s; }
 bool semaphore_trydown(struct semaphore *s) { (void)s; return false; }
 uint64_t timer_uptime_ns(void) { return ticks * 1000000; }
-void spin_lock_contended(struct spinlock *lock, uint32_t ticket) { (void)lock; (void)ticket; abort(); }
+void spin_lock_contended(struct spinlock *lock) { (void)lock; abort(); }   /* one thread: never contended */
 bool spin_tickets = true;          /* the kernel's choice of lock kind (sync/spinlock.c) */
 void preempt_count_underflow(void) { abort(); }
 void sched_preempt(void) {}

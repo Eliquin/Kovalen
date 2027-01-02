@@ -100,7 +100,7 @@ read are done and its findings have verdicts.
 - [x] 14. user/musl, user/lib, user/rust, user/csharp, user/include, user/user.ld (the language platforms, ~85 000 lines)
 - [x] 15. user/kui, user/wm, user/look, user/gfx and user/programs/desktop (toolkit and desktop, ~70 000)
 - [x] 16. the services and the shell: user/programs initk, accountk, sessionk, netk, diskk, portalk, transferk, keepfiles, login, kosh; user/commands, user/transfer, user/fileops (~50 000)
-- [ ] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
+- [x] 17. the system apps: user/programs settings, taskmgr, sysmon, search, terminal, disks, transfers, vkeyboard, magnifier, snip (~85 000)
 - [ ] 18. the everyday apps, part 1: user/programs files, notepad, paint, imgview, kondensar, kondensar-app (~60 000)
 - [ ] 19. the everyday apps, part 2: user/programs music, calc, calendar, recorder, cameraapp, avxtest and the test programs in user/programs/*.c (~70 000)
 - [ ] 20. tools/, tests/, the build system
@@ -177,6 +177,26 @@ and PLAN.md's K-rows of their audits)
   K1531, K1532, K1540). FUNCTIONAL BUT INCOMPLETE: services have limits
   but none is set until measured on the Legion (K1529); a reply to a
   port a request carries is still sent as process 1 (K1532).
+- **17. the system apps: settings, taskmgr, sysmon, search, terminal,
+  disks, transfers, vkeyboard, magnifier, snip** (1 January 2027,
+  K1601-K1706; BUGS_AND_RISKS.md section 17): four fresh reviews (Settings;
+  Task Manager; System Monitor; the tools), then two fresh reviews of the
+  fixes (review17r, review17r2). 91 rows, 60 fixed with tests (each
+  mutation-checked), 31 written down. The ones that mattered: the Magnifier
+  unable to turn back on, terminal pastes cut at 1 KB and not treated as
+  hostile, Search letting an agent choose what to list, Task Manager acting
+  on an agent's queued text, Transfers' buttons not bound to their job, the
+  kernel's `.search` rule beaten by a FAT 8.3 alias (K1691), and from the
+  fix reviews an agent's program taking its parent's redirected handles
+  through AGENT_SPAWN (K1704), handle checks judging a moved file at its old
+  path (K1705) and a second name for a private file (K1706). In the same
+  round the owner's outside reviews of the kernel folders: BLOCK-01 (an
+  encrypted volume's close ignored a refused flush, K1747), the boot
+  worker run inline when no thread could be made (K1763), MM-01 (compressed
+  handles' 8-bit generation wrapping, K1771) and SYNC-01 (a ticket drawn
+  before interrupts went off, K1791) fixed; the rest written down
+  (K1740-K1794). FUNCTIONAL BUT INCOMPLETE: kui's meaning tree doesn't know
+  who reads it (K1700).
 - **7. src/proc** (29 December 2026, K960-K979; BUGS_AND_RISKS.md section
   7): four fresh reviews, 39 claims (23 once duplicates are merged), all
   checked against the code: 15 confirmed and fixed with tests (one

@@ -12,7 +12,7 @@
  * a volume is cached once, not twice (K378); the volume's ops refuse
  * ranges outside it; two opens at once make one volume; a header at its
  * last sequence number takes no change; a volume keeping writes its disk
- * refused doesn't close; a refused recovery key is wiped.
+ * refused doesn't close; a refused flush under it closes but says so (BLOCK-01); a refused recovery key is wiped.
  */
 #include "test/ktest.h"
 #include "block/crypt.h"
@@ -904,6 +904,76 @@ KTEST(crypt_close_keeps_a_volume_with_unwritten_data)
     }
     kfree(data);
     kfree(back);
+    drop_disk();
+}
+
+/*
+ * A disk under a volume that refuses its cache flush (outside review of
+ * src/block, BLOCK-01): crypt_close threw block_sync's result away and
+ * said 0. Now it asks once more, then closes - the keys wiped, as the
+ * person asked - and says CRYPT_CLOSED_UNFLUSHED, never a clean close;
+ * the disk keeps the flush due, and it is sent once the disk takes it.
+ */
+static int flushes_refused;                 /* __atomic */
+
+static int refusing_flush(struct block_device *dev)
+{
+    (void)dev;
+    __atomic_add_fetch(&flushes_refused, 1, __ATOMIC_RELAXED);
+    return -EIO;
+}
+
+static int working_flush(struct block_device *dev)
+{
+    (void)dev;
+    return 0;
+}
+
+KTEST(crypt_close_says_when_the_disk_under_refused_its_flush)
+{
+    KCHECK_EQ(make_disk(NULL, CRYPT_MIN_SECTORS), 0);
+    struct crypt_volume *v = NULL;
+    KCHECK_EQ(crypt_create(disk, "root", "pw", ROUNDS, "ktcrypt0", &v), 0);
+    uint8_t *data = kmalloc(8 * SECTOR_SIZE);
+    KCHECK(data != NULL);
+    if (v == NULL || data == NULL) {
+        kfree(data);
+        if (v != NULL)
+            crypt_close(v);
+        drop_disk();
+        return;
+    }
+    saved_ops = disk->ops;
+    cut_ops = *saved_ops;
+    cut_ops.flush = refusing_flush;
+    disk->ops = &cut_ops;
+    race_fill(data, 900, 8);
+    KCHECK_EQ(block_write(crypt_device(v), 900, 8, data), 0);
+    __atomic_store_n(&flushes_refused, 0, __ATOMIC_RELAXED);
+    KCHECK_EQ(crypt_close(v), CRYPT_CLOSED_UNFLUSHED);  /* closed, and said */
+    v = NULL;
+    KCHECK(!block_exists("ktcrypt0"));                  /* the keys are gone */
+    KCHECK(__atomic_load_n(&flushes_refused, __ATOMIC_RELAXED) >= 2); /* asked again */
+    KCHECK(disk->unflushed);                            /* still due */
+    /* The disk takes flushes again: the one still due is sent. */
+    cut_ops.flush = working_flush;
+    KCHECK_EQ(block_sync(disk), 0);
+    KCHECK(!disk->unflushed);
+    disk->ops = saved_ops;
+    saved_ops = NULL;
+    /* The data did reach the disk: it opens and reads back. */
+    KCHECK_EQ(crypt_open(disk, "root", "pw", "ktcrypt0", &v), 0);
+    if (v != NULL) {
+        uint8_t *back = kmalloc(8 * SECTOR_SIZE);
+        KCHECK(back != NULL);
+        if (back != NULL) {
+            KCHECK_EQ(block_read(crypt_device(v), 900, 8, back), 0);
+            KCHECK(memcmp(back, data, 8 * SECTOR_SIZE) == 0);
+            kfree(back);
+        }
+        KCHECK_EQ(crypt_close(v), 0);                   /* a clean close: 0 */
+    }
+    kfree(data);
     drop_disk();
 }
 

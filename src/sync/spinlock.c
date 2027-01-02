@@ -74,15 +74,17 @@ bool spin_tickets = true;
 
 /* Is the wait over: our ticket served, or (test-and-set) the lock free and
  * taken? The acquire load that sees our ticket pairs with the last
- * holder's release store of `owner`. A test-and-set waiter re-reads the
- * mode on every spin: once the tests switch to tickets, newcomers queue
- * and the lock would only be free between two of them, so it could wait
- * for ever; it draws a ticket then and waits in line like them. */
+ * holder's release store of `owner`. With no ticket yet, the mode is read
+ * on every spin: tickets draw one (the first spin, interrupts already off:
+ * SYNC-01) and wait in line; test-and-set retries the lock. A test-and-set
+ * waiter that sees the tests switch to tickets draws one too - newcomers
+ * queue, and the lock would only be free between two of them, so it
+ * could wait for ever. */
 static inline bool spin_turn(struct spinlock *lock, uint32_t *ticket)
 {
     if (*ticket != SPIN_NO_TICKET)
         return __atomic_load_n(&lock->owner, __ATOMIC_ACQUIRE) == (uint16_t)*ticket;
-    if (__builtin_expect(__atomic_load_n(&spin_tickets, __ATOMIC_RELAXED), 0)) {
+    if (__builtin_expect(__atomic_load_n(&spin_tickets, __ATOMIC_RELAXED), 1)) {
         uint32_t old = __atomic_fetch_add(&lock->word, SPIN_TICKET_ONE, __ATOMIC_ACQUIRE);
         if (spin_word_free(old))
             return true;
@@ -92,14 +94,24 @@ static inline bool spin_turn(struct spinlock *lock, uint32_t *ticket)
     return spin_try_take(lock);
 }
 
-void spin_lock_contended(struct spinlock *lock, uint32_t ticket)
+#ifndef KOVALEN_RELEASE
+void (*spin_test_window_hook)(struct spinlock *lock);
+#endif
+
+void spin_lock_contended(struct spinlock *lock)
 {
+#ifndef KOVALEN_RELEASE
+    void (*hook)(struct spinlock *) = __atomic_load_n(&spin_test_window_hook, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(hook != NULL, 0))
+        hook(lock);
+#endif
     /* Wait with interrupts off (spinlock.h, A WAITER IS NOT INTERRUPTED):
      * a ticket in line must not be held by an interrupt handler that
-     * itself waits for a lock whose holder waits behind that ticket. Put
-     * back as they were once the lock is ours. */
+     * itself waits for a lock whose holder waits behind that ticket. The
+     * ticket is drawn only now, inside, by spin_turn (raw_spin_lock,
+     * SYNC-01). Put back as they were once the lock is ours. */
     uint64_t irq = irq_save();
-    spin_wait_turn(lock, ticket);
+    spin_wait_turn(lock, SPIN_NO_TICKET);
     irq_restore(irq);
 }
 

@@ -419,6 +419,13 @@ static bool alive(int64_t pid);
  * allowed it for a program and a desktop that may have gone since, or
  * the session may have been locked; then it is dropped and nothing runs.
  * 0: start the job. */
+/* THE COMMIT POINT (outside review of src/session, SESSION-01, 1 January
+ * 2027): the person's yes is final once this check passes. A lock that
+ * comes a moment later, on another CPU, does not take back a job the
+ * person already confirmed on the secure screen, any more than it stops a
+ * program they started just before locking: the job starts, and its
+ * windows wait behind the lock screen. What a lock before this point
+ * does - the job refused and logged - is what the check is for. */
 static int64_t still_wanted(int64_t dialog, uint32_t uid, int64_t asker, int64_t desktop)
 {
     const char *why = NULL;

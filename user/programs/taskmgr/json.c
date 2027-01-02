@@ -10,7 +10,7 @@
  *                  "brand": "...", "mhz": N },
  *     "memory":  { "managed_bytes": N, "used_bytes": N, "available_bytes": N,
  *                  "percent": P },
- *     "processes": [ { "pid": N, "parent": N, "name": "...", "user": "...",
+ *     "processes": [ { "pid": N, "parent": N, "name": "...", "user": "..."|"",
  *                      "uid": N, "group": "yours|kovalen|others",
  *                      "state": "running|suspended|ended",
  *                      "cpu_percent": P, "memory_bytes": N, "threads": N,
@@ -31,7 +31,9 @@
  * the kernel does not tell it (K14's rule; the page shows "-"). The memory
  * band (K835, abi/process.h) is the order programs are ended in when RAM
  * runs out; null when the kernel did not say (the program ended between
- * two calls). The format's name carries its version: a field is only ever
+ * two calls). "user" is "" for an account the accounts list doesn't name
+ * (read again when a uid is new; the "uid" says whose). The format's name
+ * carries its version: a field is only ever
  * added, never renamed or given another meaning, without a new version.
  *
  * Strings are the kernel's and the accounts' names - outside data - so

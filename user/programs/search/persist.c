@@ -11,6 +11,11 @@
  * A file that isn't theirs (another owner, or another uid in its header)
  * is not used.
  *
+ * AGENTS never read it (audit 17 F5): it names files on every disk, far
+ * past any folder an agent was granted, so the kernel's grant check
+ * refuses every path through a folder named AGENT_PRIVATE_SEARCH
+ * (security/agent_private.h) - even for an agent granted the home.
+ *
  * SAVING is atomic (the C library's file_save): the new index is written
  * to a new file next to the old one, synced, and put in the old one's
  * place in one step (file_replace). A crash at any moment leaves a whole
@@ -22,6 +27,7 @@
  * with the reason, and Search builds the index again, which replaces it.
  */
 #include "search.h"
+#include "security/agent_private.h"
 
 #define INDEX_FILE  "index"
 
@@ -61,7 +67,7 @@ bool persist_folder(char *out, size_t size)
     struct file_info info;
     if (file_stat(home, &info) < 0 || info.type != FILE_TYPE_DIR)
         return false;
-    return snprintf(out, size, "%s/.search", home) < size;
+    return snprintf(out, size, "%s/" AGENT_PRIVATE_SEARCH, home) < size;
 }
 
 static bool file_path(char *out, size_t size, const char *suffix)

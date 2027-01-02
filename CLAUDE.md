@@ -688,6 +688,28 @@ In short:
   Legion yet. Kovalen-apps needs a rebuild (ABI minor 8). Open: K1421,
   K1423, K1529, K1531, K1532, K1555 and the rest in PLAN.md. Next:
   audits 17-20, then K1161, K1160, K1162.
+- **Helium-856** (2 January 2027, merged to `Development` from
+  wip/audit17): audit 17 (the system apps; four fresh reviews and two of
+  the fixes: K1601-K1706, agents' redirected handles through AGENT_SPAWN
+  K1704, moved files K1705, private-folder links K1706, the FAT `.search`
+  alias K1691), the app interface's rules checked by
+  tools/syscall_contract.py (K1713), the camera and memory contract tests
+  (K1711, K1712), the owner's outside reviews of every kernel folder with
+  the confirmed bugs fixed: BLOCK-01 (K1747), the boot worker (K1763),
+  MM-01 (K1771: compressed handles' generation 19 bits, never wraps),
+  SYNC-01 (K1791: no spinlock ticket before interrupts are off; bench in
+  QEMU: spinlock rows the same, semaphore_uncontended +36 %, to measure on
+  the Legion, K1792), ARCH-01/05 (K1732/K1733); the rest debt rows
+  K1740-K1794. Tests: full `make test` on 454a79c: plain 2193/2193, IOMMU,
+  host checks, Secure Boot, boot policy 19/19, boot stages 14/14,
+  recovery, boot menu, GPT stick, secure screen, hw faults, service kill,
+  scrollback, battery, Rust and C# checks, early fault, harness, no-AML
+  381/381, C# 21/21 and the fuzzers - the storage fuzzers failed to link
+  (the USB fuzzer's stand-in for the spinlock slow path, fixed in a4993e2)
+  and passed on rerun (owner's rule: rerun what failed). Not on the Legion
+  yet. Kovalen-apps needs a rebuild (ABI minor 8). Open: K1792 (Legion),
+  K1738, K1739, K1700 and the rest in PLAN.md. wip/shell-mature (--json,
+  `status`, help by group, `find`; K1785-K1790) waits for the owner.
 - **Earlier: the toolkit** (branch wip/kui-tk1). TK1 so far: reference
   hashes for Calculator, Calendar and Disks (user/include/golden.h); the
   default look of every control decided by the owner (docs/

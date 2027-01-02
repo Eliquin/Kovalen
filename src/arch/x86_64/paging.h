@@ -50,8 +50,9 @@
 #define PTE_PARKED    (1ull << 11)  /* (ours, lower half only, never with
                                        PTE_PRESENT) a compressed program
                                        page (K851, vmm.h "PARKED PAGES"):
-                                       bits 12-51 hold its pool handle, or
-                                       with PTE_PARK_PENDING its frame     */
+                                       bits 12-62 hold its pool handle
+                                       (PTE_PARK_HANDLE_MASK), or with
+                                       PTE_PARK_PENDING its frame          */
 #define PTE_PARK_PENDING (1ull << 10) /* (with PTE_PARKED) being compressed:
                                        the entry still holds the frame
                                        (bit 10 alone in the kernel half is
@@ -64,6 +65,14 @@
 
 /* Bits 12-51 hold the physical address of the page or next table. */
 #define PTE_ADDRESS_MASK 0x000ffffffffff000ull
+/* A parked, compressed entry (PTE_PARKED without PTE_PARK_PENDING) holds
+ * its pool handle in bits 12-62 (K1771: 51 bits, room for the handle's
+ * generation). The entry is never present, and the CPU ignores bits 1-63
+ * of a not-present entry (Intel SDM vol. 3, 4.5), so bits 52-62 are ours
+ * here: PTE_NO_COMPRESS (bit 52) is only ever in a present entry, and bit
+ * 63 (PTE_NX) stays clear. Every read of a compressed entry's handle uses
+ * this mask, never PTE_ADDRESS_MASK. */
+#define PTE_PARK_HANDLE_MASK 0x7ffffffffffff000ull
 
 #define PAGE_TABLE_ENTRIES 512
 #define HUGE_PAGE_SIZE     (2ull * 1024 * 1024)     /* 2 MiB */

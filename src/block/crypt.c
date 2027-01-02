@@ -954,11 +954,26 @@ int crypt_close(struct crypt_volume *v)
      * unregistering would throw them away. Kept, the volume stays open
      * (its keys with it) until a person retries or discards them, as for
      * a plain disk. A sync that fails for another reason (data already
-     * lost, a flush refused) leaves nothing more to keep: closed.
+     * lost, a flush refused) leaves nothing more to keep: closed - but
+     * said, never hidden as a clean close (outside review of src/block,
+     * BLOCK-01: the result was thrown away). A refused flush is asked once
+     * more first (a USB disk away for a moment); refused again, the disk
+     * under keeps it due (sync_disks sets `unflushed` back) and its own
+     * flusher retries without any key, so the keys go as the person asked.
      */
-    block_sync(&v->dev);
+    int synced = block_sync(&v->dev);
     if (__atomic_load_n(&v->dev.failed_blocks, __ATOMIC_RELAXED) > 0)
         return -EIO;
+    /* A volume already wiped (crypt_wipe, at power-off) refuses its own
+     * flush by design - its keys are gone and nothing of it can be
+     * written: that is no disk's refusal, and it closes as before. */
+    if (__atomic_load_n(&v->wiped, __ATOMIC_ACQUIRE))
+        synced = 0;
+    if (synced < 0) {
+        synced = block_sync(&v->dev);
+        if (__atomic_load_n(&v->dev.failed_blocks, __ATOMIC_RELAXED) > 0)
+            return -EIO;
+    }
     int err = block_unregister(&v->dev);
     if (err < 0)
         return err;
@@ -979,6 +994,11 @@ int crypt_close(struct crypt_volume *v)
     secure_zero(v->bounce, BOUNCE_SECTORS * SECTOR_SIZE);
     kfree(v->bounce);
     kfree(v);
+    if (synced < 0) {
+        klog_warn("Encrypted volume: closed, but the disk under it did not confirm its "
+                  "last writes (flush refused: %d); it keeps trying", synced);
+        return CRYPT_CLOSED_UNFLUSHED;
+    }
     return 0;
 }
 

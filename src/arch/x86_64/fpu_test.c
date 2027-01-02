@@ -31,6 +31,7 @@
 #include "abi/signal.h"
 #include "lib/errno.h"
 #include "lib/string.h"
+#include "lib/kprintf.h"
 
 static int run_as_user(const char *const *argv, size_t argc)
 {
@@ -314,4 +315,92 @@ KTEST(fpu_avx_programs_give_back_all_kernel_memory)
     KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
     KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
     KCHECK_EQ(after.empty_kernel_tables, 0);
+}
+
+/*
+ * K1736 (the outside review's ARCH-04): `avxtest storm` - eight threads on
+ * the processors, each with its own registers and its own MXCSR and x87
+ * control word, held across yields, sleeps and long loops while a sender
+ * signals them every millisecond (storm.c). Unlike the AVX2 checks above,
+ * it runs on every processor (xmm0-15; ymm0-15 with AVX2), so the plain
+ * test run's qemu64 checks moves and signals too. A run in which no
+ * thread was moved proves less, so up to three are made.
+ */
+KTEST(fpu_storm_keeps_every_threads_registers_through_moves_and_signals)
+{
+    const char *argv[] = { "avxtest", "storm", "8", "2000" };
+    uint64_t migrated = fpu_migration_restores();
+    bool moved = false;
+    for (int run = 0; run < 3 && !moved; run++) {
+        KCHECK_EQ(run_as_user(argv, 4), 0);
+        moved = online_count() <= 1 || fpu_migration_restores() > migrated;
+    }
+    kprintf("(%lu restores on another processor) ", fpu_migration_restores() - migrated);
+    KCHECK(moved);
+}
+
+/*
+ * K1737 (the outside review's SCHED-05): threads ending while they move
+ * between processors with live registers. A churning storm (every worker
+ * ends after a few dozen rounds, a new one takes its place: storm.c) must
+ * pass - a newcomer never finds a dead thread's registers, nor its own
+ * older ones - and then a storm is killed in the middle, every thread torn
+ * down wherever it is. Afterwards nothing of them may stay: thread
+ * descriptors (with their stacks, freed off-CPU by finish_switch), dead
+ * threads waiting to be cleaned up, processes, FPU save areas (heap
+ * objects), pages; and the next program's registers start clean
+ * (fputest). (Per-CPU FPU ownership is a thread id, never a pointer, and
+ * ids are never reused - sched.c, finish_switch - so a CPU still naming a
+ * dead thread reloads for whoever comes next; a churning storm is where a
+ * reused id or a kept owner would show.)
+ */
+KTEST(fpu_threads_ending_while_moved_leave_nothing_behind)
+{
+    const char *churn[] = { "avxtest", "storm", "8", "2000", "churn" };
+    const char *hold[] = { "avxtest", "storm", "8", "100", "hold" };
+    const char *fpu[] = { "fputest", "11" };
+    struct mem_snapshot idle, before, after;
+    tcp_end_time_wait_for_tests();
+    mem_snapshot_now(&idle);
+    KCHECK_EQ(run_as_user(churn, 5), 0);       /* warm-up: caches grow once */
+    KCHECK(mem_settle(idle.threads, 10000, &before));
+    size_t processes = process_count();
+    uint64_t migrated = fpu_migration_restores();
+
+    KCHECK_EQ(run_as_user(churn, 5), 0);
+
+    /* Killed in the middle of a storm. */
+    struct cred user = CRED_USER;
+    struct process *p = NULL;
+    int code = 0;
+    KCHECK(process_spawn_as(hold[0], hold, 5, NULL, "/", 0, &user, &p) >= 0);
+    thread_sleep_ms(800);
+    /* Still storming (a hold storm never ends by itself): the wait times
+     * out. */
+    bool still_running = process_wait(p, &code, false, timer_ticks()) == -ETIMEDOUT;
+    process_kill(p);
+    int waited = process_wait(p, &code, false, timer_deadline_ms(20000));
+    if (waited < 0) {
+        process_kill(p);
+        process_wait(p, &code, false, WAIT_FOREVER);
+    }
+    process_release(p);
+
+    tcp_end_time_wait_for_tests();
+    bool settled = mem_settle_like_apart_from_disk_cache(&before, 10000, &after);
+    uint64_t dead = sched_dead_threads();
+    kprintf("(threads %lu -> %lu, heap %lu -> %lu, pages %lu -> %lu, %lu moves) ",
+            before.threads, after.threads, mem_heap_apart_from_disk_cache(&before),
+            mem_heap_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before),
+            mem_pages_apart_from_disk_cache(&after), fpu_migration_restores() - migrated);
+    KCHECK(still_running);             /* it was killed, not ended */
+    KCHECK(waited >= 0);
+    KCHECK(settled);
+    KCHECK_EQ(after.threads, before.threads);
+    KCHECK_EQ(dead, 0);
+    KCHECK_EQ(process_count(), processes);
+    KCHECK_EQ(mem_heap_apart_from_disk_cache(&after), mem_heap_apart_from_disk_cache(&before));
+    KCHECK_EQ(mem_pages_apart_from_disk_cache(&after), mem_pages_apart_from_disk_cache(&before));
+    KCHECK(online_count() <= 1 || fpu_migration_restores() > migrated);
+    KCHECK_EQ(run_as_user(fpu, 2), 0);
 }

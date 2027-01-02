@@ -686,7 +686,14 @@ static void install_std_handles(struct process *p, struct process *parent,
      * closed the parent's copy and found this table still empty. Judged
      * again below, before the first instruction. */
     uint32_t agent = p->cred.agent;
-    bool counted = std == NULL || (std->counted && std->agent == agent);
+    /* The count is a shortcut only for handles that were this agent's
+     * already (judged as it took them). A parent of another account or
+     * agent - a person's program calling AGENT_SPAWN while its own
+     * standard handle is a redirected file - hands over handles no grant
+     * of this agent ever judged: judged here, every one (audit 17 review
+     * r2 M1, K1704). */
+    bool counted = std != NULL ? std->counted && std->agent == agent
+                 : parent == NULL || process_cred(parent).agent == agent;
     uint64_t before = agent == 0 ? 0
                     : std == NULL ? agent_revocations(agent)
                     : std->revocations;

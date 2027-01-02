@@ -734,3 +734,37 @@ Risks left open:
   foreground check is made when initk reads a power request (K1531).
 - Debt: the open parts of K1433-K1459, K1540 (a test for K1440's L14).
 
+## 17. The system apps, and the outside kernel reviews (1 January 2027)
+
+Four fresh reviews of the system apps (Settings, Task Manager, System
+Monitor, the tools: search, terminal, disks, transfers, vkeyboard,
+magnifier, snip) and two fresh reviews of the fixes. The verdicts are in
+PLAN.md's rows K1601-K1706.
+
+Bugs fixed, each with a test that fails without its fix:
+- Agents: Search let an agent choose what to list and widen the index;
+  Task Manager's Add a startup app and Run new task acted on an agent's
+  queued text; an agent's program started by AGENT_SPAWN took its parent's
+  redirected standard handles (K1704).
+- Files: the kernel's `.search` rule compared spellings, so FAT's 8.3 alias
+  got past it (K1691); handle checks judged a moved or replaced file at the
+  path it was opened at (K1705); a second name (a link) to a file in a
+  private folder is refused for everyone (K1706).
+- Apps: the Magnifier could not turn back on; the terminal cut pastes past
+  1 KB and passed their control characters to the shell; Transfers' buttons
+  were not bound to their job; Disks closed a dialog on one failed read.
+
+The owner's outside reviews of the kernel folders, each claim checked:
+- Bugs confirmed and fixed with tests: BLOCK-01 (crypt_close ignored a
+  refused flush; now it retries, closes and says CRYPT_CLOSED_UNFLUSHED,
+  K1747), kernel.c's boot worker run inline and unbounded when no thread
+  could be made (K1763), MM-01 (the compressed pool's 8-bit generation
+  gave back a freed handle after 256 reuses; now 19 bits and retired at
+  the top, K1771), SYNC-01 (a spinlock ticket drawn before the slow path
+  turned interrupts off, reopening the cross-lock deadlock for a few
+  instructions, K1791), ARCH-01/05 (irq_restore, the xAPIC ICR wait,
+  K1732/K1733).
+- Wrong or already done: SCHED-01, PROC-06, PROC-07, SEC-01, the input
+  review's phantom release.
+- Written down: the rest, mostly test campaigns (K1740-K1794).
+

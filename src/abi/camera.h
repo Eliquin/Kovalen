@@ -7,7 +7,8 @@
  *
  * Shared by the kernel and the programs: only fixed-size types.
  *
- *   SYS_CAMERA(op, a, b, c, d)         (c, d: the 4th and 5th arguments)
+ *   SYS_CAMERA(op, a, b, c)            (c: the 4th argument; the 5th
+ *                                      register must be 0, -EINVAL)
  *
  *   op                 a                     b                  c            returns
  *   CAMERA_INFO        struct camera_info *  0                  0            0

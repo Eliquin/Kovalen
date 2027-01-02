@@ -198,8 +198,10 @@ static void view(kui_ui *ui)
 
     view_windows(ui);
 
+    /* The layout, the panel's list and the launcher are the person's
+     * alone, as every control of the panel's own page (audit 17). */
     part_heading(ui, "Desktop layout");
-    kui_row(ui, KUI_KEY("layouts"), .width = KUI_GROW, .gap = 16) {
+    kui_row(ui, KUI_KEY("layouts"), .width = KUI_GROW, .gap = 16, .flags = KUI_PERSON_ONLY) {
         layout_card(ui, 0, is_pantheon, "Pantheon",
                     "A thin panel along the top: Applications, the open apps, the clock");
         layout_card(ui, 1, !is_pantheon, "Classic",
@@ -207,7 +209,7 @@ static void view(kui_ui *ui)
     }
 
     part_heading(ui, "Panel");
-    part_card_open(ui, "panel");
+    part_card_open_flags(ui, "panel", KUI_PERSON_ONLY);
     static const char *const labels[] = { "Icons and titles", "Icons only" };
     part_choices(ui, "Open apps",
                  is_pantheon ? "How the panel lists the apps that are open"
@@ -216,7 +218,7 @@ static void view(kui_ui *ui)
     part_close(ui);
 
     part_heading(ui, "Applications launcher");
-    part_card_open(ui, "launcher");
+    part_card_open_flags(ui, "launcher", KUI_PERSON_ONLY);
     part_switch(ui, "Pinned apps beside the apps",
                 is_pantheon ? "A list of the apps you pinned, at the launcher's right"
                             : "Only in the Pantheon layout",
@@ -262,10 +264,16 @@ static void update_windows(int id, int choice, const struct kui_msg *m)
 
 static void update(int id, int choice, const struct kui_msg *m)
 {
-    if (id >= ID_THEME) {
+    /* ID_PINNED is numbered after the window choices but is the
+     * desktop's: it once went to update_windows, which dropped it, so
+     * the switch did nothing (audit 17). */
+    if (id >= ID_THEME && id != ID_PINNED) {
         update_windows(id, choice, m);
         return;
     }
+    if ((id == ID_STYLE || id == ID_WINDOW_LIST || id == ID_PINNED) &&
+        app_refuse_agent(m, "the desktop's layout"))
+        return;
     if (id == ID_STYLE) {
         if ((choice == 0) == pantheon())
             return;
