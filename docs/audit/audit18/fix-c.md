@@ -1,0 +1,3 @@
+Read /tmp/claude-0/s/442377381249/scratchpad/audit18/fix-common.md first; it binds you. Your worktree: /home/user/kv18-c (branch wip/audit18-c already exists there and is checked out). Your K-numbers: K1850-K1869. Your review report: /tmp/claude-0/s/442377381249/scratchpad/audit18/c-paint.md.
+
+Fix in user/programs/paint: M1, M2, M4, M5 (PNG save through the existing png_write_xrgb in user/lib/kondensar/kz_png.c; correct the false 'no PNG encoder' messages; JPEG stays a clear refusal), M6, and the lows L3, L7, L8 (say so, or keep the depth), L2. Do NOT do M3 (recovery and SIGTERM): another agent is adding the kui call it needs; write M3's row as 'in progress (lead)'. M4 is a speed fix: measure before and after with the existing test_speed and report the numbers.
